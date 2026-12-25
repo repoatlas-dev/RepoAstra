@@ -966,7 +966,17 @@ async fn execute_scan_body(
                         let as_bare = matches!(cand.kind, DiskCandidateKind::BareCandidate);
                         let resolved = ctx.resolve_locator(&cand.locator, as_bare, &cancel_c);
                         if !matches!(cand.kind, DiskCandidateKind::ManifestProject { .. }) {
-                            git_root_os_paths.push(PathBuf::from(&resolved.root.display_path));
+                            // Push BOTH the walked locator path and the Git-resolved toplevel path.
+                            // On Windows, `git rev-parse --show-toplevel` expands 8.3 short paths
+                            // (e.g. `C:\Users\RUNNER~1\...` -> `C:\Users\runneradmin\...`), so comparing
+                            // only the resolved path against walked `container_dirs` would fail to
+                            // suppress parent containers that hold a nested Git repo!
+                            git_root_os_paths.push(cand.locator.os_path.clone());
+                            let resolved_os =
+                                PathBuf::from(utf16le_bytes_to_osstring(&resolved.root.path16));
+                            if resolved_os != cand.locator.os_path {
+                                git_root_os_paths.push(resolved_os);
+                            }
                         }
 
                         let (basis_kind, record_kind, manifest_file) = match &cand.kind {
