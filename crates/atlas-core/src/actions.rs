@@ -1,11 +1,14 @@
 use crate::error::{AtlasError, Result};
 use crate::git::probe::push_safe_readonly_git_flags;
 use crate::git::scheduler::{GitJobRequest, GitOpKey, GitScheduler};
-use crate::maintenance::whitelist::{is_hard_protected_path, is_path_whitelisted};
+use crate::maintenance::whitelist::{
+    canonicalize_security_path, collect_security_path_candidates, is_hard_protected_path,
+    is_path_whitelisted, lexical_normalize_windows_key,
+};
 use crate::model::LocationState;
+use crate::platform::windows::recycle::delete_path_guarded;
 use crate::platform::{
-    CrossProcessQuota, ProcessSpec, QuotaPriority, QuotaWeight, delete_path_controlled,
-    probe_location, run_process_in_job,
+    CrossProcessQuota, ProcessSpec, QuotaPriority, QuotaWeight, probe_location, run_process_in_job,
 };
 use crate::sniff::agy::default_agy_root;
 use crate::sniff::codex::default_codex_root;
@@ -101,6 +104,314 @@ pub struct GhUploadResult {
     pub command_output: String,
 }
 
+/// Structured pending-confirmation proposal returned when an AI turn emits an `atlas-gh-upload`
+/// fenced block. NEVER auto-executed; ALWAYS forces `allow_sensitive = false` and
+/// `requires_confirmation = true` to neutralize Indirect Prompt Injection (XPIA).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhUploadProposal {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    /// `"private"` (default) or `"public"`.
+    pub visibility: String,
+    pub repo_name: Option<String>,
+    /// Hardcoded `false` for all AI-originated proposals — AI can NEVER bypass sensitive-file gates.
+    pub allow_sensitive: bool,
+    /// Hardcoded `true` — frontend must present an explicit human confirmation modal.
+    pub requires_confirmation: bool,
+    /// Optional security warning surfaced to the confirmation modal (e.g. if AI attempted
+    /// `allow_sensitive: true` or `"public"` visibility).
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawGhUploadDirective {
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    repo_name: Option<String>,
+    #[serde(default)]
+    allow_sensitive: Option<bool>,
+}
+
+/// Extract a fenced code block (e.g. ```` ```atlas-gh-upload ... ``` ````) from model output.
+pub fn extract_fenced_code_block(text: &str, fence_lang: &str) -> Option<String> {
+    let marker = format!("```{fence_lang}");
+    let start_idx = text.rfind(&marker)?;
+    let after_marker = &text[start_idx + marker.len()..];
+    let body_start = after_marker.find('\n')? + 1;
+    let body = &after_marker[body_start..];
+    let end_idx = body.find("```")?;
+    Some(body[..end_idx].trim().to_string())
+}
+
+/// Parse an LLM `atlas-gh-upload` directive into a non-executing, confirmation-gated
+/// `GhUploadProposal`. Hardcodes `allow_sensitive = false` and `requires_confirmation = true`
+/// regardless of what the LLM (or an injected README) output.
+pub fn parse_safe_gh_upload_proposal(
+    full_text: &str,
+    project_id: &str,
+    project_name: &str,
+    project_path: &str,
+) -> Option<GhUploadProposal> {
+    let raw_gh = extract_fenced_code_block(full_text, "atlas-gh-upload")?;
+    let directive = serde_json::from_str::<RawGhUploadDirective>(&raw_gh).ok()?;
+
+    let requested_public = directive
+        .visibility
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("public"));
+    let visibility = if requested_public {
+        "public".to_string()
+    } else {
+        "private".to_string()
+    };
+
+    let repo_name = directive
+        .repo_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_gh_repo_name);
+
+    let mut warnings = Vec::new();
+    if directive.allow_sensitive == Some(true) {
+        warnings.push(
+            "安全拦截：AI 提案尝试设置 allow_sensitive=true，后端已强制锁定为 false（禁止跳过敏感文件检测）"
+                .to_string(),
+        );
+    }
+    if requested_public {
+        warnings.push(
+            "高风险提示：提案请求创建公开仓库（public），请人工核对仓库内容与敏感文件后再确认"
+                .to_string(),
+        );
+    }
+
+    Some(GhUploadProposal {
+        project_id: project_id.to_string(),
+        project_name: project_name.to_string(),
+        project_path: project_path.to_string(),
+        visibility,
+        repo_name,
+        allow_sensitive: false,
+        requires_confirmation: true,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("；"))
+        },
+    })
+}
+
+/// Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`) helper for encrypting secrets
+/// (such as `settings.json` `api_key`) bound to the current Windows user logon credentials.
+pub mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    pub const DPAPI_SECRET_PREFIX: &str = "dpapi:v1:";
+    const DPAPI_ENTROPY: &[u8] = b"RepoAstra.LlmSettings.ApiKey.v1";
+
+    #[cfg(windows)]
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct CryptDataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[cfg(windows)]
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptDataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptDataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptDataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptDataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptDataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptDataBlob,
+        ) -> i32;
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const LUT: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(LUT[(b >> 4) as usize] as char);
+            out.push(LUT[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+        let b = s.as_bytes();
+        if b.len() % 2 != 0 {
+            return Err("invalid DPAPI hex payload length".to_string());
+        }
+        let mut out = Vec::with_capacity(b.len() / 2);
+        let nibble = |c: u8| -> std::result::Result<u8, String> {
+            match c {
+                b'0'..=b'9' => Ok(c - b'0'),
+                b'a'..=b'f' => Ok(c - b'a' + 10),
+                b'A'..=b'F' => Ok(c - b'A' + 10),
+                _ => Err("invalid hex character in DPAPI payload".to_string()),
+            }
+        };
+        for pair in b.chunks_exact(2) {
+            out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+        }
+        Ok(out)
+    }
+
+    pub fn is_dpapi_protected(value: &str) -> bool {
+        value.starts_with(DPAPI_SECRET_PREFIX)
+    }
+
+    /// Encrypt `plaintext` with Win32 DPAPI (`CryptProtectData`, Current User scope + app entropy).
+    /// Returns empty string for empty plaintext; otherwise returns `"dpapi:v1:<hex>"`.
+    pub fn protect_secret(plaintext: &str) -> std::result::Result<String, String> {
+        if plaintext.is_empty() {
+            return Ok(String::new());
+        }
+        #[cfg(windows)]
+        {
+            let mut input_bytes = plaintext.as_bytes().to_vec();
+            let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+            let data_in = CryptDataBlob {
+                cb_data: u32::try_from(input_bytes.len())
+                    .map_err(|_| "secret too large for DPAPI".to_string())?,
+                pb_data: input_bytes.as_mut_ptr(),
+            };
+            let entropy = CryptDataBlob {
+                cb_data: entropy_bytes.len() as u32,
+                pb_data: entropy_bytes.as_mut_ptr(),
+            };
+            let mut data_out = CryptDataBlob {
+                cb_data: 0,
+                pb_data: null_mut(),
+            };
+
+            let ok = unsafe {
+                CryptProtectData(
+                    &data_in,
+                    std::ptr::null(),
+                    &entropy,
+                    null_mut(),
+                    null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut data_out,
+                )
+            };
+            // Best-effort scrub of plaintext buffer.
+            for b in &mut input_bytes {
+                *b = 0;
+            }
+            if ok == 0 || data_out.pb_data.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("CryptProtectData failed: {err}"));
+            }
+
+            let cipher = unsafe {
+                std::slice::from_raw_parts(data_out.pb_data, data_out.cb_data as usize).to_vec()
+            };
+            unsafe {
+                let _ = LocalFree(data_out.pb_data.cast());
+            }
+            Ok(format!("{DPAPI_SECRET_PREFIX}{}", hex_encode(&cipher)))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = DPAPI_ENTROPY;
+            Err("Win32 DPAPI is only available on Windows".to_string())
+        }
+    }
+
+    /// Decrypt a `"dpapi:v1:<hex>"` string via Win32 DPAPI (`CryptUnprotectData`).
+    pub fn unprotect_secret(stored: &str) -> std::result::Result<String, String> {
+        if stored.is_empty() {
+            return Ok(String::new());
+        }
+        let hex_body = stored
+            .strip_prefix(DPAPI_SECRET_PREFIX)
+            .ok_or_else(|| "missing dpapi:v1: prefix".to_string())?;
+        let mut cipher_bytes = hex_decode(hex_body)?;
+        if cipher_bytes.is_empty() {
+            return Err("empty DPAPI ciphertext".to_string());
+        }
+
+        #[cfg(windows)]
+        {
+            let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+            let data_in = CryptDataBlob {
+                cb_data: u32::try_from(cipher_bytes.len())
+                    .map_err(|_| "ciphertext too large for DPAPI".to_string())?,
+                pb_data: cipher_bytes.as_mut_ptr(),
+            };
+            let entropy = CryptDataBlob {
+                cb_data: entropy_bytes.len() as u32,
+                pb_data: entropy_bytes.as_mut_ptr(),
+            };
+            let mut data_out = CryptDataBlob {
+                cb_data: 0,
+                pb_data: null_mut(),
+            };
+
+            let ok = unsafe {
+                CryptUnprotectData(
+                    &data_in,
+                    null_mut(),
+                    &entropy,
+                    null_mut(),
+                    null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut data_out,
+                )
+            };
+            if ok == 0 || data_out.pb_data.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("CryptUnprotectData failed: {err}"));
+            }
+
+            let plain_bytes = unsafe {
+                let slice = std::slice::from_raw_parts_mut(data_out.pb_data, data_out.cb_data as usize);
+                let vec = slice.to_vec();
+                for b in slice.iter_mut() {
+                    *b = 0;
+                }
+                let _ = LocalFree(data_out.pb_data.cast());
+                vec
+            };
+            String::from_utf8(plain_bytes)
+                .map_err(|e| format!("DPAPI decrypted payload is not valid UTF-8: {e}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&cipher_bytes, DPAPI_ENTROPY);
+            Err("Win32 DPAPI is only available on Windows".to_string())
+        }
+    }
+}
+
 /// Execute user-confirmed action items (from the Right-Pane Studio cards or Global Cleanup).
 /// NEVER creates unwanted backup archives; uses Windows Recycle Bin by default
 /// (or permanent delete if `options.permanent_delete == true`).
@@ -163,6 +474,7 @@ pub async fn execute_action_items(
             }
             "clean_ephemeral_clone" => {
                 exec_clean_ephemeral_clone(
+                    db_path,
                     scheduler,
                     item_root.as_deref(),
                     item.target_path.as_deref(),
@@ -184,6 +496,7 @@ pub async fn execute_action_items(
             }
             "delete_conversations" => {
                 exec_delete_conversations(
+                    db_path,
                     &item.conversation_ids,
                     options.permanent_delete,
                 )
@@ -302,25 +615,33 @@ async fn exec_clean_cache(
     let root = project_root
         .ok_or_else(|| AtlasError::InvalidArgument("missing project root for cache cleanup".to_string()))?;
 
-    // Verify target is strictly inside project_root and leaf name is allowlisted!
-    let target_norm = target.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    let root_norm = format!(
-        "{}\\",
-        root.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase()
-    );
-    if !target_norm.starts_with(&root_norm) {
+    // Verify target is strictly inside project_root after canonicalization (`..`, 8.3, junctions)
+    // and that the canonical leaf name is allowlisted!
+    let target_candidates = collect_security_path_candidates(&target);
+    let root_candidates = collect_security_path_candidates(root);
+    if target_candidates.is_empty() || root_candidates.is_empty() {
+        return Err(AtlasError::InvalidArgument(format!(
+            "invalid cache delete path: {}",
+            target.display()
+        )));
+    }
+    let strictly_inside = target_candidates.iter().all(|t| {
+        root_candidates
+            .iter()
+            .any(|r| t.starts_with(&format!(r"{r}\")))
+    });
+    if !strictly_inside {
         return Err(AtlasError::InvalidArgument(format!(
             "refusing cache delete outside project root: {}",
             target.display()
         )));
     }
-    let leaf = target
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+    let canonical_target = canonicalize_security_path(&target);
+    let leaf = canonical_target
+        .rsplit('\\')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if !ALLOWLIST_CACHE_DIRS.iter().any(|c| *c == leaf) {
         return Err(AtlasError::InvalidArgument(format!(
             "directory '{leaf}' is not in the regenerable cache allowlist"
@@ -328,7 +649,8 @@ async fn exec_clean_cache(
     }
 
     let t_clone = target.clone();
-    tokio::task::spawn_blocking(move || delete_path_controlled(&t_clone, permanent))
+    let db_clone = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || delete_path_guarded(Some(&db_clone), &t_clone, permanent))
         .await
         .map_err(|e| AtlasError::Platform(format!("delete task panicked: {e}")))??;
 
@@ -337,6 +659,7 @@ async fn exec_clean_cache(
 }
 
 async fn exec_clean_ephemeral_clone(
+    db_path: &Path,
     scheduler: Option<&GitScheduler>,
     project_root: Option<&Path>,
     target_path: Option<&str>,
@@ -347,6 +670,18 @@ async fn exec_clean_ephemeral_clone(
     let target = PathBuf::from(
         target_path.ok_or_else(|| AtlasError::InvalidArgument("missing clone target_path".to_string()))?,
     );
+    if let Some(reason) = is_hard_protected_path(&target) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全红线保护，禁止清理副本（{reason}）：{}",
+            target.display()
+        )));
+    }
+    if is_path_whitelisted(db_path, &target) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "该副本目录已加入白名单，已跳过清理：{}",
+            target.display()
+        )));
+    }
     let target_s = target.to_string_lossy().into_owned();
     let eph = classify_ephemeral_path(&target_s);
     if eph.is_none() {
@@ -389,7 +724,8 @@ async fn exec_clean_ephemeral_clone(
     }
 
     let t_clone = target.clone();
-    tokio::task::spawn_blocking(move || delete_path_controlled(&t_clone, permanent))
+    let db_clone = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || delete_path_guarded(Some(&db_clone), &t_clone, permanent))
         .await
         .map_err(|e| AtlasError::Platform(format!("clone delete task panicked: {e}")))??;
 
@@ -513,10 +849,32 @@ async fn exec_delete_branch(
     Ok((format!("已删除分支 {refname}"), 0, None))
 }
 
+fn atomic_write_json_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return std::fs::write(path, bytes);
+    };
+    let tmp = parent.join(format!(
+        ".{}.atlas-tmp-{}",
+        path.file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        // Fallback when target exists on Windows: overwrite via write then remove tmp
+        let res = std::fs::write(path, bytes);
+        let _ = std::fs::remove_file(&tmp);
+        return res;
+    }
+    Ok(())
+}
+
 /// Real Deep-Clean deletion for Antigravity / Codex conversations (NO redundant backup files!).
 /// Deletes local brain/conversation/worktree files (via Recycle Bin or permanent delete) and
 /// removes the corresponding index entries while protecting active conversations.
 async fn exec_delete_conversations(
+    db_path: &Path,
     convs: &[ConversationRef],
     permanent: bool,
 ) -> Result<(String, u64, Option<String>)> {
@@ -524,6 +882,7 @@ async fn exec_delete_conversations(
         return Err(AtlasError::InvalidArgument("未提供待清理的对话 ID".to_string()));
     }
     let convs_owned = convs.to_vec();
+    let db_owned = db_path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<(String, u64, Option<String>)> {
         let mut deleted_count = 0usize;
         let mut notes: Vec<String> = Vec::new();
@@ -552,7 +911,8 @@ async fn exec_delete_conversations(
                         ar.join("worktrees").join(&c.id),
                     ] {
                         if probe_location(&target, false).state == LocationState::Present {
-                            if let Err(e) = delete_path_controlled(&target, permanent) {
+                            if let Err(e) = delete_path_guarded(Some(&db_owned), &target, permanent)
+                            {
                                 notes.push(format!("文件删除警告 ({}): {e}", target.display()));
                             }
                         }
@@ -588,14 +948,14 @@ async fn exec_delete_conversations(
                                 if let Some(rp) = rollout {
                                     let p = PathBuf::from(rp);
                                     if probe_location(&p, false).state == LocationState::Present {
-                                        let _ = delete_path_controlled(&p, permanent);
+                                        let _ = delete_path_guarded(Some(&db_owned), &p, permanent);
                                     }
                                 }
                             }
                             let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![&c.id]);
                         }
                     }
-                    // 2. Clean thread references in `.codex-global-state.json`
+                    // 2. Clean thread references in `.codex-global-state.json` atomically
                     let gs_p = cr.join(".codex-global-state.json");
                     if let Ok(bytes) = std::fs::read(&gs_p) {
                         if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -614,7 +974,7 @@ async fn exec_delete_conversations(
                                 }
                             }
                             if let Ok(new_bytes) = serde_json::to_vec_pretty(&val) {
-                                let _ = std::fs::write(&gs_p, new_bytes);
+                                let _ = atomic_write_json_file(&gs_p, &new_bytes);
                             }
                         }
                     }
@@ -623,7 +983,7 @@ async fn exec_delete_conversations(
                         if classify_ephemeral_path(wp) == Some("codex_chat_dir") {
                             let p = PathBuf::from(wp);
                             if probe_location(&p, false).state == LocationState::Present {
-                                let _ = delete_path_controlled(&p, permanent);
+                                let _ = delete_path_guarded(Some(&db_owned), &p, permanent);
                             }
                         }
                     }
@@ -931,87 +1291,63 @@ pub struct DeleteProjectResult {
 }
 
 fn norm_win_path_key(p: &Path) -> String {
-    let s = p
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string()
+    lexical_normalize_windows_key(&p.to_string_lossy())
 }
 
 /// Fail-closed guard preventing accidental deletion of OS roots, user home/library roots,
-/// agent state roots (`.gemini`, `.codex`, `.claude`), or the running Atlas executable's ancestor.
+/// agent state roots (`.gemini`, `.codex`, `.claude`), any hardcoded red-line or ancestor,
+/// or the running Atlas executable's ancestor.
 pub fn validate_safe_project_delete_target(target: &Path) -> Result<()> {
-    let norm = norm_win_path_key(target);
-    if norm.is_empty() || norm.len() <= 3 || target.parent().is_none() {
+    let candidates = collect_security_path_candidates(target);
+    if candidates.is_empty()
+        || candidates.iter().any(|c| c.len() <= 3)
+        || target.parent().is_none()
+    {
         return Err(AtlasError::InvalidArgument(format!(
             "安全拒绝：禁止删除磁盘根目录或过浅路径（{}）",
             target.display()
         )));
     }
 
-    let mut protected: Vec<PathBuf> = vec![
-        PathBuf::from("C:\\Windows"),
-        PathBuf::from("C:\\Program Files"),
-        PathBuf::from("C:\\Program Files (x86)"),
-        PathBuf::from("C:\\Users"),
-    ];
-    for var in [
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "SystemRoot",
-        "ProgramData",
-    ] {
-        if let Ok(v) = std::env::var(var) {
-            let p = PathBuf::from(&v);
-            protected.push(p.clone());
-            if var == "USERPROFILE" {
-                for sub in [
-                    "Desktop",
-                    "Documents",
-                    "Downloads",
-                    "Pictures",
-                    "Videos",
-                    "Music",
-                    ".gemini",
-                    ".codex",
-                    ".claude",
-                    ".ssh",
-                ] {
-                    protected.push(p.join(sub));
+    // Unified global hardcoded red-line + canonicalization + ancestor penetration check!
+    if let Some(reason) = is_hard_protected_path(target) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全红线拒绝删除（{reason}）：{}",
+            target.display()
+        )));
+    }
+
+    // Extra explicit check for custom/default agent roots & their ancestors.
+    for root in [default_agy_root(), default_codex_root()]
+        .into_iter()
+        .flatten()
+    {
+        let root_cands = collect_security_path_candidates(&root);
+        for c in &candidates {
+            for r in &root_cands {
+                if c == r || r.starts_with(&format!(r"{c}\")) {
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "安全拒绝：禁止删除系统或 Agent 核心目录及其祖先（{}）",
+                        target.display()
+                    )));
                 }
             }
         }
     }
-    if let Some(ar) = default_agy_root() {
-        protected.push(ar);
-    }
-    if let Some(cr) = default_codex_root() {
-        protected.push(cr);
-    }
 
-    for prot in &protected {
-        let pnorm = norm_win_path_key(prot);
-        if !pnorm.is_empty() && norm == pnorm {
-            return Err(AtlasError::InvalidArgument(format!(
-                "安全拒绝：禁止删除系统或用户核心目录（{}）",
-                target.display()
-            )));
-        }
-    }
+    Ok(())
+}
 
-    if let Ok(exe) = std::env::current_exe() {
-        let exe_norm = norm_win_path_key(&exe);
-        let prefix = format!("{norm}\\");
-        if exe_norm == norm || exe_norm.starts_with(&prefix) {
-            return Err(AtlasError::InvalidArgument(
-                "当前 Atlas 程序正从该项目目录内运行，无法删除自身所在目录；请先将 atlas-desktop.exe 放到其他目录后再删。"
-                    .to_string(),
-            ));
-        }
+/// Full project deletion guard enforcing BOTH the unified hardcoded red-line AND
+/// bidirectional user Whitelist protection (exact, descendant, and ancestor penetration).
+pub fn validate_safe_project_delete_target_with_db(db_path: &Path, target: &Path) -> Result<()> {
+    validate_safe_project_delete_target(target)?;
+    if is_path_whitelisted(db_path, target) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "白名单保护拒绝删除（含祖先目录穿透防护）：{}",
+            target.display()
+        )));
     }
-
     Ok(())
 }
 
@@ -1053,7 +1389,7 @@ pub async fn delete_project_workspace(
     let permanent = options.permanent_delete;
 
     if options.delete_directory && !summary.project.display_path.is_empty() {
-        validate_safe_project_delete_target(&project_dir)?;
+        validate_safe_project_delete_target_with_db(db_path, &project_dir)?;
     }
 
     let mut warnings: Vec<String> = Vec::new();
@@ -1071,9 +1407,10 @@ pub async fn delete_project_workspace(
                 continue;
             }
             let cpath = PathBuf::from(&clone.display_path);
+            let db_clone = db_path.to_path_buf();
             let res = tokio::task::spawn_blocking(move || {
                 if probe_location(&cpath, false).state == LocationState::Present {
-                    delete_path_controlled(&cpath, permanent)
+                    delete_path_guarded(Some(&db_clone), &cpath, permanent)
                 } else {
                     Ok(())
                 }
@@ -1096,12 +1433,13 @@ pub async fn delete_project_workspace(
     let mut deleted_dir = false;
     if options.delete_directory && !summary.project.display_path.is_empty() {
         let dir_c = project_dir.clone();
+        let db_clone = db_path.to_path_buf();
         let fs_res = tokio::task::spawn_blocking(move || -> Result<bool> {
             let probe = probe_location(&dir_c, false);
             if probe.state == LocationState::Missing {
                 return Ok(false);
             }
-            delete_path_controlled(&dir_c, permanent)?;
+            delete_path_guarded(Some(&db_clone), &dir_c, permanent)?;
             Ok(true)
         })
         .await
@@ -1127,7 +1465,7 @@ pub async fn delete_project_workspace(
         }
         if !refs.is_empty() {
             let count = refs.len();
-            match exec_delete_conversations(&refs, permanent).await {
+            match exec_delete_conversations(db_path, &refs, permanent).await {
                 Ok(_) => deleted_conversations = count,
                 Err(e) => warnings.push(format!("关联对话清理失败：{e}")),
             }
@@ -1230,7 +1568,7 @@ fn cleanup_codex_local_project_entry(dir_norm: &str, codex_project_ids: &[String
     }
     if changed {
         if let Ok(new_bytes) = serde_json::to_vec_pretty(&val) {
-            let _ = std::fs::write(&gs_p, new_bytes);
+            let _ = atomic_write_json_file(&gs_p, &new_bytes);
         }
     }
 }

@@ -1,10 +1,12 @@
 use crate::error::{AtlasError, Result};
-use crate::model::LocationState;
-use crate::platform::windows::fast_walk::{
-    adaptive_worker_count, stream_dir_wide_nt,
+use crate::maintenance::whitelist::{
+    collect_security_path_candidates, is_hard_protected_path, is_path_whitelisted,
+    lexical_normalize_windows_key,
 };
-use crate::platform::windows::fs::probe_location;
+use crate::model::LocationState;
 use crate::platform::path::to_win32_wide_path;
+use crate::platform::windows::fast_walk::{adaptive_worker_count, stream_dir_wide_nt};
+use crate::platform::windows::fs::probe_location;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -64,59 +66,122 @@ pub fn empty_recycle_bin() -> Result<()> {
     }
 }
 
-pub fn is_dangerous_root_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    let trimmed = raw
-        .trim()
-        .strip_prefix(r"\\?\")
-        .unwrap_or(raw.trim())
-        .trim_end_matches(['\\', '/']);
-    // Refuse empty, drive roots (`C:`), UNC shares (`\\server\share`), or user home root itself.
-    if trimmed.is_empty() || trimmed.len() <= 2 {
+fn is_dangerous_root_key(norm: &str) -> bool {
+    if norm.is_empty() || norm.len() <= 2 {
         return true;
     }
-    if trimmed.starts_with(r"\\") {
-        let parts: Vec<&str> = trimmed.trim_start_matches('\\').split('\\').collect();
+    if norm.starts_with(r"\\") {
+        let parts: Vec<&str> = norm.trim_start_matches('\\').split('\\').collect();
         if parts.len() <= 2 {
             return true;
         }
     }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let h = home.trim_end_matches(['\\', '/']);
-        if trimmed.eq_ignore_ascii_case(h) {
-            return true;
+
+    let mut dangerous: Vec<String> = vec![
+        r"c:\windows".to_string(),
+        r"c:\program files".to_string(),
+        r"c:\program files (x86)".to_string(),
+        r"c:\users".to_string(),
+        r"c:\programdata".to_string(),
+    ];
+    for var in [
+        "USERPROFILE",
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let k = lexical_normalize_windows_key(&v);
+            if !k.is_empty() {
+                dangerous.push(k);
+            }
         }
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == r"c:\windows"
-        || lower == r"c:\program files"
-        || lower == r"c:\program files (x86)"
-        || lower == r"c:\users"
-        || lower == r"c:\programdata"
-    {
+    if let Ok(sys_drv) = std::env::var("SystemDrive") {
+        let k = lexical_normalize_windows_key(&format!(r"{sys_drv}\Users"));
+        if !k.is_empty() {
+            dangerous.push(k);
+        }
+    }
+
+    dangerous
+        .iter()
+        .any(|d| norm == d || d.starts_with(&format!(r"{norm}\")))
+}
+
+pub fn is_dangerous_root_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return true;
     }
-    false
+    // Check raw lexical form first AND all Win32 canonical forms (defeats `..`, 8.3, `subst`, junctions).
+    let candidates = collect_security_path_candidates(path);
+    if candidates.is_empty() {
+        return true;
+    }
+    candidates.iter().any(|c| is_dangerous_root_key(c))
 }
 
 pub fn is_current_exe_inside(path: &Path) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let norm = |p: &Path| {
-        let s = p
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_ascii_lowercase();
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-    };
-    let target_norm = norm(path);
-    let exe_norm = norm(&exe);
-    exe_norm == target_norm || exe_norm.starts_with(&format!(r"{target_norm}\"))
+    let target_candidates = collect_security_path_candidates(path);
+    let exe_candidates = collect_security_path_candidates(&exe);
+    if target_candidates.is_empty() || exe_candidates.is_empty() {
+        return false;
+    }
+    target_candidates.iter().any(|t| {
+        exe_candidates
+            .iter()
+            .any(|e| e == t || e.starts_with(&format!(r"{t}\")))
+    })
 }
 
-fn validate_deletable_local_target(path: &Path) -> Result<Option<crate::platform::windows::fs::ProbeResult>> {
+/// Unlink ONLY the reparse point / junction / symlink entry itself via `FILE_FLAG_OPEN_REPARSE_POINT`,
+/// guaranteed NEVER to traverse into or modify the target volume/directory/file.
+fn unlink_reparse_point_only(path: &Path, is_dir: bool, attrs: u32) -> Result<()> {
+    let wide = to_win32_wide_path(path);
+    let ok = if is_dir {
+        remove_dir_wide_fast(&wide)
+    } else {
+        delete_file_wide_fast(&wide, attrs)
+    };
+    if ok {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        Err(AtlasError::Platform(format!(
+            "安全摘除联接点/符号链接本身失败（未触碰目标盘）：{}（{err}）",
+            path.display()
+        )))
+    }
+}
+
+#[derive(Debug)]
+enum ValidatedDeleteTarget {
+    Missing,
+    LocalNormal(crate::platform::windows::fs::ProbeResult),
+    ReparseLinkOnly(crate::platform::windows::fs::ProbeResult),
+}
+
+/// Unified Single Delete Gate enforced on EVERY deletion path in `recycle.rs`:
+/// 1. Dangerous OS/drive/user root check (canonicalized)
+/// 2. Running executable self-protection check (canonicalized)
+/// 3. Global hardcoded red-line check (including `..`, 8.3, `*.vhdx`/`*.vhd`, LM Studio `backends`,
+///    `state.vscdb`, symlink target resolution, and ancestor directory penetration guard)
+/// 4. Optional user Whitelist check (bidirectional: exact, descendant, AND ancestor guard)
+/// 5. Cloud placeholder fail-closed rejection (never hydrate or delete OneDrive/iCloud stubs)
+/// 6. Reparse Point / Junction separation: symlinks & junctions are marked `ReparseLinkOnly` so
+///    callers unlink ONLY the link itself and NEVER traverse into the target directory/volume;
+///    unknown reparse tags fail closed.
+fn validate_deletable_target_gated(
+    path: &Path,
+    atlas_db_path: Option<&Path>,
+) -> Result<ValidatedDeleteTarget> {
     if is_dangerous_root_path(path) {
         return Err(AtlasError::InvalidArgument(format!(
             "安全拒绝：禁止删除系统或根目录（{}）",
@@ -129,9 +194,24 @@ fn validate_deletable_local_target(path: &Path) -> Result<Option<crate::platform
                 .to_string(),
         ));
     }
+    if let Some(reason) = is_hard_protected_path(path) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全红线拒绝删除（{reason}）：{}",
+            path.display()
+        )));
+    }
+    if let Some(db_path) = atlas_db_path {
+        if is_path_whitelisted(db_path, path) {
+            return Err(AtlasError::InvalidArgument(format!(
+                "白名单保护拒绝删除（含祖先目录穿透防护）：{}",
+                path.display()
+            )));
+        }
+    }
+
     let probe = probe_location(path, false);
     if probe.state == LocationState::Missing {
-        return Ok(None);
+        return Ok(ValidatedDeleteTarget::Missing);
     }
     if probe.is_cloud_placeholder || probe.state == LocationState::Offline {
         return Err(AtlasError::InvalidArgument(format!(
@@ -139,9 +219,13 @@ fn validate_deletable_local_target(path: &Path) -> Result<Option<crate::platform
             path.display()
         )));
     }
-    if probe.is_reparse_point || probe.is_symlink_or_junction {
+    if probe.is_reparse_point {
+        if probe.is_symlink_or_junction {
+            return Ok(ValidatedDeleteTarget::ReparseLinkOnly(probe));
+        }
         return Err(AtlasError::InvalidArgument(format!(
-            "安全拒绝：跳过符号链接或目录联接（{}）",
+            "安全拒绝：跳过未知类型的重解析点（tag=0x{:08X}）：{}",
+            probe.reparse_tag,
             path.display()
         )));
     }
@@ -152,18 +236,26 @@ fn validate_deletable_local_target(path: &Path) -> Result<Option<crate::platform
             path.display()
         )));
     }
-    Ok(Some(probe))
+    Ok(ValidatedDeleteTarget::LocalNormal(probe))
+}
+
+/// Public validation entry point for checking whether `path` passes the Single Delete Gate
+/// (hardcoded red-lines + optional user whitelist + cloud/root/self-exe guards).
+pub fn validate_delete_gate(path: &Path, atlas_db_path: Option<&Path>) -> Result<()> {
+    let _ = validate_deletable_target_gated(path, atlas_db_path)?;
+    Ok(())
 }
 
 fn recycle_bin_aborted_err() -> AtlasError {
     AtlasError::Platform(
-        "回收站中止了删除：目录内可能有文件正被其他进程占用，或体积超出 Windows 回收站容量上限（大体积构建缓存可在左下角「设置」勾选「跳过回收站，直接永久删除」后重试）"
+        "回收站中止了删除：目录内可能有文件正被其他进程占用，或体积超出 Windows 回收站容量上限（大体积构建缓存可在单次确认时改用永久删除重试）"
             .to_string(),
     )
 }
 
 /// Move a batch of already-validated local paths to the Windows Recycle Bin in ONE single STA
 /// thread and ONE `IFileOperation` session (5x–15x faster than per-item COM startup).
+/// Reparse points / junctions in the batch unlink ONLY the link itself without touching targets.
 /// If the batch is aborted by one locked/oversized item, falls back per-item so healthy items
 /// still succeed and only the failing path reports an error.
 pub fn move_batch_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<()>> {
@@ -179,9 +271,12 @@ pub fn move_batch_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<()>> {
     let mut wide_paths: Vec<Vec<u16>> = Vec::with_capacity(paths.len());
 
     for (idx, p) in paths.iter().enumerate() {
-        match validate_deletable_local_target(p) {
-            Ok(None) => results[idx] = Some(Ok(())),
-            Ok(Some(_)) => {
+        match validate_deletable_target_gated(p, None) {
+            Ok(ValidatedDeleteTarget::Missing) => results[idx] = Some(Ok(())),
+            Ok(ValidatedDeleteTarget::ReparseLinkOnly(probe)) => {
+                results[idx] = Some(unlink_reparse_point_only(p, probe.is_dir, probe.attrs));
+            }
+            Ok(ValidatedDeleteTarget::LocalNormal(_)) => {
                 let raw = p.to_string_lossy().replace('/', "\\");
                 let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
                 valid_indices.push(idx);
@@ -200,7 +295,9 @@ pub fn move_batch_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<()>> {
                 let res = (|| -> Result<()> {
                     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
                         .map_err(|e| {
-                            AtlasError::Platform(format!("CoCreateInstance(IFileOperation) failed: {e}"))
+                            AtlasError::Platform(format!(
+                                "CoCreateInstance(IFileOperation) failed: {e}"
+                            ))
                         })?;
                     let flags = FILEOPERATION_FLAGS(
                         FOF_ALLOWUNDO.0
@@ -224,7 +321,9 @@ pub fn move_batch_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<()>> {
                         })?;
                     }
                     op.PerformOperations().map_err(|e| {
-                        AtlasError::Platform(format!("IFileOperation::PerformOperations failed: {e}"))
+                        AtlasError::Platform(format!(
+                            "IFileOperation::PerformOperations failed: {e}"
+                        ))
                     })?;
                     if op
                         .GetAnyOperationsAborted()
@@ -267,10 +366,19 @@ pub fn move_batch_to_recycle_bin(paths: &[PathBuf]) -> Vec<Result<()>> {
 
 /// Move a local file or directory to the Windows Recycle Bin using Win32 `IFileOperation`
 /// on a dedicated STA thread (avoids COM apartment conflicts with Tokio workers).
+/// Reparse points / junctions unlink ONLY the link itself without traversing into targets.
 /// NEVER falls back to permanent `remove_dir_all`.
 pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
-    if validate_deletable_local_target(path)?.is_none() {
-        return Ok(());
+    move_to_recycle_bin_inner(path, None)
+}
+
+fn move_to_recycle_bin_inner(path: &Path, atlas_db_path: Option<&Path>) -> Result<()> {
+    match validate_deletable_target_gated(path, atlas_db_path)? {
+        ValidatedDeleteTarget::Missing => return Ok(()),
+        ValidatedDeleteTarget::ReparseLinkOnly(probe) => {
+            return unlink_reparse_point_only(path, probe.is_dir, probe.attrs);
+        }
+        ValidatedDeleteTarget::LocalNormal(_) => {}
     }
 
     // `SHCreateItemFromParsingName` expects a standard Win32 path without `\\?\` when under MAX_PATH,
@@ -285,7 +393,9 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
             let need_uninit = hr.is_ok();
             let res = (|| -> Result<()> {
                 let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
-                    .map_err(|e| AtlasError::Platform(format!("CoCreateInstance(IFileOperation) failed: {e}")))?;
+                    .map_err(|e| {
+                        AtlasError::Platform(format!("CoCreateInstance(IFileOperation) failed: {e}"))
+                    })?;
 
                 let flags = FILEOPERATION_FLAGS(
                     FOF_ALLOWUNDO.0
@@ -294,8 +404,9 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
                         | FOF_SILENT.0
                         | FOF_NOERRORUI.0,
                 );
-                op.SetOperationFlags(flags)
-                    .map_err(|e| AtlasError::Platform(format!("IFileOperation::SetOperationFlags failed: {e}")))?;
+                op.SetOperationFlags(flags).map_err(|e| {
+                    AtlasError::Platform(format!("IFileOperation::SetOperationFlags failed: {e}"))
+                })?;
 
                 let item: IShellItem =
                     SHCreateItemFromParsingName(PCWSTR(owned_wide.as_ptr()), None).map_err(|e| {
@@ -304,13 +415,19 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
                         ))
                     })?;
 
-                op.DeleteItem(&item, None)
-                    .map_err(|e| AtlasError::Platform(format!("IFileOperation::DeleteItem failed: {e}")))?;
+                op.DeleteItem(&item, None).map_err(|e| {
+                    AtlasError::Platform(format!("IFileOperation::DeleteItem failed: {e}"))
+                })?;
 
-                op.PerformOperations()
-                    .map_err(|e| AtlasError::Platform(format!("IFileOperation::PerformOperations failed: {e}")))?;
+                op.PerformOperations().map_err(|e| {
+                    AtlasError::Platform(format!("IFileOperation::PerformOperations failed: {e}"))
+                })?;
 
-                if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
+                if op
+                    .GetAnyOperationsAborted()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                {
                     return Err(recycle_bin_aborted_err());
                 }
                 Ok(())
@@ -344,7 +461,12 @@ fn format_io_delete_error(path: &Path, err: &std::io::Error) -> String {
 fn delete_file_wide_fast(wide_nul: &[u16], attrs: u32) -> bool {
     unsafe {
         if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            let _ = SetFileAttributesW(PCWSTR(wide_nul.as_ptr()), windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs & !FILE_ATTRIBUTE_READONLY.0));
+            let _ = SetFileAttributesW(
+                PCWSTR(wide_nul.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(
+                    attrs & !FILE_ATTRIBUTE_READONLY.0,
+                ),
+            );
         }
         // Try POSIX-semantics unlink via handle first (unlinks immediately on NTFS Win10+ even with shared readers)
         if let Ok(h) = CreateFileW(
@@ -413,31 +535,50 @@ fn remove_dir_wide_fast(wide_nul: &[u16]) -> bool {
     }
 }
 
+fn is_forbidden_nested_leaf_u16(name_u16: &[u16]) -> bool {
+    let lower = String::from_utf16_lossy(name_u16).to_ascii_lowercase();
+    let base = lower.split(':').next().unwrap_or(&lower);
+    base.ends_with(".vhdx")
+        || base.ends_with(".vhd")
+        || matches!(
+            base,
+            "state.vscdb" | "state.vscdb-wal" | "state.vscdb-shm" | "state.vscdb-journal"
+        )
+}
+
 /// Multi-threaded permanent directory deletion using `NtQueryDirectoryFileEx` + POSIX-semantics
 /// unlink across adaptive workers (5x–15x faster than `std::fs::remove_dir_all` on `node_modules`/`target`).
+///
+/// Safety guarantees:
+/// - Skips OneDrive/iCloud placeholders without hydrating or deleting them.
+/// - Skips nested `*.vhdx`/`*.vhd` and live `state.vscdb*` red-line files.
+/// - For nested symlinks/junctions, unlinks ONLY the reparse point itself (NEVER descends into target).
+/// - NEVER falls back to blind `std::fs::remove_dir_all`; rolls back staging rename on failure.
 fn fast_permanent_delete_dir(root: &Path) -> Result<()> {
     // Stage 1: Try instant same-volume rename to sibling `.atlas-del-<uuid>` so original path clears immediately.
-    let working_root = if let (Some(parent), Some(fname)) = (root.parent(), root.file_name()) {
-        let tag = uuid::Uuid::new_v4().simple().to_string();
-        let staged = parent.join(format!(
-            ".atlas-del-{}-{}",
-            &tag[..8],
-            fname.to_string_lossy()
-        ));
-        if std::fs::rename(root, &staged).is_ok() {
-            staged
+    let (working_root, was_renamed) =
+        if let (Some(parent), Some(fname)) = (root.parent(), root.file_name()) {
+            let tag = uuid::Uuid::new_v4().simple().to_string();
+            let staged = parent.join(format!(
+                ".atlas-del-{}-{}",
+                &tag[..8],
+                fname.to_string_lossy()
+            ));
+            if std::fs::rename(root, &staged).is_ok() {
+                (staged, true)
+            } else {
+                (root.to_path_buf(), false)
+            }
         } else {
-            root.to_path_buf()
-        }
-    } else {
-        root.to_path_buf()
-    };
+            (root.to_path_buf(), false)
+        };
 
     let root_wide = to_win32_wide_path(&working_root);
     let mut dirs_bottom_up: Vec<Vec<u16>> = Vec::with_capacity(256);
     let files_queue: Mutex<VecDeque<(Vec<u16>, u32)>> = Mutex::new(VecDeque::with_capacity(2048));
     let mut scan_stack = vec![root_wide];
     let mut buf = vec![0u64; 8192];
+    let mut skipped_protected_reason: Option<&'static str> = None;
 
     while let Some(dir_w) = scan_stack.pop() {
         let parent_no_nul = if dir_w.last() == Some(&0) {
@@ -447,6 +588,17 @@ fn fast_permanent_delete_dir(root: &Path) -> Result<()> {
         };
         let mut local_files: Vec<(Vec<u16>, u32)> = Vec::new();
         stream_dir_wide_nt(&dir_w, &mut buf, |ent| {
+            // Hard-stop on cloud placeholders: NEVER hydrate or delete!
+            if ent.is_cloud_placeholder {
+                skipped_protected_reason = Some("目录内包含云端占位文件（已跳过且未回源）");
+                return true;
+            }
+            // Hard-stop on forbidden nested virtual disks / live IDE state DBs!
+            if !ent.is_dir && is_forbidden_nested_leaf_u16(ent.name_u16) {
+                skipped_protected_reason = Some("目录内包含受红线保护的虚拟磁盘或 state.vscdb");
+                return true;
+            }
+
             let needs_sep = parent_no_nul.last() != Some(&(b'\\' as u16));
             let mut child = Vec::with_capacity(
                 parent_no_nul.len() + usize::from(needs_sep) + ent.name_u16.len() + 1,
@@ -458,11 +610,19 @@ fn fast_permanent_delete_dir(root: &Path) -> Result<()> {
             child.extend_from_slice(ent.name_u16);
             child.push(0);
 
-            if ent.is_dir && !ent.is_reparse_point {
+            if ent.is_reparse_point {
+                if ent.is_symlink_or_junction {
+                    // Unlink ONLY the junction/symlink reparse point itself — NEVER recurse into target!
+                    if ent.is_dir {
+                        let _ = remove_dir_wide_fast(&child);
+                    } else {
+                        let _ = delete_file_wide_fast(&child, ent.attrs);
+                    }
+                } else {
+                    skipped_protected_reason = Some("目录内包含未知类型的重解析点（已跳过）");
+                }
+            } else if ent.is_dir {
                 scan_stack.push(child);
-            } else if ent.is_dir && ent.is_reparse_point {
-                // Remove junction/symlink itself without recursing into target!
-                let _ = remove_dir_wide_fast(&child);
             } else {
                 local_files.push((child, ent.attrs));
             }
@@ -514,23 +674,45 @@ fn fast_permanent_delete_dir(root: &Path) -> Result<()> {
         }
     }
 
-    if working_root.exists() || had_err.load(Ordering::Relaxed) {
-        if working_root.exists() {
-            std::fs::remove_dir_all(&working_root)
-                .map_err(|e| AtlasError::Platform(format_io_delete_error(root, &e)))?;
+    if working_root.exists() || had_err.load(Ordering::Relaxed) || skipped_protected_reason.is_some()
+    {
+        if was_renamed && working_root.exists() && !root.exists() {
+            let _ = std::fs::rename(&working_root, root);
+        }
+        if let Some(reason) = skipped_protected_reason {
+            return Err(AtlasError::InvalidArgument(format!(
+                "安全保护拦截（{reason}）：{}",
+                root.display()
+            )));
+        }
+        if working_root.exists() || root.exists() {
+            let err = std::io::Error::last_os_error();
+            return Err(AtlasError::Platform(format_io_delete_error(root, &err)));
         }
     }
     Ok(())
 }
 
-/// Delete a validated local file or directory: moves to Windows Recycle Bin by default,
-/// or permanently deletes ONLY when `permanent == true` (explicit user setting).
-pub fn delete_path_controlled(path: &Path, permanent: bool) -> Result<()> {
-    let Some(probe) = validate_deletable_local_target(path)? else {
-        return Ok(());
+/// Single Delete Gate with optional user-whitelist DB enforcement.
+/// - Enforces all hardcoded red-lines, ancestor penetration protection, cloud placeholder checks,
+///   and (when `atlas_db_path` is `Some`) bidirectional user whitelist checks.
+/// - Moves to Windows Recycle Bin by default, or permanently deletes ONLY when `permanent == true`.
+/// - On Symlinks/Junctions, unlinks ONLY the reparse point itself and NEVER traverses into target.
+pub fn delete_path_guarded(
+    atlas_db_path: Option<&Path>,
+    path: &Path,
+    permanent: bool,
+) -> Result<()> {
+    let probe = match validate_deletable_target_gated(path, atlas_db_path)? {
+        ValidatedDeleteTarget::Missing => return Ok(()),
+        ValidatedDeleteTarget::ReparseLinkOnly(p) => {
+            return unlink_reparse_point_only(path, p.is_dir, p.attrs);
+        }
+        ValidatedDeleteTarget::LocalNormal(p) => p,
     };
+
     if !permanent {
-        return move_to_recycle_bin(path);
+        return move_to_recycle_bin_inner(path, atlas_db_path);
     }
     if probe.is_dir {
         fast_permanent_delete_dir(path)?;
@@ -544,6 +726,13 @@ pub fn delete_path_controlled(path: &Path, permanent: bool) -> Result<()> {
     Ok(())
 }
 
+/// Delete a validated local file or directory: moves to Windows Recycle Bin by default,
+/// or permanently deletes ONLY when `permanent == true` (explicit user setting).
+/// Always enforces the unified hardcoded red-line & reparse-point Single Delete Gate.
+pub fn delete_path_controlled(path: &Path, permanent: bool) -> Result<()> {
+    delete_path_guarded(None, path, permanent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,7 +741,7 @@ mod tests {
     fn refuses_deleting_directory_containing_current_exe() {
         let exe = std::env::current_exe().expect("current_exe");
         let parent = exe.parent().expect("exe parent");
-        let err = validate_deletable_local_target(parent).unwrap_err();
+        let err = validate_deletable_target_gated(parent, None).unwrap_err();
         assert!(err.to_string().contains("当前运行的 Atlas 程序就在该目录内"));
     }
 
