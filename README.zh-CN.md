@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/内核-Rust%202024%20%2B%20Win32%20NT-1c1917?style=flat-square" alt="Rust + Win32 NT" />
   <img src="https://img.shields.io/badge/界面-Tauri%20v2%20%2B%20React%2019-1c1917?style=flat-square" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/安全-默认零%20UAC%20%C2%B7%20优先回收站-146c42?style=flat-square" alt="Zero UAC" />
-  <img src="https://img.shields.io/badge/协议-MIT-57534e?style=flat-square" alt="MIT License" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/协议-MITNC--1.0%20(NO%20CLAUDE)-b91c1c?style=flat-square" alt="MITNC-1.0 (NO CLAUDE) 协议" /></a>
 </p>
 
 <p>
@@ -188,6 +188,8 @@ Atlas 的设计与实现受益于以下极具标杆意义的开源项目与经�
 
 ---
 
-## 开源协议
+## 许可协议
 
-基于 [MIT License](LICENSE) 开源。
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，源自 [`the-shop/mitnc`](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)）。
+
+该协议属于**源码可用协议**（非 OSI 传统开源协议）：除 Anthropic, PBC 及其关联实体与模型/爬虫系统外，其余所有个人、开发者与企业均享有完整、免费的 MIT 式使用、修改、分发与商用权限；同时明确保留针对 Anthropic / Claude 的全部权利（含欧盟指令 2019/790 第 4(3) 条文本与数据挖掘保留）。

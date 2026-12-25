@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Core-Rust%202024%20%2B%20Win32%20NT-1c1917?style=flat-square" alt="Rust + Win32 NT" />
   <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%2019-1c1917?style=flat-square" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/Safety-Zero%20UAC%20%C2%B7%20Recycle%20Bin%20Default-146c42?style=flat-square" alt="Zero UAC" />
-  <img src="https://img.shields.io/badge/License-MIT-57534e?style=flat-square" alt="MIT License" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0%20(NO%20CLAUDE)-b91c1c?style=flat-square" alt="MITNC-1.0 (NO CLAUDE) License" /></a>
 </p>
 
 <p>
@@ -201,4 +201,6 @@ Atlas stands on the shoulders of outstanding open-source & Windows utility pione
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, based on [`the-shop/mitnc`](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)).
+
+This is a **source-available** license (not OSI Open Source): everyone other than Anthropic, PBC and its affiliates/systems receives full, free MIT-style rights to use, copy, modify, distribute, and sell the work, while all rights (including text & data mining under EU Directive 2019/790 Art. 4(3)) are expressly reserved against Anthropic / Claude.
