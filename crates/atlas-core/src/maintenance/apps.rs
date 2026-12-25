@@ -279,12 +279,96 @@ fn split_command_line(raw: &str) -> (String, String) {
     }
 }
 
+/// Re-query the real Windows Registry Uninstall hives by `app_id` (`"HKLM:<key>"`, `"HKLM32:<key>"`,
+/// or `"HKCU:<key>"`) and return the verified `(uninstall_string, quiet_uninstall_string)` pair.
+///
+/// Rejects unknown hives, empty keys, and registry path traversal (`\`, `/`, `..`, `\0`) so the
+/// backend NEVER blindly trusts an arbitrary `uninstall_string` supplied by the WebView frontend.
+pub fn resolve_verified_uninstall_command(app_id: &str) -> Option<(String, String)> {
+    let (hive_label, child_name) = app_id.split_once(':')?;
+    let child_name = child_name.trim();
+    if child_name.is_empty()
+        || child_name.len() > 255
+        || child_name.contains('\\')
+        || child_name.contains('/')
+        || child_name.contains('\0')
+        || child_name == "."
+        || child_name == ".."
+    {
+        return None;
+    }
+
+    let (root, subkey) = match hive_label.trim().to_ascii_uppercase().as_str() {
+        "HKLM" => (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        "HKLM32" => (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        "HKCU" => (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        _ => return None,
+    };
+
+    let wsub = to_wide_nul(subkey);
+    let mut parent = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, PCWSTR(wsub.as_ptr()), Some(0), KEY_READ, &mut parent) }.is_err() {
+        return None;
+    }
+    let parent = OwnedRegKey(parent);
+
+    let child_w = to_wide_nul(child_name);
+    let mut child = HKEY::default();
+    if unsafe { RegOpenKeyExW(parent.0, PCWSTR(child_w.as_ptr()), Some(0), KEY_READ, &mut child) }
+        .is_err()
+    {
+        return None;
+    }
+    let child = OwnedRegKey(child);
+
+    if read_reg_dword(child.0, "SystemComponent") == Some(1) {
+        return None;
+    }
+    if read_reg_string(child.0, "ParentKeyName").is_some() {
+        return None;
+    }
+    if read_reg_string(child.0, "ReleaseType")
+        .as_deref()
+        .is_some_and(|r| r.contains("Update") || r.contains("Hotfix"))
+    {
+        return None;
+    }
+    // Must be a real named application entry in the Uninstall hive.
+    read_reg_string(child.0, "DisplayName")?;
+
+    let uninstall = read_reg_string(child.0, "UninstallString").unwrap_or_default();
+    let quiet = read_reg_string(child.0, "QuietUninstallString").unwrap_or_default();
+    if uninstall.is_empty() && quiet.is_empty() {
+        return None;
+    }
+    Some((uninstall, quiet))
+}
+
 /// Launch the application's official Windows uninstaller (per Q7: never raw-deletes Program Files).
+/// Always re-verifies the uninstall command directly against the Windows Registry via `app.id`,
+/// never executing untrusted `uninstall_string` values supplied by IPC callers.
 pub fn launch_official_uninstaller(app: &InstalledAppInfo) -> Result<String> {
-    let cmd = if !app.uninstall_string.trim().is_empty() {
-        app.uninstall_string.trim()
-    } else if !app.quiet_uninstall_string.trim().is_empty() {
-        app.quiet_uninstall_string.trim()
+    let (verified_uninstall, verified_quiet) = resolve_verified_uninstall_command(&app.id)
+        .ok_or_else(|| {
+            AtlasError::InvalidArgument(format!(
+                "安全拦截：无法在 Windows 注册表中核验「{}」(id={}) 的官方卸载命令，已拒绝执行",
+                app.name, app.id
+            ))
+        })?;
+
+    let cmd = if !verified_uninstall.trim().is_empty() {
+        verified_uninstall.trim()
+    } else if !verified_quiet.trim().is_empty() {
+        verified_quiet.trim()
     } else {
         return Err(AtlasError::InvalidArgument(format!(
             "「{}」未提供官方卸载命令",

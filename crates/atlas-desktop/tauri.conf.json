@@ -32,7 +32,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420"
+      "csp": "default-src 'self' tauri:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: tauri:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost tauri:"
     }
   },
   "bundle": {
