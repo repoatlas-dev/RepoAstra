@@ -111,10 +111,14 @@ fn ollama_complete_dag_detects_orphans_partials_and_shared_layers() {
     write_bytes(&root.join("blobs").join(format!("sha256-{model_b_wt}")), &vec![3u8; 32768]);
     write_bytes(&root.join("blobs").join(format!("sha256-{orphan_hex}")), &vec![4u8; 12288]);
 
-    let unlocked_partial = root.join("blobs").join("sha256-5555555555555555-partial-0");
+    let unlocked_partial = root
+        .join("blobs")
+        .join("sha256-5555555555555555555555555555555555555555555555555555555555555555-partial-0");
     write_bytes(&unlocked_partial, &vec![5u8; 8192]);
 
-    let locked_partial = root.join("blobs").join("sha256-6666666666666666-partial-1");
+    let locked_partial = root
+        .join("blobs")
+        .join("sha256-6666666666666666666666666666666666666666666666666666666666666666-partial-1");
     write_bytes(&locked_partial, &vec![6u8; 8192]);
     // Keep a live open handle on `locked_partial` to simulate an active `ollama pull`.
     let _active_pull_guard = File::open(&locked_partial).unwrap();
@@ -610,7 +614,54 @@ fn receipt_privacy_verifier_catches_tampered_leak() {
         .expect_err("privacy verifier MUST catch injected paths, secrets, and usernames");
     assert!(errs.iter().any(|e| e.contains("windows_drive_path")));
     assert!(errs.iter().any(|e| e.contains("secret_sk_token")));
-    assert!(errs.iter().any(|e| e.contains("alice_secret")));
+    assert!(errs.iter().any(|e| e.contains("leaked_extra_sensitive_token")));
+    // Verify raw secret is NEVER echoed into error diagnostics (AIS-P1-21)!
+    assert!(errs.iter().all(|e| !e.contains("alice_secret")));
+}
+
+#[test]
+fn audit_r1_ollama_v2_nested_manifest_vhdx_ps_injection_and_receipt_unicode_guards() {
+    // 1. AIS-P0-7: Ollama `manifests-v2` triggers Fail-Closed!
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let d1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    write_bytes(&root.join("manifests-v2").join("v2-model"), b"{}");
+    fs::create_dir_all(root.join("manifests")).unwrap();
+    write_bytes(&root.join("blobs").join(format!("sha256-{d1}")), &vec![1u8; 4096]);
+    let audit = scan_ollama_root(root, "test", &CancellationToken::new());
+    assert!(!audit.dag_complete, "manifests-v2 MUST force fail-closed");
+    assert!(audit.orphan_blobs.is_empty());
+
+    // 2. AIS-P0-15: PowerShell VHDX scripts MUST use verbatim single-quoted literals (zero `$()` expansion)!
+    let tricky = Path::new(r"C:\Demo\$(1+2)\o'malley\ext4.vhdx");
+    let (home, pro) = build_vhdx_compact_scripts(tricky, false);
+    assert!(home.contains("@'\n"), "Home script must use non-expanding single-quoted here-string");
+    assert!(!home.contains("@\"\n"));
+    assert!(pro.contains("o''malley"), "Pro script must escape single quotes cleanly");
+    assert!(pro.contains("$vhdxPath = '"), "Pro script must bind path via single-quoted literal");
+
+    // 3. AIS-P0-16 & AIS-P1-19 & AIS-P1-20: strict SemVer app_version, u128 overflow safety, UTF-8 char boundary!
+    let rec = build_redacted_receipt(&ReceiptInput {
+        locale: Some("zh-CN".to_string()),
+        reclaimed_bytes: u64::MAX,
+        zombies_killed: 1,
+        projects_count: 1,
+        top_categories: vec![
+            ReceiptCategoryInput { name: "ollama".into(), bytes: u64::MAX },
+            ReceiptCategoryInput { name: "huggingface".into(), bytes: u64::MAX },
+            ReceiptCategoryInput { name: "cargo".into(), bytes: u64::MAX },
+        ],
+        elapsed_ms: 100,
+        app_version: Some("my-private-repo".into()),
+        ..Default::default()
+    });
+    assert_eq!(rec.app_version, "v0.2.0", "non-semver app_version must fallback to package version");
+    assert!(verify_receipt_privacy(&rec, &["中文身份词", "my-private-repo"]).is_ok());
+
+    // 4. AIS-P1-1: Core compact_state_vscdb_safe rejects non-`state.vscdb` filename directly!
+    let bad = dir.path().join("other.db");
+    fs::write(&bad, b"").unwrap();
+    assert!(compact_state_vscdb_safe(&bad, None).is_err());
 }
 
 #[test]
@@ -624,7 +675,12 @@ fn scan_ai_storage_with_paths_end_to_end_bilingual_fields() {
             .as_bytes(),
     );
     write_bytes(&ollama.join("blobs").join(format!("sha256-{d1}")), &vec![1u8; 4096]);
-    write_bytes(&ollama.join("blobs/sha256-9999999999999999-partial"), &vec![2u8; 4096]);
+    write_bytes(
+        &ollama
+            .join("blobs")
+            .join("sha256-9999999999999999999999999999999999999999999999999999999999999999-partial"),
+        &vec![2u8; 4096],
+    );
 
     let db_path = dir.path().join("Cursor/User/globalStorage/state.vscdb");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();

@@ -5,9 +5,9 @@
 //!   config/cache directories & shortcuts, with strict red-line + whitelist + generic-vendor guards.
 
 use crate::error::{AtlasError, Result};
-use crate::maintenance::whitelist::{is_hard_protected_path, is_path_whitelisted};
+use crate::maintenance::whitelist::is_hard_protected_path;
 use crate::platform::{
-    delete_path_controlled, fast_dir_stats_with_workers, fast_list_children,
+    delete_path_guarded, fast_dir_stats_with_workers, fast_list_children,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -62,6 +62,29 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn expand_win32_env_string(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+    let wsrc = to_wide_nul(raw);
+    let needed = unsafe { ExpandEnvironmentStringsW(wsrc.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return raw.to_string();
+    }
+    let mut dst = vec![0u16; needed as usize];
+    let written =
+        unsafe { ExpandEnvironmentStringsW(wsrc.as_ptr(), dst.as_mut_ptr(), dst.len() as u32) };
+    if written == 0 || written as usize > dst.len() {
+        return raw.to_string();
+    }
+    let len = dst.iter().position(|&c| c == 0).unwrap_or(dst.len());
+    String::from_utf16_lossy(&dst[..len])
+}
+
 fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
     let wname = to_wide_nul(name);
     let mut rtype = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
@@ -94,7 +117,13 @@ fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let len = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-    let s = String::from_utf16_lossy(&u16s[..len]).trim().to_string();
+    let raw = String::from_utf16_lossy(&u16s[..len]);
+    let expanded = if rtype == REG_EXPAND_SZ {
+        expand_win32_env_string(&raw)
+    } else {
+        raw
+    };
+    let s = expanded.trim().to_string();
     if s.is_empty() { None } else { Some(s) }
 }
 
@@ -256,39 +285,55 @@ pub fn list_installed_apps() -> Vec<InstalledAppInfo> {
     deduped
 }
 
-fn split_command_line(raw: &str) -> (String, String) {
+fn split_command_line(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some(end_q) = rest.find('"') {
-            let exe = rest[..end_q].trim().to_string();
-            let args = rest[end_q + 1..].trim().to_string();
-            return (exe, args);
+        // Reject unclosed leading quote instead of guessing boundary.
+        let end_q = rest.find('"')?;
+        let exe = rest[..end_q].trim().to_string();
+        let args = rest[end_q + 1..].trim().to_string();
+        if exe.is_empty() {
+            return None;
+        }
+        return Some((exe, args));
+    }
+
+    // Match an unquoted executable boundary (`.exe`, `.msi`, `.cmd`, `.bat`) ONLY when followed
+    // by whitespace or end-of-string (avoids splitting inside a folder name like `C:\App.exe\uninst.exe`).
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [".exe", ".msi", ".cmd", ".bat"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(ext) {
+            let split_at = search_from + rel + ext.len();
+            let at_boundary = split_at == lower.len()
+                || lower[split_at..].starts_with(char::is_whitespace);
+            if at_boundary {
+                let exe = trimmed[..split_at].trim().to_string();
+                let args = trimmed[split_at..].trim().to_string();
+                if !exe.is_empty() {
+                    return Some((exe, args));
+                }
+            }
+            search_from = split_at;
         }
     }
-    // Unquoted path containing `.exe` (may have spaces like `C:\Program Files\Foo\uninst.exe /S`)
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(idx) = lower.find(".exe") {
-        let split_at = idx + 4;
-        let exe = trimmed[..split_at].trim().to_string();
-        let args = trimmed[split_at..].trim().to_string();
-        return (exe, args);
-    }
+
     match trimmed.split_once(char::is_whitespace) {
-        Some((exe, args)) => (exe.to_string(), args.trim().to_string()),
-        None => (trimmed.to_string(), String::new()),
+        Some((exe, args)) => Some((exe.to_string(), args.trim().to_string())),
+        None => Some((trimmed.to_string(), String::new())),
     }
 }
 
 /// Re-query the real Windows Registry Uninstall hives by `app_id` (`"HKLM:<key>"`, `"HKLM32:<key>"`,
-/// or `"HKCU:<key>"`) and return the verified `(uninstall_string, quiet_uninstall_string)` pair.
-///
-/// Rejects unknown hives, empty keys, and registry path traversal (`\`, `/`, `..`, `\0`) so the
-/// backend NEVER blindly trusts an arbitrary `uninstall_string` supplied by the WebView frontend.
-pub fn resolve_verified_uninstall_command(app_id: &str) -> Option<(String, String)> {
+/// or `"HKCU:<key>"`) and return the verified `(display_name, uninstall_string, quiet_uninstall_string)` tuple.
+pub fn resolve_verified_uninstall_record(app_id: &str) -> Option<(String, String, String)> {
     let (hive_label, child_name) = app_id.split_once(':')?;
-    let child_name = child_name.trim();
     if child_name.is_empty()
-        || child_name.len() > 255
+        || child_name.trim() != child_name
+        || child_name.encode_utf16().count() > 255
         || child_name.contains('\\')
         || child_name.contains('/')
         || child_name.contains('\0')
@@ -343,27 +388,43 @@ pub fn resolve_verified_uninstall_command(app_id: &str) -> Option<(String, Strin
         return None;
     }
     // Must be a real named application entry in the Uninstall hive.
-    read_reg_string(child.0, "DisplayName")?;
+    let display_name = read_reg_string(child.0, "DisplayName")?;
 
     let uninstall = read_reg_string(child.0, "UninstallString").unwrap_or_default();
     let quiet = read_reg_string(child.0, "QuietUninstallString").unwrap_or_default();
     if uninstall.is_empty() && quiet.is_empty() {
         return None;
     }
-    Some((uninstall, quiet))
+    Some((display_name, uninstall, quiet))
+}
+
+/// Re-query the real Windows Registry Uninstall hives by `app_id` (`"HKLM:<key>"`, `"HKLM32:<key>"`,
+/// or `"HKCU:<key>"`) and return the verified `(uninstall_string, quiet_uninstall_string)` pair.
+///
+/// Rejects unknown hives, empty keys, and registry path traversal (`\`, `/`, `..`, `\0`) so the
+/// backend NEVER blindly trusts an arbitrary `uninstall_string` supplied by the WebView frontend.
+pub fn resolve_verified_uninstall_command(app_id: &str) -> Option<(String, String)> {
+    resolve_verified_uninstall_record(app_id).map(|(_, u, q)| (u, q))
 }
 
 /// Launch the application's official Windows uninstaller (per Q7: never raw-deletes Program Files).
 /// Always re-verifies the uninstall command directly against the Windows Registry via `app.id`,
 /// never executing untrusted `uninstall_string` values supplied by IPC callers.
 pub fn launch_official_uninstaller(app: &InstalledAppInfo) -> Result<String> {
-    let (verified_uninstall, verified_quiet) = resolve_verified_uninstall_command(&app.id)
-        .ok_or_else(|| {
+    let (verified_name, verified_uninstall, verified_quiet) =
+        resolve_verified_uninstall_record(&app.id).ok_or_else(|| {
             AtlasError::InvalidArgument(format!(
                 "安全拦截：无法在 Windows 注册表中核验「{}」(id={}) 的官方卸载命令，已拒绝执行",
                 app.name, app.id
             ))
         })?;
+
+    if !app.name.trim().is_empty() && !verified_name.eq_ignore_ascii_case(app.name.trim()) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拦截：请求卸载的名称「{}」与注册表实际条目「{}」(id={}) 不一致，请刷新应用列表后重试",
+            app.name, verified_name, app.id
+        )));
+    }
 
     let cmd = if !verified_uninstall.trim().is_empty() {
         verified_uninstall.trim()
@@ -372,11 +433,13 @@ pub fn launch_official_uninstaller(app: &InstalledAppInfo) -> Result<String> {
     } else {
         return Err(AtlasError::InvalidArgument(format!(
             "「{}」未提供官方卸载命令",
-            app.name
+            verified_name
         )));
     };
 
-    let (exe, args) = split_command_line(cmd);
+    let (exe, args) = split_command_line(cmd).ok_or_else(|| {
+        AtlasError::InvalidArgument("卸载命令格式无法安全解析（可能包含未闭合引号）".to_string())
+    })?;
     if exe.is_empty() {
         return Err(AtlasError::InvalidArgument("卸载命令无效".to_string()));
     }
@@ -399,12 +462,12 @@ pub fn launch_official_uninstaller(app: &InstalledAppInfo) -> Result<String> {
     };
 
     unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| {
-        AtlasError::Platform(format!("启动「{}」官方卸载程序失败：{e}", app.name))
+        AtlasError::Platform(format!("启动「{}」官方卸载程序失败：{e}", verified_name))
     })?;
 
     Ok(format!(
         "已启动「{}」的官方卸载程序；卸载完成后可点击「扫描残留」清除隐藏目录。",
-        app.name
+        verified_name
     ))
 }
 
@@ -589,15 +652,7 @@ pub fn clean_app_leftovers(
     let mut results = Vec::with_capacity(paths.len());
     for raw in paths {
         let p = Path::new(raw);
-        if let Some(reason) = is_hard_protected_path(p) {
-            results.push((raw.clone(), false, format!("红线保护拒绝删除（{reason}）")));
-            continue;
-        }
-        if is_path_whitelisted(atlas_db_path, p) {
-            results.push((raw.clone(), false, "已加入白名单，跳过清理".to_string()));
-            continue;
-        }
-        match delete_path_controlled(p, permanent) {
+        match delete_path_guarded(Some(atlas_db_path), p, permanent) {
             Ok(()) => results.push((
                 raw.clone(),
                 true,

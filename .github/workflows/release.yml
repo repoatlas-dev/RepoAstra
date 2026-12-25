@@ -6,24 +6,56 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build, Test, Attest & Publish (${{ github.ref_name }})
+  build-and-package:
+    name: Build, Test & Package (${{ github.ref_name }})
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Validate strict SemVer release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag': expected strict SemVer vMAJOR.MINOR.PATCH[-prerelease]"
+          }
+          Write-Host "Validated release tag: $tag"
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify version consistency across Cargo, Tauri & desktop-ui
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVer = $env:RELEASE_TAG.TrimStart('v')
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw -Encoding UTF8
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $tauriVer = (Get-Content -LiteralPath "crates/atlas-desktop/tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          $uiVer    = (Get-Content -LiteralPath "apps/desktop-ui/package.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          if ($cargoVer -ne $expectedVer -or $tauriVer -ne $expectedVer -or $uiVer -ne $expectedVer) {
+            throw "Version mismatch for tag $($env:RELEASE_TAG): Cargo=$cargoVer, tauri.conf=$tauriVer, package.json=$uiVer (expected $expectedVer)"
+          }
+          Write-Host "Version consistency verified: $expectedVer"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -51,97 +83,73 @@ jobs:
           pnpm --dir apps/desktop-ui run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Rust workspace tests
+      - name: Run Rust workspace tests (locked)
         run: |
-          cargo test --workspace
+          cargo test --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build release binaries (desktop + CLI)
+      - name: Build release binaries (desktop + CLI, locked)
         run: |
-          cargo build --release -p atlas-desktop -p atlas-cli
+          cargo build --release --locked -p atlas-desktop -p atlas-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Stage release binaries (RepoAstra.exe, astra.exe & atlas.exe shim)
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $stageDir = Join-Path $PWD "dist-stage"
-          $outDir   = Join-Path $PWD "dist-release"
-          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
-
-          $desktopSrc = if (Test-Path "target/release/RepoAstra.exe") {
-            "target/release/RepoAstra.exe"
-          } elseif (Test-Path "target/release/atlas-desktop.exe") {
-            "target/release/atlas-desktop.exe"
-          } else {
-            throw "Desktop release binary not found under target/release/"
-          }
-
-          $cliSrc = if (Test-Path "target/release/astra.exe") {
-            "target/release/astra.exe"
-          } elseif (Test-Path "target/release/atlas.exe") {
-            "target/release/atlas.exe"
-          } else {
-            throw "CLI release binary not found under target/release/"
-          }
-
-          Copy-Item -Path $desktopSrc -Destination (Join-Path $stageDir "RepoAstra.exe") -Force
-          Copy-Item -Path $cliSrc     -Destination (Join-Path $stageDir "astra.exe")     -Force
-          # Compatibility transition copy retained through v0.4 for existing `atlas` scripts/skills
-          Copy-Item -Path $cliSrc     -Destination (Join-Path $stageDir "atlas.exe")     -Force
-
-          Copy-Item -Path "README.md"       -Destination (Join-Path $stageDir "README.md")       -Force
-          Copy-Item -Path "README.zh-CN.md" -Destination (Join-Path $stageDir "README.zh-CN.md") -Force
-          Copy-Item -Path "LICENSE"         -Destination (Join-Path $stageDir "LICENSE")         -Force
-
-      # -----------------------------------------------------------------------
-      # Optional Pluggable Authenticode Code Signing (uncomment once enrolled)
-      # Sign staged binaries BEFORE packaging so both the ZIP and standalone
-      # executables inherit valid signatures, SHA-256 sums, and SLSA provenance.
-      #
-      # Option A: SignPath Foundation ($0 for OSI-licensed builds)
-      # - name: Sign binaries with SignPath
-      #   uses: signpath/github-action-submit-signing-request@v2
-      #   with:
-      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-      #     organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
-      #     project-slug: repoastra
-      #     signing-policy-slug: release-signing
-      #     artifact-configuration-slug: windows-binaries
-      #     github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
-      #     wait-for-completion: true
-      #     output-artifact-directory: dist-stage
-      #
-      # Option B: SSL.com eSigner IV Cloud HSM (compatible with any license)
-      # - name: Sign binaries with SSL.com eSigner
-      #   uses: sslcom/esigner-codesign@v1
-      #   with:
-      #     command: sign
-      #     username: ${{ secrets.ESIGNER_USERNAME }}
-      #     password: ${{ secrets.ESIGNER_PASSWORD }}
-      #     credential_id: ${{ secrets.ESIGNER_CREDENTIAL_ID }}
-      #     totp_secret: ${{ secrets.ESIGNER_TOTP_SECRET }}
-      #     file_path: dist-stage/RepoAstra.exe
-      #     output_path: dist-stage
-      # -----------------------------------------------------------------------
-
-      - name: Package portable ZIP, standalone executables & SHA256SUMS.txt
+      - name: Stage release binaries & verify CLI --version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $stageDir = Join-Path $PWD "dist-stage"
           $outDir   = Join-Path $PWD "dist-release"
-          $zipName  = "RepoAstra-$($env:RELEASE_TAG)-windows-x64.zip"
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+          if (Test-Path -LiteralPath $outDir)   { Remove-Item -LiteralPath $outDir   -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
+
+          $desktopSrc = "target/release/atlas-desktop.exe"
+          $cliSrc     = "target/release/atlas.exe"
+          if (-not (Test-Path -LiteralPath $desktopSrc)) { throw "Expected desktop binary missing: $desktopSrc" }
+          if (-not (Test-Path -LiteralPath $cliSrc))     { throw "Expected CLI binary missing: $cliSrc" }
+
+          $expectedVer = $env:RELEASE_TAG.TrimStart('v')
+          $cliVerOut = (& $cliSrc --version)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($cliVerOut -notmatch [regex]::Escape($expectedVer)) {
+            throw "CLI --version ('$cliVerOut') does not match release tag '$($env:RELEASE_TAG)'"
+          }
+
+          Copy-Item -LiteralPath $desktopSrc -Destination (Join-Path $stageDir "RepoAstra.exe") -Force
+          Copy-Item -LiteralPath $cliSrc     -Destination (Join-Path $stageDir "astra.exe")     -Force
+          # Compatibility transition copy retained through v0.4 for existing `atlas` scripts/skills
+          Copy-Item -LiteralPath $cliSrc     -Destination (Join-Path $stageDir "atlas.exe")     -Force
+
+          Copy-Item -LiteralPath "README.md"       -Destination (Join-Path $stageDir "README.md")       -Force
+          Copy-Item -LiteralPath "README.zh-CN.md" -Destination (Join-Path $stageDir "README.zh-CN.md") -Force
+          Copy-Item -LiteralPath "LICENSE"         -Destination (Join-Path $stageDir "LICENSE")         -Force
+
+      - name: Package portable ZIP, standalone executables, SHA256SUMS.txt & filled manifests
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD "dist-stage"
+          $outDir   = Join-Path $PWD "dist-release"
+          $tag      = $env:RELEASE_TAG
+          $ver      = $tag.TrimStart('v')
+          $zipName  = "RepoAstra-$tag-windows-x64.zip"
           $zipPath  = Join-Path $outDir $zipName
 
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
-          Copy-Item -Path (Join-Path $stageDir "RepoAstra.exe") -Destination (Join-Path $outDir "RepoAstra.exe") -Force
-          Copy-Item -Path (Join-Path $stageDir "astra.exe")     -Destination (Join-Path $outDir "astra.exe")     -Force
+          Copy-Item -LiteralPath (Join-Path $stageDir "RepoAstra.exe") -Destination (Join-Path $outDir "RepoAstra.exe") -Force
+          Copy-Item -LiteralPath (Join-Path $stageDir "astra.exe")     -Destination (Join-Path $outDir "astra.exe")     -Force
 
           $artifacts = @($zipName, "RepoAstra.exe", "astra.exe")
+          $hashes = @{}
           $sumLines = foreach ($name in $artifacts) {
-            $hash = (Get-FileHash -Path (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hash = (Get-FileHash -LiteralPath (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -notmatch '^[0-9a-f]{64}$' -or $hash -eq ('0' * 64)) {
+              throw "Invalid SHA-256 computed for $name"
+            }
+            $hashes[$name] = $hash
             "$hash  $name"
           }
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -150,7 +158,97 @@ jobs:
             ($sumLines -join "`n") + "`n",
             $utf8NoBom
           )
-          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+          # Generate release-ready Scoop & WinGet manifests with real ZIP SHA-256 and validate schema basics
+          $zipHash = $hashes[$zipName]
+          $scoop = Get-Content -LiteralPath "packaging/scoop/repoastra.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $scoop.version = $ver
+          $scoop.architecture.'64bit'.url  = "https://github.com/repoastra/RepoAstra/releases/download/$tag/$zipName"
+          $scoop.architecture.'64bit'.hash = $zipHash
+          [System.IO.File]::WriteAllText(
+            (Join-Path $outDir "repoastra.scoop.json"),
+            ($scoop | ConvertTo-Json -Depth 10) + "`n",
+            $utf8NoBom
+          )
+
+          $winget = Get-Content -LiteralPath "packaging/winget/RepoAstra.RepoAstra.yaml" -Raw -Encoding UTF8
+          $winget = $winget -replace '(?m)^PackageVersion:\s*.+$', "PackageVersion: $ver"
+          $winget = $winget -replace '(?m)^ReleaseNotesUrl:\s*.+$', "ReleaseNotesUrl: https://github.com/repoastra/RepoAstra/releases/tag/$tag"
+          $winget = $winget -replace '(?m)^(\s*)InstallerUrl:\s*.+$', "`$1InstallerUrl: https://github.com/repoastra/RepoAstra/releases/download/$tag/$zipName"
+          $winget = $winget -replace '(?m)^(\s*)InstallerSha256:\s*.+$', "`$1InstallerSha256: $($zipHash.ToUpperInvariant())"
+          if ($winget -match '0000000000000000000000000000000000000000000000000000000000000000') {
+            throw "WinGet manifest still contains placeholder zero hash!"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $outDir "RepoAstra.RepoAstra.winget.yaml"),
+            $winget,
+            $utf8NoBom
+          )
+          Get-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload staged release bundle for isolated attestation & publish job
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-release
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: 5
+
+  attest-and-publish:
+    name: Attest & Publish Release (${{ github.ref_name }})
+    needs: build-and-package
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Validate strict SemVer release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$($env:RELEASE_TAG)'"
+          }
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-release
+          path: dist-release
+
+      - name: Verify expected release artifacts and SHA256SUMS integrity
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $expected = @(
+            "RepoAstra-$tag-windows-x64.zip",
+            "RepoAstra.exe",
+            "astra.exe",
+            "SHA256SUMS.txt"
+          )
+          foreach ($f in $expected) {
+            $p = Join-Path "dist-release" $f
+            if (-not (Test-Path -LiteralPath $p)) { throw "Missing release artifact: $p" }
+          }
+          $lines = Get-Content -LiteralPath "dist-release/SHA256SUMS.txt" -Encoding UTF8 | Where-Object { $_.Trim() -ne '' }
+          if ($lines.Count -ne 3) { throw "Unexpected SHA256SUMS.txt line count: $($lines.Count)" }
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed checksum line: $line" }
+            $expectedHash = $Matches[1]
+            $fname = $Matches[2]
+            $actualHash = (Get-FileHash -LiteralPath (Join-Path "dist-release" $fname) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Checksum mismatch for $fname (expected $expectedHash, got $actualHash)"
+            }
+          }
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@v2
@@ -170,7 +268,7 @@ jobs:
           $tag  = $env:RELEASE_TAG
           $repo = $env:REPO_SLUG
           $zip  = "RepoAstra-$tag-windows-x64.zip"
-          $sums = (Get-Content "dist-release/SHA256SUMS.txt" -Raw).Trim()
+          $sums = (Get-Content -LiteralPath "dist-release/SHA256SUMS.txt" -Raw -Encoding UTF8).Trim()
 
           $notes = @'
           ## Which File Should I Download?
@@ -182,27 +280,18 @@ jobs:
           | **`astra.exe`** | Standalone headless CLI (`--json`, dry-run by default) | Terminal / CI / AI Agent workflows |
           | **`SHA256SUMS.txt`** | Lowercase SHA-256 checksums for all release artifacts | Integrity verification |
 
-          ## Quick Install (CLI Package Managers)
-
-          ```powershell
-          # Scoop (zero-UAC, SHA-256 verified, shims RepoAstra.exe + astra + atlas)
-          scoop bucket add repoastra https://github.com/repoastra/scoop-bucket
-          scoop install repoastra
-
-          # WinGet
-          winget install RepoAstra.RepoAstra
-          ```
-
           ## Supply-Chain Verification & Windows SmartScreen Note
 
-          All release binaries are built **exclusively on GitHub Actions (`windows-latest`)** from tagged source commits and signed with GitHub SLSA Build Provenance Attestations. Early releases without an Authenticode certificate may trigger a Windows SmartScreen prompt when downloaded via a browser; verify provenance or checksums before running, install via Scoop/WinGet, or compile directly from source (`cargo build --release -p atlas-desktop -p atlas-cli`).
+          All release binaries are built **exclusively on GitHub Actions (`windows-latest`)** from tagged source commits and signed with GitHub SLSA Build Provenance Attestations. Early releases without an Authenticode certificate may trigger a Windows SmartScreen prompt when downloaded via a browser; verify provenance and checksums before running, or compile directly from source (`cargo build --release --locked -p atlas-desktop -p atlas-cli`).
 
           ```powershell
-          # 1. Verify immutable GitHub SLSA build provenance
-          gh attestation verify __ZIP__ --repo __REPO__
+          # 1. Verify immutable GitHub SLSA build provenance pinned to this release workflow & tag
+          gh attestation verify __ZIP__ --repo __REPO__ --signer-workflow __REPO__/.github/workflows/release.yml --source-ref refs/tags/__TAG__
 
-          # 2. Verify SHA-256 checksum locally
-          Get-FileHash .\__ZIP__ -Algorithm SHA256
+          # 2. Verify SHA-256 checksum against SHA256SUMS.txt
+          $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern '__ZIP__$').Line.Split(' ')[0]
+          $actual   = (Get-FileHash .\__ZIP__ -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch!" } else { "SHA-256 OK: $actual" }
           ```
 
           ```text
@@ -216,13 +305,15 @@ jobs:
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText((Join-Path $PWD "RELEASE_NOTES.md"), $notes.Trim() + "`n", $utf8NoBom)
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release safely (draft-first, no silent clobber of published releases)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
+          $repo = $env:REPO_SLUG
           $files = @(
             "dist-release/RepoAstra-$tag-windows-x64.zip",
             "dist-release/RepoAstra.exe",
@@ -230,18 +321,27 @@ jobs:
             "dist-release/SHA256SUMS.txt"
           )
 
-          $releaseExists = $false
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            $releaseExists = $true
-          }
+          $viewErr = ""
+          $existingJson = gh release view $tag --repo $repo --json isDraft 2>&1
+          $viewCode = $LASTEXITCODE
 
-          if ($releaseExists) {
-            gh release upload $tag @files --clobber
+          if ($viewCode -eq 0) {
+            $parsed = ($existingJson | Out-String) | ConvertFrom-Json
+            if (-not $parsed.isDraft) {
+              throw "Release $tag is already published; refusing to overwrite published release assets. Cut a new SemVer tag instead."
+            }
+            gh release upload $tag @files --repo $repo --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md
+            gh release edit $tag --repo $repo --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md --draft=false
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag @files --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md --generate-notes
+            $errText = ($existingJson | Out-String)
+            if ($errText -notmatch 'release not found|Not Found|404') {
+              throw "Failed to inspect release $tag via gh CLI: $errText"
+            }
+            # Create as draft first so assets are never partially exposed if upload fails
+            gh release create $tag @files --repo $repo --draft --verify-tag --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --repo $repo --draft=false
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

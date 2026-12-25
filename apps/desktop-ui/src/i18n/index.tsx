@@ -62,13 +62,11 @@ export function translate(
   vars?: Record<string, string | number>,
 ): string {
   const dict = MESSAGES[locale] ?? MESSAGES["en-US"];
-  let template = dict[key] ?? MESSAGES["en-US"][key] ?? key;
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      template = template.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return template;
+  const template = dict[key] ?? MESSAGES["en-US"][key] ?? key;
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, k: string) =>
+    Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : match,
+  );
 }
 
 interface I18nContextValue {

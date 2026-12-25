@@ -16,19 +16,32 @@ interface ReceiptDialogProps {
   onNotify: (tone: "info" | "ok" | "err", msg: string) => void;
 }
 
+function fitCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let end = text.length;
+  while (end > 1 && ctx.measureText(`${text.slice(0, end)}…`).width > maxWidth) {
+    end -= 1;
+  }
+  return `${text.slice(0, Math.max(1, end))}…`;
+}
+
 function drawReceiptCanvas(
   canvas: HTMLCanvasElement,
   receipt: RedactedReceipt,
   cardLocale: Locale,
   theme: "light" | "dark",
-) {
+): boolean {
   const W = 1200;
   const H = 680;
   const dpr = 2;
   canvas.width = W * dpr;
   canvas.height = H * dpr;
   const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+  if (!ctx) return false;
 
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -102,7 +115,8 @@ function drawReceiptCanvas(
   ctx.fillStyle = accent;
   ctx.font = `600 13px ${mono}`;
   ctx.textAlign = "right";
-  ctx.fillText("v0.2 · ZERO UAC", W - 76, hy + 20);
+  const versionBadge = (receipt.app_version || "v0.2.0").trim();
+  ctx.fillText(`${versionBadge} · ZERO UAC`, W - 76, hy + 20);
   ctx.textAlign = "left";
 
   // Hairline divider
@@ -179,40 +193,52 @@ function drawReceiptCanvas(
     352,
   );
 
-  const cats =
-    receipt.top_categories.length > 0
-      ? receipt.top_categories.slice(0, 3)
-      : [
-          {
-            category: zh ? "AI 模型与开发缓存" : "AI & Developer Caches",
-            bytes: receipt.reclaimed_bytes,
-          },
-        ];
+  const rawCats = Array.isArray(receipt.top_categories)
+    ? receipt.top_categories.filter((c) => c && typeof c.bytes === "number")
+    : [];
+  const cats = rawCats.slice(0, 3);
 
-  const maxBytes = Math.max(1, ...cats.map((c) => c.bytes));
+  if (cats.length === 0) {
+    ctx.fillStyle = muted;
+    ctx.font = `400 15px ${sans}`;
+    ctx.fillText(
+      zh ? "本次会话尚无已执行分类明细" : "No category breakdown recorded in this session yet",
+      76,
+      406,
+    );
+  } else {
+    const maxBytes = Math.max(1, ...cats.map((c) => Math.max(0, c.bytes)));
 
-  cats.forEach((cat, idx) => {
-    const cy = 382 + idx * 62;
-    const barW = W - 152;
-    const ratio = Math.max(0.05, Math.min(1, cat.bytes / maxBytes));
+    cats.forEach((cat, idx) => {
+      const cy = 382 + idx * 62;
+      const barW = W - 152;
+      const safeBytes = Math.max(0, cat.bytes);
+      const ratio =
+        safeBytes <= 0 ? 0 : Math.max(0.02, Math.min(1, safeBytes / maxBytes));
+      const labelText = zh
+        ? cat.label_zh || cat.category
+        : cat.label_en || cat.category;
 
-    ctx.fillStyle = ink;
-    ctx.font = `500 15px ${sans}`;
-    ctx.fillText(cat.category, 76, cy + 16);
+      ctx.fillStyle = ink;
+      ctx.font = `500 15px ${sans}`;
+      ctx.fillText(fitCanvasText(ctx, labelText, barW - 180), 76, cy + 16);
 
-    ctx.fillStyle = accent;
-    ctx.font = `600 15px ${mono}`;
-    ctx.textAlign = "right";
-    ctx.fillText(formatBytes(cat.bytes), W - 76, cy + 16);
-    ctx.textAlign = "left";
+      ctx.fillStyle = accent;
+      ctx.font = `600 15px ${mono}`;
+      ctx.textAlign = "right";
+      ctx.fillText(formatBytes(safeBytes), W - 76, cy + 16);
+      ctx.textAlign = "left";
 
-    // Bar track
-    ctx.fillStyle = track;
-    ctx.fillRect(76, cy + 28, barW, 10);
-    // Bar fill
-    ctx.fillStyle = idx === 0 ? accent : idx === 1 ? safe : muted;
-    ctx.fillRect(76, cy + 28, Math.round(barW * ratio), 10);
-  });
+      // Bar track
+      ctx.fillStyle = track;
+      ctx.fillRect(76, cy + 28, barW, 10);
+      // Bar fill
+      if (ratio > 0) {
+        ctx.fillStyle = idx === 0 ? accent : idx === 1 ? safe : muted;
+        ctx.fillRect(76, cy + 28, Math.round(barW * ratio), 10);
+      }
+    });
+  }
 
   // Footer
   ctx.fillStyle = hairline;
@@ -235,6 +261,7 @@ function drawReceiptCanvas(
   ctx.textAlign = "left";
 
   ctx.restore();
+  return true;
 }
 
 export function ReceiptDialog({
@@ -244,14 +271,18 @@ export function ReceiptDialog({
   onClose,
   onNotify,
 }: ReceiptDialogProps) {
-  const { locale, t } = useI18n();
+  const { locale, isZh, t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const reqSeqRef = useRef(0);
   const titleId = useId();
 
   const [cardLocale, setCardLocale] = useState<Locale>(locale);
   const [cardTheme, setCardTheme] = useState<"light" | "dark">(defaultTheme);
   const [receipt, setReceipt] = useState<RedactedReceipt | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [canvasReady, setCanvasReady] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
   const [copiedImg, setCopiedImg] = useState(false);
 
@@ -259,6 +290,10 @@ export function ReceiptDialog({
     if (open) {
       setCardLocale(locale);
       setCardTheme(defaultTheme);
+    } else {
+      setReceipt(null);
+      setLoadError(null);
+      setCanvasReady(false);
     }
   }, [open, locale, defaultTheme]);
 
@@ -274,54 +309,94 @@ export function ReceiptDialog({
 
   useEffect(() => {
     if (!open || !input) return;
-    let alive = true;
+    const seq = ++reqSeqRef.current;
+    setLoading(true);
+    setLoadError(null);
+    setReceipt(null);
+    setCanvasReady(false);
+
     buildRedactedReceipt({
       ...input,
       locale: cardLocale,
     })
       .then((res) => {
-        if (alive) setReceipt(res);
+        if (reqSeqRef.current !== seq) return;
+        if (!res.redaction_verified) {
+          setLoadError("Redaction verification failed");
+          setReceipt(null);
+          return;
+        }
+        setReceipt(res);
       })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
+      .catch((err) => {
+        if (reqSeqRef.current !== seq) return;
+        setLoadError(String(err));
+        setReceipt(null);
+      })
+      .finally(() => {
+        if (reqSeqRef.current === seq) {
+          setLoading(false);
+        }
+      });
   }, [open, input, cardLocale]);
 
   useEffect(() => {
-    if (!open || !receipt || !canvasRef.current) return;
-    drawReceiptCanvas(canvasRef.current, receipt, cardLocale, cardTheme);
+    if (!open || !receipt || !receipt.redaction_verified || !canvasRef.current) {
+      setCanvasReady(false);
+      return;
+    }
+    const ok = drawReceiptCanvas(
+      canvasRef.current,
+      receipt,
+      cardLocale,
+      cardTheme,
+    );
+    setCanvasReady(ok);
   }, [open, receipt, cardLocale, cardTheme]);
 
-  const activeText = receipt
+  const exportReady = Boolean(
+    receipt && receipt.redaction_verified && !loading && !loadError,
+  );
+  const imageExportReady = exportReady && canvasReady;
+
+  const activeText = exportReady && receipt
     ? cardLocale === "zh-CN"
       ? receipt.text_zh
       : receipt.text_en
     : "";
 
   const handleCopyText = async () => {
-    if (!activeText) return;
+    if (!exportReady || !activeText) return;
     try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard_unavailable");
+      }
       await navigator.clipboard.writeText(activeText);
       setCopiedText(true);
       onNotify("ok", t("receipt.textCopied"));
       window.setTimeout(() => setCopiedText(false), 1800);
     } catch {
-      onNotify("err", "Clipboard write failed");
+      onNotify("err", t("common.clipboardFailed"));
     }
   };
 
-  const downloadCanvasPng = (canvas: HTMLCanvasElement) => {
-    const url = canvas.toDataURL("image/png");
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `repoastra-receipt-${cardLocale}.png`;
-    a.click();
+  const downloadCanvasPng = (canvas: HTMLCanvasElement): boolean => {
+    try {
+      const url = canvas.toDataURL("image/png");
+      if (!url.startsWith("data:image/png")) return false;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `repoastra-receipt-${cardLocale}.png`;
+      a.click();
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleCopyImage = async () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!imageExportReady || !canvas) return;
     try {
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, "image/png"),
@@ -337,13 +412,17 @@ export function ReceiptDialog({
         setCopiedImg(true);
         onNotify("ok", t("receipt.imageCopied"));
         window.setTimeout(() => setCopiedImg(false), 1800);
-      } else {
-        downloadCanvasPng(canvas);
+      } else if (downloadCanvasPng(canvas)) {
         onNotify("info", t("receipt.imageCopyFallback"));
+      } else {
+        onNotify("err", t("receipt.imageDownloadFailed"));
       }
     } catch {
-      downloadCanvasPng(canvas);
-      onNotify("info", t("receipt.imageCopyFallback"));
+      if (downloadCanvasPng(canvas)) {
+        onNotify("info", t("receipt.imageCopyFallback"));
+      } else {
+        onNotify("err", t("receipt.imageDownloadFailed"));
+      }
     }
   };
 
@@ -412,7 +491,7 @@ export function ReceiptDialog({
               {(
                 [
                   { id: "en-US", label: "EN" },
-                  { id: "zh-CN", label: "中文" },
+                  { id: "zh-CN", label: isZh ? "中文" : "ZH" },
                 ] as const
               ).map((opt) => (
                 <button
@@ -468,6 +547,32 @@ export function ReceiptDialog({
           </div>
         </div>
 
+        {/* Loading / Fail-Closed Verification Error Banner */}
+        {loading ? (
+          <div
+            role="status"
+            className="px-3 py-2 text-[12px]"
+            style={{
+              backgroundColor: "var(--bg)",
+              border: "1px solid var(--hairline)",
+              color: "var(--muted)",
+            }}
+          >
+            {t("receipt.loading")}
+          </div>
+        ) : loadError ? (
+          <div
+            role="alert"
+            className="px-3 py-2 text-[12px]"
+            style={{
+              backgroundColor: "var(--danger-bg)",
+              color: "var(--danger-text)",
+            }}
+          >
+            {t("receipt.error", { err: loadError })}
+          </div>
+        ) : null}
+
         {/* 1. Canvas 0px HD Minimalist Card */}
         <div
           className="overflow-hidden"
@@ -483,8 +588,9 @@ export function ReceiptDialog({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={!imageExportReady}
             onClick={() => void handleCopyImage()}
-            className="atlas-btn-primary flex h-8 items-center gap-1.5 px-3.5 text-[12px] font-medium"
+            className="atlas-btn-primary flex h-8 items-center gap-1.5 px-3.5 text-[12px] font-medium disabled:opacity-45"
           >
             {copiedImg ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -496,10 +602,15 @@ export function ReceiptDialog({
 
           <button
             type="button"
+            disabled={!imageExportReady}
             onClick={() => {
-              if (canvasRef.current) downloadCanvasPng(canvasRef.current);
+              if (canvasRef.current && downloadCanvasPng(canvasRef.current)) {
+                onNotify("info", t("receipt.imageDownloadRequested"));
+              } else {
+                onNotify("err", t("receipt.imageDownloadFailed"));
+              }
             }}
-            className="flex h-8 items-center gap-1.5 px-3 text-[12px] hover:bg-[var(--hover)]"
+            className="flex h-8 items-center gap-1.5 px-3 text-[12px] hover:bg-[var(--hover)] disabled:opacity-45"
             style={{
               border: "1px solid var(--hairline-strong)",
               color: "var(--ink)",
@@ -521,8 +632,9 @@ export function ReceiptDialog({
             </span>
             <button
               type="button"
+              disabled={!exportReady}
               onClick={() => void handleCopyText()}
-              className="flex h-7 items-center gap-1.5 px-2.5 text-[11.5px] font-medium hover:bg-[var(--hover)]"
+              className="flex h-7 items-center gap-1.5 px-2.5 text-[11.5px] font-medium hover:bg-[var(--hover)] disabled:opacity-45"
               style={{
                 border: "1px solid var(--hairline-strong)",
                 color: "var(--ink)",

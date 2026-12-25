@@ -37,7 +37,6 @@ import type {
   ZombieScanSnapshot,
 } from "../types/atlas";
 import { formatBytes } from "../utils/format";
-import { sanitizeReceiptText } from "../utils/privacyMask";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -687,6 +686,7 @@ export async function chatAgentTurn(
     appsContext?: InstalledAppInfo[] | null;
     deepClean: boolean;
     messages: ChatMessage[];
+    locale?: "en-US" | "zh-CN";
   },
   onEvent: (ev: ChatStreamEvent) => void,
 ): Promise<void> {
@@ -749,6 +749,7 @@ export async function chatAgentTurn(
     appsContext: params.appsContext ?? null,
     deepClean: params.deepClean,
     messages: params.messages,
+    locale: params.locale ?? getCurrentLocale(),
     onEvent: ch,
   });
 }
@@ -2265,16 +2266,19 @@ export async function scanAiStorage(): Promise<AiStorageSnapshot> {
           is_running: false,
           home_script: [
             "wsl --shutdown",
-            "diskpart",
+            "$dp = @'",
             'select vdisk file="C:\\Users\\Dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState\\ext4.vhdx"',
             "attach vdisk readonly",
             "compact vdisk",
             "detach vdisk",
             "exit",
+            "'@",
+            "$dp | diskpart",
           ].join("\n"),
           pro_script: [
             "wsl --shutdown",
-            'Optimize-VHD -Path "C:\\Users\\Dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState\\ext4.vhdx" -Mode Full',
+            "$vhdxPath = 'C:\\Users\\Dev\\AppData\\Local\\Packages\\CanonicalGroupLimited.Ubuntu24.04LTS\\LocalState\\ext4.vhdx'",
+            "Optimize-VHD -Path $vhdxPath -Mode Full",
           ].join("\n"),
         },
         {
@@ -2287,19 +2291,22 @@ export async function scanAiStorage(): Promise<AiStorageSnapshot> {
           sparse_enabled: false,
           is_running: true,
           home_script: [
-            "docker system prune -af",
+            "# Review and stop Docker Desktop / WSL before compacting (never runs docker system prune automatically)",
             "wsl --shutdown",
-            "diskpart",
+            "$dp = @'",
             'select vdisk file="C:\\Users\\Dev\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx"',
             "attach vdisk readonly",
             "compact vdisk",
             "detach vdisk",
             "exit",
+            "'@",
+            "$dp | diskpart",
           ].join("\n"),
           pro_script: [
-            "docker system prune -af",
+            "# Review and stop Docker Desktop / WSL before compacting (never runs docker system prune automatically)",
             "wsl --shutdown",
-            'Optimize-VHD -Path "C:\\Users\\Dev\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx" -Mode Full',
+            "$vhdxPath = 'C:\\Users\\Dev\\AppData\\Local\\Docker\\wsl\\disk\\docker_data.vhdx'",
+            "Optimize-VHD -Path $vhdxPath -Mode Full",
           ].join("\n"),
         },
       ],
@@ -2336,27 +2343,117 @@ export async function compactStateVscdbSafe(
   });
 }
 
-function buildLocalFallbackReceipt(
+const PREVIEW_RECEIPT_CATALOG: Record<
+  string,
+  { key: string; en: string; zh: string }
+> = {
+  ai_storage: {
+    key: "ai_storage",
+    en: "AI Storage & state.vscdb",
+    zh: "AI 模型与 state.vscdb 空洞",
+  },
+  ai_care: {
+    key: "ai_care",
+    en: "AI Tool Caches",
+    zh: "AI 工具运行缓存",
+  },
+  dev_caches: {
+    key: "dev_caches",
+    en: "Global Dev Build Caches",
+    zh: "全局开发构建缓存",
+  },
+  system_junk: {
+    key: "system_junk",
+    en: "System & Browser Caches",
+    zh: "系统与浏览器缓存",
+  },
+  installers: {
+    key: "installers",
+    en: "Residual Installers",
+    zh: "残余安装包",
+  },
+  project_caches: {
+    key: "project_caches",
+    en: "Project Build Caches",
+    zh: "项目构建缓存",
+  },
+  other: {
+    key: "other",
+    en: "Developer & System Caches",
+    zh: "开发与系统缓存",
+  },
+};
+
+function canonicalizePreviewReceiptCategory(raw: string): {
+  key: string;
+  en: string;
+  zh: string;
+} {
+  const norm = raw.trim().toLowerCase();
+  if (norm in PREVIEW_RECEIPT_CATALOG) {
+    return PREVIEW_RECEIPT_CATALOG[norm];
+  }
+  if (norm.includes("vscdb") || norm.includes("ollama") || norm.includes("storage") || norm.includes("模型")) {
+    return PREVIEW_RECEIPT_CATALOG.ai_storage;
+  }
+  if (norm.includes("ai_care") || norm.includes("ai tool") || norm.includes("ai 工具")) {
+    return PREVIEW_RECEIPT_CATALOG.ai_care;
+  }
+  if (norm.includes("dev") || norm.includes("cargo") || norm.includes("npm") || norm.includes("开发构建")) {
+    return PREVIEW_RECEIPT_CATALOG.dev_caches;
+  }
+  if (norm.includes("system") || norm.includes("browser") || norm.includes("系统")) {
+    return PREVIEW_RECEIPT_CATALOG.system_junk;
+  }
+  if (norm.includes("installer") || norm.includes("安装包")) {
+    return PREVIEW_RECEIPT_CATALOG.installers;
+  }
+  if (norm.includes("project") || norm.includes("项目")) {
+    return PREVIEW_RECEIPT_CATALOG.project_caches;
+  }
+  return PREVIEW_RECEIPT_CATALOG.other;
+}
+
+function buildLocalPreviewReceipt(
   input: BuildRedactedReceiptInput,
 ): RedactedReceipt {
-  const safeCats = (input.topCategories ?? [])
+  const agg = new Map<string, { key: string; en: string; zh: string; bytes: number }>();
+  for (const c of input.topCategories ?? []) {
+    if (!Number.isFinite(c.bytes) || c.bytes <= 0) continue;
+    const bucket = canonicalizePreviewReceiptCategory(c.category);
+    const prev = agg.get(bucket.key);
+    if (prev) {
+      prev.bytes += Math.max(0, Math.floor(c.bytes));
+    } else {
+      agg.set(bucket.key, {
+        ...bucket,
+        bytes: Math.max(0, Math.floor(c.bytes)),
+      });
+    }
+  }
+  const safeCats = [...agg.values()]
+    .sort((a, b) => b.bytes - a.bytes)
     .slice(0, 3)
     .map((c) => ({
-      category: sanitizeReceiptText(c.category).slice(0, 40) || "Dev Cache",
-      bytes: Math.max(0, c.bytes),
+      category: input.locale === "zh-CN" ? c.zh : c.en,
+      key: c.key,
+      label_en: c.en,
+      label_zh: c.zh,
+      bytes: c.bytes,
     }));
-  const reclaimedText = formatBytes(input.reclaimedBytes);
+
+  const reclaimedText = formatBytes(Math.max(0, input.reclaimedBytes));
   const topLineEn =
     safeCats.length > 0
-      ? safeCats.map((c) => `${c.category} (${formatBytes(c.bytes)})`).join(" · ")
-      : "AI & Build Caches";
+      ? safeCats.map((c) => `${c.label_en} (${formatBytes(c.bytes)})`).join(" · ")
+      : "None recorded yet";
   const topLineZh =
     safeCats.length > 0
-      ? safeCats.map((c) => `${c.category} (${formatBytes(c.bytes)})`).join(" · ")
-      : "AI 与开发构建缓存";
+      ? safeCats.map((c) => `${c.label_zh} (${formatBytes(c.bytes)})`).join(" · ")
+      : "尚无记录";
 
   const text_en = [
-    `> RepoAstra v0.2 · Redacted Hygiene Receipt (Zero UAC · Recycle Bin)`,
+    `> RepoAstra v0.2.0 · Redacted Hygiene Receipt (Zero UAC · Recycle Bin)`,
     `> Reclaimed: ${reclaimedText} | Zombie MCPs cleared: ${input.zombiesKilled} | Projects: ${input.projectsCount}`,
     `> Top Categories: ${topLineEn}`,
     `> Scan time: ${input.elapsedMs}ms | 0 credentials touched | 0 paths leaked`,
@@ -2364,7 +2461,7 @@ function buildLocalFallbackReceipt(
   ].join("\n");
 
   const text_zh = [
-    `> RepoAstra v0.2 脱敏体检战绩（零 UAC · 默认进回收站）`,
+    `> RepoAstra v0.2.0 脱敏体检战绩（零 UAC · 默认进回收站）`,
     `> 安全释放：${reclaimedText} | 清理僵尸 MCP：${input.zombiesKilled} 个 | 纳管项目：${input.projectsCount} 个`,
     `> 主要来源：${topLineZh}`,
     `> 引擎耗时：${input.elapsedMs}ms | 0 密钥触碰 | 0 隐私路径泄露`,
@@ -2372,11 +2469,12 @@ function buildLocalFallbackReceipt(
   ].join("\n");
 
   return {
+    app_version: "v0.2.0",
     locale: input.locale,
-    reclaimed_bytes: input.reclaimedBytes,
-    zombies_killed: input.zombiesKilled,
-    projects_count: input.projectsCount,
-    elapsed_ms: input.elapsedMs,
+    reclaimed_bytes: Math.max(0, input.reclaimedBytes),
+    zombies_killed: Math.max(0, input.zombiesKilled),
+    projects_count: Math.max(0, input.projectsCount),
+    elapsed_ms: Math.max(0, input.elapsedMs),
     top_categories: safeCats,
     text_zh,
     text_en,
@@ -2388,18 +2486,19 @@ export async function buildRedactedReceipt(
   input: BuildRedactedReceiptInput,
 ): Promise<RedactedReceipt> {
   if (!isTauriRuntime()) {
-    return buildLocalFallbackReceipt(input);
+    return buildLocalPreviewReceipt(input);
   }
-  try {
-    return await invoke<RedactedReceipt>("build_redacted_receipt", {
-      locale: input.locale,
-      reclaimedBytes: input.reclaimedBytes,
-      zombiesKilled: input.zombiesKilled,
-      projectsCount: input.projectsCount,
-      topCategories: input.topCategories,
-      elapsedMs: input.elapsedMs,
-    });
-  } catch {
-    return buildLocalFallbackReceipt(input);
+  // Fail-closed in Tauri runtime: NEVER fall back to an unverified local string builder!
+  const res = await invoke<RedactedReceipt>("build_redacted_receipt", {
+    locale: input.locale,
+    reclaimedBytes: input.reclaimedBytes,
+    zombiesKilled: input.zombiesKilled,
+    projectsCount: input.projectsCount,
+    topCategories: input.topCategories,
+    elapsedMs: input.elapsedMs,
+  });
+  if (!res.redaction_verified) {
+    throw new Error("Redacted receipt failed backend privacy verification.");
   }
+  return res;
 }

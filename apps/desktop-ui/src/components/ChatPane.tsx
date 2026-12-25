@@ -79,6 +79,21 @@ interface ChatPaneProps {
   onOpenSettings: () => void;
 }
 
+function safeGitHubHttpsUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "github.com" && host !== "www.github.com") return null;
+    if (!parsed.pathname || parsed.pathname === "/") return null;
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
 function stripActionFences(raw: string): string {
   return raw
     .replace(/```atlas-tags[\s\S]*?(?:```|$)/g, "")
@@ -710,9 +725,13 @@ export function ChatPane({
                       />
                       <div className="min-w-0">
                         <span className="font-medium">
-                          {isZh
-                            ? `AI 提议推送至 GitHub（${turn.ghProposal.visibility === "public" ? "公开" : "私有"}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}）— 需你手动确认`
-                            : `AI proposed GitHub push (${turn.ghProposal.visibility}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}) — manual confirmation required`}
+                          {detail?.gh_status.has_origin
+                            ? isZh
+                              ? `AI 提议推送到现有远端（${detail.gh_status.origin_url || "origin"}）— 需你手动确认`
+                              : `AI proposed push to existing origin (${detail.gh_status.origin_url || "origin"}) — manual confirmation required`
+                            : isZh
+                              ? `AI 提议新建 GitHub 仓库并推送（${turn.ghProposal.visibility === "public" ? "公开" : "私有"}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}）— 需你手动确认`
+                              : `AI proposed creating a GitHub repo & push (${turn.ghProposal.visibility}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}) — manual confirmation required`}
                         </span>
                         {turn.ghProposal.warning ? (
                           <div
@@ -791,17 +810,20 @@ export function ChatPane({
                         {turn.ghResult.message}
                       </span>
                     </div>
-                    {turn.ghResult.repo_url ? (
-                      <a
-                        href={turn.ghResult.repo_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex shrink-0 items-center gap-1 underline"
-                      >
-                        {t("chat.ghOpenRepo")}
-                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                      </a>
-                    ) : null}
+                    {(() => {
+                      const safeUrl = safeGitHubHttpsUrl(turn.ghResult.repo_url);
+                      return safeUrl ? (
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex shrink-0 items-center gap-1 underline"
+                        >
+                          {t("chat.ghOpenRepo")}
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      ) : null;
+                    })()}
                   </div>
                 ) : null}
               </div>

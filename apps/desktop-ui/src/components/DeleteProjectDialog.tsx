@@ -27,7 +27,8 @@ export function DeleteProjectDialog({
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const [deleteDir, setDeleteDir] = useState(true);
-  const [deleteClones, setDeleteClones] = useState(true);
+  // Explicit opt-in for attached clones (never auto-selected so dirty/unverified clones cannot be deleted accidentally!)
+  const [deleteClones, setDeleteClones] = useState(false);
   const [deleteConvs, setDeleteConvs] = useState(false);
   // Non-sticky one-time permanent delete option — always resets to false!
   const [oneTimePermanent, setOneTimePermanent] = useState(false);
@@ -39,7 +40,7 @@ export function DeleteProjectDialog({
     setOneTimePermanent(false);
     if (!target) return;
     setDeleteDir(true);
-    setDeleteClones(target.attached_clone_count > 0);
+    setDeleteClones(false);
     setDeleteConvs(false);
   }, [target]);
 
@@ -72,6 +73,10 @@ export function DeleteProjectDialog({
     (matchingDetail?.health.checkout_health?.untracked_count ?? 0);
   const noRemote =
     matchingDetail !== null && !matchingDetail.gh_status.has_origin;
+  const riskyClonesCount = (matchingDetail?.clones ?? []).filter(
+    (c) => c.safe_to_auto_select !== true || c.is_clean_git !== true,
+  ).length;
+  const riskUnverified = target !== null && matchingDetail === null;
 
   const canSubmit = deleteDir || deleteClones || deleteConvs;
   const actionLabel = oneTimePermanent
@@ -144,7 +149,11 @@ export function DeleteProjectDialog({
             </div>
           </div>
 
-          {dirtyCount > 0 || noRemote || oneTimePermanent ? (
+          {dirtyCount > 0 ||
+          noRemote ||
+          riskyClonesCount > 0 ||
+          riskUnverified ||
+          oneTimePermanent ? (
             <div
               className="flex items-start gap-2.5 px-3 py-2.5 text-[12px]"
               style={{
@@ -158,8 +167,18 @@ export function DeleteProjectDialog({
               />
               <div className="space-y-0.5">
                 {oneTimePermanent ? <div>{t("delProj.warnPerm")}</div> : null}
+                {riskUnverified ? (
+                  <div>{t("delProj.unknownRisk")}</div>
+                ) : null}
                 {dirtyCount > 0 ? (
                   <div>{t("delProj.warnDirty", { count: dirtyCount })}</div>
+                ) : null}
+                {riskyClonesCount > 0 ? (
+                  <div>
+                    {t("delProj.warnDirtyClones", {
+                      count: riskyClonesCount,
+                    })}
+                  </div>
                 ) : null}
                 {noRemote ? <div>{t("delProj.warnNoRemote")}</div> : null}
               </div>
@@ -232,9 +251,11 @@ export function DeleteProjectDialog({
               </label>
             ) : null}
 
-            {/* Non-sticky one-time permanent delete option */}
+            {/* Non-sticky one-time permanent delete option (disabled while risk details are still loading) */}
             <label
-              className="mt-2 flex cursor-pointer items-start gap-2.5 pt-2.5 text-[12px]"
+              className={`mt-2 flex items-start gap-2.5 pt-2.5 text-[12px] ${
+                riskUnverified ? "cursor-not-allowed opacity-50" : "cursor-pointer"
+              }`}
               style={{
                 borderTop: "1px solid var(--hairline)",
                 color: oneTimePermanent ? "var(--danger-text)" : "var(--muted)",
@@ -242,7 +263,8 @@ export function DeleteProjectDialog({
             >
               <input
                 type="checkbox"
-                checked={oneTimePermanent}
+                disabled={riskUnverified}
+                checked={!riskUnverified && oneTimePermanent}
                 onChange={(e) => setOneTimePermanent(e.target.checked)}
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer"
               />

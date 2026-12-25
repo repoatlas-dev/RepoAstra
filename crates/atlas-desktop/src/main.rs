@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Hard finite watchdog timeout for the elevated `--atlas-mft-scan` helper so a stalled volume
-/// or driver call can NEVER leave an elevated process or caller waiting `INFINITE`.
-const MFT_SCAN_TIMEOUT: Duration = Duration::from_secs(45);
+/// Hard finite watchdog timeout for the elevated `--atlas-mft-scan` helper (40s < parent's 48s
+/// wait budget) so JSON serialization and FlushFileBuffers always finish cleanly before parent timeout.
+const MFT_SCAN_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[cfg(windows)]
 mod mft_safe_io {
@@ -18,6 +18,7 @@ mod mft_safe_io {
     use std::ptr::{null, null_mut};
 
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
@@ -25,8 +26,14 @@ mod mft_safe_io {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_STANDARD_INFO_CLASS: u32 = 1;
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
     const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -74,7 +81,25 @@ mod mft_safe_io {
         ) -> i32;
 
         fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn SetFileInformationByHandle(
+            h_file: *mut c_void,
+            file_information_class: u32,
+            lp_file_information: *const c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    fn mark_delete_on_close(handle: *mut c_void) {
+        let info = FileDispositionInfo { delete_file: 1 };
+        unsafe {
+            let _ = SetFileInformationByHandle(
+                handle,
+                FILE_DISPOSITION_INFO_CLASS,
+                (&info as *const FileDispositionInfo).cast(),
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            );
+        }
     }
 
     struct OwnedRawHandle(*mut c_void);
@@ -100,7 +125,7 @@ mod mft_safe_io {
         let raw_h = unsafe {
             CreateFileW(
                 wide_nul_path.as_ptr(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                GENERIC_WRITE | DELETE_ACCESS | FILE_READ_ATTRIBUTES,
                 0, // Exclusive access — zero sharing while writing elevated output
                 null_mut(),
                 CREATE_NEW,
@@ -127,6 +152,7 @@ mod mft_safe_io {
             || (tag_info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || (tag_info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
         {
+            mark_delete_on_close(handle.0);
             return Err("MFT output handle failed non-reparse/regular-file verification".to_string());
         }
 
@@ -140,6 +166,7 @@ mod mft_safe_io {
             )
         };
         if std_ok == 0 || std_info.directory != 0 || std_info.number_of_links != 1 {
+            mark_delete_on_close(handle.0);
             return Err(format!(
                 "MFT output handle failed single-link verification (links={})",
                 std_info.number_of_links
@@ -161,13 +188,18 @@ mod mft_safe_io {
             };
             if ok == 0 || written == 0 {
                 let err = std::io::Error::last_os_error();
+                mark_delete_on_close(handle.0);
                 return Err(format!("WriteFile failed on MFT output: {err}"));
             }
             offset += written as usize;
         }
 
         let _ = null::<u16>();
-        let _ = unsafe { FlushFileBuffers(handle.0) };
+        if unsafe { FlushFileBuffers(handle.0) } == 0 {
+            let err = std::io::Error::last_os_error();
+            mark_delete_on_close(handle.0);
+            return Err(format!("FlushFileBuffers failed on MFT output: {err}"));
+        }
         Ok(())
     }
 }
@@ -197,50 +229,94 @@ fn is_allowed_mft_temp_dir(final_dir: &Path) -> bool {
         return false;
     }
 
-    // Never allow writing elevated output into Windows / Program Files / ProgramData.
-    if norm.starts_with(r"c:\windows")
-        || norm.starts_with(r"c:\program files")
-        || norm.starts_with(r"c:\programdata")
-    {
+    let bytes = norm.as_bytes();
+    if bytes.len() <= 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return false;
     }
-    if let Ok(sys_root) = std::env::var("SystemRoot") {
-        let sr = lexical_normalize_windows_key(&sys_root);
-        if !sr.is_empty() && (norm == sr || norm.starts_with(&format!(r"{sr}\"))) {
+    let rel_after_drive = &norm[3..];
+    // Never allow writing elevated output into Windows / Program Files / ProgramData on ANY drive.
+    for blocked in [
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+    ] {
+        if rel_after_drive == blocked || rel_after_drive.starts_with(&format!(r"{blocked}\")) {
             return false;
         }
     }
-
-    // 1. Exact match to current process temp dir (`std::env::temp_dir()`, `%TEMP%`, `%TMP%`).
-    let mut allowed_temps = vec![canonicalize_security_path(&std::env::temp_dir())];
-    for var in ["TEMP", "TMP"] {
-        if let Ok(v) = std::env::var(var) {
-            allowed_temps.push(canonicalize_security_path(Path::new(&v)));
+    for var in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(sys_val) = std::env::var(var) {
+            let sv = lexical_normalize_windows_key(&sys_val);
+            if !sv.is_empty() && (norm == sv || norm.starts_with(&format!(r"{sv}\"))) {
+                return false;
+            }
         }
     }
-    if allowed_temps.iter().any(|t| !t.is_empty() && norm == *t) {
+
+    // Strictly restrict elevated output directory to canonical `<drive>:\users\<single_user>\appdata\local\temp`
+    // (works for both same-user and cross-account UAC elevation without trusting arbitrary redirected `%TEMP%`).
+    let parts: Vec<&str> = rel_after_drive.split('\\').collect();
+    if parts.len() == 5
+        && parts[0] == "users"
+        && !parts[1].is_empty()
+        && parts[1] != "."
+        && parts[1] != ".."
+        && parts[2] == "appdata"
+        && parts[3] == "local"
+        && parts[4] == "temp"
+    {
         return true;
     }
 
-    // 2. Cross-account UAC elevation support: allow `<drive>:\users\<single_user>\appdata\local\temp`
-    //    so an elevated Admin helper can write back to the non-elevated invoking user's Local\Temp.
-    let bytes = norm.as_bytes();
-    if bytes.len() > 10 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        let parts: Vec<&str> = norm[3..].split('\\').collect();
-        if parts.len() == 5
-            && parts[0] == "users"
-            && !parts[1].is_empty()
-            && parts[1] != "."
-            && parts[1] != ".."
-            && parts[2] == "appdata"
-            && parts[3] == "local"
-            && parts[4] == "temp"
-        {
+    // Allow `std::env::temp_dir()` ONLY when it is under the current user's `%LOCALAPPDATA%\Temp`.
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let expected = canonicalize_security_path(&Path::new(&local_app).join("Temp"));
+        if !expected.is_empty() && norm == expected {
             return true;
         }
     }
 
     false
+}
+
+/// Write elevated MFT output directly into an already-pinned `BoundOutputDir` handle so the parent
+/// directory identity CANNOT change between precheck and final `CREATE_NEW`.
+fn safe_write_mft_output_pinned(
+    drive: char,
+    file_name: &str,
+    pinned_dir: &BoundOutputDir,
+    payload: &[u8],
+) -> Result<(), String> {
+    if !drive.is_ascii_alphabetic() {
+        return Err("invalid drive letter".to_string());
+    }
+    if !is_valid_mft_output_filename(drive, file_name) {
+        return Err(format!(
+            "MFT output filename does not match expected pattern: {file_name}"
+        ));
+    }
+    let final_parent = Path::new(pinned_dir.final_path());
+    if !is_allowed_mft_temp_dir(final_parent) {
+        return Err(format!(
+            "refused to write elevated MFT output outside user Temp directory: {}",
+            final_parent.display()
+        ));
+    }
+
+    let child_wide = pinned_dir
+        .join_child_wide(file_name)
+        .map_err(|e| format!("failed to construct pinned volume-GUID child path: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        mft_safe_io::create_new_verified_file_and_write(&child_wide, payload)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (child_wide, payload);
+        Err("elevated MFT scan output is only supported on Windows".to_string())
+    }
 }
 
 /// Anti-EoP safe output writer for elevated `--atlas-mft-scan`:
@@ -250,6 +326,7 @@ fn is_allowed_mft_temp_dir(final_dir: &Path) -> bool {
 /// - Verifies the resolved canonical parent is an allowed user Temp directory (never System32/Windows/etc.).
 /// - Exclusively creates a brand-new regular file via `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`
 ///   and verifies `number_of_links == 1` + non-reparse before writing a single byte.
+#[allow(dead_code)]
 fn safe_write_mft_output(drive: char, out_path: &Path, payload: &[u8]) -> Result<(), String> {
     if !drive.is_ascii_alphabetic() {
         return Err("invalid drive letter".to_string());
@@ -275,27 +352,7 @@ fn safe_write_mft_output(drive: char, out_path: &Path, payload: &[u8]) -> Result
     let pinned_dir = BoundOutputDir::open_and_pin(parent, None)
         .map_err(|e| format!("MFT output parent failed pinned local-dir verification: {e}"))?;
 
-    let final_parent = Path::new(pinned_dir.final_path());
-    if !is_allowed_mft_temp_dir(final_parent) {
-        return Err(format!(
-            "refused to write elevated MFT output outside user Temp directory: {}",
-            final_parent.display()
-        ));
-    }
-
-    let child_wide = pinned_dir
-        .join_child_wide(file_name)
-        .map_err(|e| format!("failed to construct pinned volume-GUID child path: {e}"))?;
-
-    #[cfg(windows)]
-    {
-        mft_safe_io::create_new_verified_file_and_write(&child_wide, payload)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (child_wide, payload);
-        Err("elevated MFT scan output is only supported on Windows".to_string())
-    }
+    safe_write_mft_output_pinned(drive, file_name, &pinned_dir, payload)
 }
 
 fn run_elevated_mft_helper(drive_arg: &str, out_path: &Path) -> i32 {
@@ -306,7 +363,11 @@ fn run_elevated_mft_helper(drive_arg: &str, out_path: &Path) -> i32 {
         return 2;
     };
 
-    // Fail-fast path validation BEFORE spending time reading $MFT!
+    let raw_str = out_path.to_string_lossy();
+    if raw_str.contains("..") || raw_str.contains('\0') {
+        return 2;
+    }
+    // Fail-fast path validation AND keep `pinned_dir` open for the entire scan duration!
     let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) else {
         return 2;
     };
@@ -316,15 +377,14 @@ fn run_elevated_mft_helper(drive_arg: &str, out_path: &Path) -> i32 {
     let Some(parent) = out_path.parent() else {
         return 2;
     };
-    let Ok(pinned_precheck) = BoundOutputDir::open_and_pin(parent, None) else {
+    let Ok(pinned_dir) = BoundOutputDir::open_and_pin(parent, None) else {
         return 2;
     };
-    if !is_allowed_mft_temp_dir(Path::new(pinned_precheck.final_path())) {
+    if !is_allowed_mft_temp_dir(Path::new(pinned_dir.final_path())) {
         return 2;
     }
-    drop(pinned_precheck);
 
-    // Run `$MFT` scan under a strict finite timeout (`MFT_SCAN_TIMEOUT = 45s`) instead of unbounded wait.
+    // Run `$MFT` scan under a strict finite timeout (`MFT_SCAN_TIMEOUT = 40s`) instead of unbounded wait.
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let res = atlas_core::maintenance::analyze::analyze_drive_mft_tree(drive);
@@ -333,7 +393,7 @@ fn run_elevated_mft_helper(drive_arg: &str, out_path: &Path) -> i32 {
 
     match rx.recv_timeout(MFT_SCAN_TIMEOUT) {
         Ok(Ok(tree)) => match serde_json::to_vec(&tree) {
-            Ok(json) => match safe_write_mft_output(drive, out_path, &json) {
+            Ok(json) => match safe_write_mft_output_pinned(drive, fname, &pinned_dir, &json) {
                 Ok(()) => 0,
                 Err(_) => 3,
             },

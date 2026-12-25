@@ -28,6 +28,7 @@ import type {
   WorkspaceProjectSummary,
 } from "../types/atlas";
 import { formatBytesCapped, formatObservedTime } from "../utils/format";
+import { maskFileSystemPath, maskProjectLabel } from "../utils/privacyMask";
 
 export type RailSelection =
   | { kind: "global_cleanup" }
@@ -51,7 +52,8 @@ interface ProjectRailProps {
   globalReclaimableCapped: boolean;
   deepCleanSafeBytes: number;
   zombieL1Count: number;
-  projectPortsByName?: Record<string, number[]>;
+  projectPortsByPath?: Map<string, number[]>;
+  privacyMask?: boolean;
   selection: RailSelection | null;
   isScanning: boolean;
   warmupActive: boolean;
@@ -75,7 +77,8 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
       globalReclaimableCapped,
       deepCleanSafeBytes,
       zombieL1Count,
-      projectPortsByName,
+      projectPortsByPath,
+      privacyMask = false,
       selection,
       isScanning,
       warmupActive,
@@ -547,36 +550,48 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
             </div>
           ) : (
             <ul className="space-y-0.5">
-              {filteredProjects.map((item) => {
+              {filteredProjects.map((item, idx) => {
                 const pid = item.project.id;
                 const active =
                   selection?.kind === "project" && selection.projectId === pid;
                 const expanded = expandedProjects.has(pid);
                 const hasConvs = item.top_conversations.length > 0;
-                const ports =
-                  projectPortsByName?.[item.project.name.toLowerCase()] ?? [];
+                const normPath = item.project.display_path
+                  .replace(/\//g, "\\")
+                  .replace(/\\+$/, "")
+                  .toLowerCase();
+                const ports = projectPortsByPath?.get(normPath) ?? [];
                 const dirty = item.dirty_count ?? 0;
+                const displayProjectName = privacyMask
+                  ? maskProjectLabel(idx)
+                  : item.project.name;
+                const displayProjectPath = privacyMask
+                  ? maskFileSystemPath(item.project.display_path)
+                  : item.project.display_path;
 
                 return (
                   <li key={pid}>
                     <div
                       role="button"
                       tabIndex={0}
-                      data-project-name={item.project.name}
+                      data-project-name={displayProjectName}
                       data-active={active ? "true" : "false"}
-                      draggable
-                      onDragStart={(e) => handleDragProject(e, item)}
+                      draggable={!privacyMask}
+                      onDragStart={(e) => {
+                        if (!privacyMask) handleDragProject(e, item);
+                      }}
                       onClick={() => {
                         if (window.getSelection()?.toString().trim()) return;
                         onSelect({ kind: "project", projectId: pid });
                       }}
                       onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
                           onSelect({ kind: "project", projectId: pid });
                         }
                       }}
-                      title={item.project.display_path}
+                      title={displayProjectPath}
                       className="rail-item group flex h-8 cursor-pointer items-center gap-1 pr-1.5 pl-1 text-[12.5px] transition-colors hover:bg-[var(--hover)]"
                       style={{
                         color: active ? "var(--ink)" : "var(--muted)",
@@ -621,7 +636,7 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
                         className="truncate-cell flex-1"
                         style={{ color: "var(--ink)" }}
                       >
-                        {item.project.name}
+                        {displayProjectName}
                       </span>
 
                       {/* Mounted Project Micro-Badges: Port / Dirty Status / Reclaimable Cache */}
@@ -702,10 +717,10 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
                             onRequestDeleteProject(item);
                           }}
                           title={t("rail.deleteProject", {
-                            name: item.project.name,
+                            name: displayProjectName,
                           })}
                           aria-label={t("rail.deleteProject", {
-                            name: item.project.name,
+                            name: displayProjectName,
                           })}
                           className="absolute right-0 flex h-6 w-6 items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-[var(--danger-bg)] focus-visible:opacity-100"
                           style={{ color: "var(--danger-text)" }}
@@ -721,37 +736,48 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
                         className="mt-0.5 ml-5 space-y-0.5 border-l pl-2"
                         style={{ borderColor: "var(--hairline)" }}
                       >
-                        {item.top_conversations.slice(0, 6).map((c) => (
-                          <li key={`${c.source}:${c.id}`}>
-                            <button
-                              type="button"
-                              draggable
-                              onDragStart={(e) => handleDragConversation(e, c)}
-                              onClick={() => {
-                                onSelect({ kind: "project", projectId: pid });
-                                onQuickAskItem(
-                                  {
-                                    id: `conv:${c.source}:${c.id}`,
-                                    kind: "conversation",
-                                    label: c.title,
-                                    promptHint: isZh
-                                      ? `请简要总结对话「${c.title}」（${c.source}，${c.stale_days}天前），判断里面做的东西是否已被覆盖或可以清理？`
-                                      : `Summarize conversation "${c.title}" (${c.source}, ${c.stale_days}d ago) and check if it is superseded or cleanable.`,
-                                  },
-                                  false,
-                                );
-                              }}
-                              title={c.title}
-                              className="flex h-7 w-full items-center justify-between gap-2 px-2 text-left text-[11.5px] transition-colors hover:bg-[var(--hover)]"
-                              style={{ color: "var(--muted)" }}
-                            >
-                              <span className="truncate-cell">{c.title}</span>
-                              <span className="shrink-0 text-[10.5px] tabular-nums opacity-75">
-                                {formatObservedTime(c.seen_s, locale)}
-                              </span>
-                            </button>
-                          </li>
-                        ))}
+                        {item.top_conversations.slice(0, 6).map((c, cIdx) => {
+                          const convDisplayTitle = privacyMask
+                            ? `Session #${cIdx + 1}`
+                            : c.title;
+                          return (
+                            <li key={`${c.source}:${c.id}`}>
+                              <button
+                                type="button"
+                                draggable={!privacyMask}
+                                onDragStart={(e) => {
+                                  if (!privacyMask) handleDragConversation(e, c);
+                                }}
+                                onClick={() => {
+                                  onSelect({ kind: "project", projectId: pid });
+                                  if (!privacyMask) {
+                                    onQuickAskItem(
+                                      {
+                                        id: `conv:${c.source}:${c.id}`,
+                                        kind: "conversation",
+                                        label: c.title,
+                                        promptHint: isZh
+                                          ? `请简要总结对话「${c.title}」（${c.source}，${c.stale_days}天前），判断里面做的东西是否已被覆盖或可以清理？`
+                                          : `Summarize conversation "${c.title}" (${c.source}, ${c.stale_days}d ago) and check if it is superseded or cleanable.`,
+                                      },
+                                      false,
+                                    );
+                                  }
+                                }}
+                                title={convDisplayTitle}
+                                className="flex h-7 w-full items-center justify-between gap-2 px-2 text-left text-[11.5px] transition-colors hover:bg-[var(--hover)]"
+                                style={{ color: "var(--muted)" }}
+                              >
+                                <span className="truncate-cell">
+                                  {convDisplayTitle}
+                                </span>
+                                <span className="shrink-0 text-[10.5px] tabular-nums opacity-75">
+                                  {formatObservedTime(c.seen_s, locale)}
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
                     ) : null}
                   </li>
@@ -956,7 +982,7 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
             className="font-mono-code flex h-8 shrink-0 items-center justify-center px-2 text-[11px] font-medium transition-colors hover:bg-[var(--hover)]"
             style={{ color: "var(--muted)" }}
           >
-            {isZh ? "EN" : "中文"}
+            {isZh ? "EN" : "ZH"}
           </button>
 
           <button

@@ -436,7 +436,7 @@ export const AppsRightPane = forwardRef<HTMLElement, AppsRightPaneProps>(
     useEffect(() => {
       setCheckedPaths(new Set());
       setOneTimePermanent(false);
-    }, [selectedApp?.id]);
+    }, [selectedApp?.id, leftovers]);
 
     const checkedApps = useMemo(
       () => allApps.filter((a) => checkedAppIds.has(a.id)),
@@ -448,6 +448,7 @@ export const AppsRightPane = forwardRef<HTMLElement, AppsRightPaneProps>(
     );
 
     const togglePath = (p: string) => {
+      setOneTimePermanent(false);
       setCheckedPaths((prev) => {
         const next = new Set(prev);
         if (next.has(p)) next.delete(p);
@@ -858,6 +859,7 @@ export const AppsRightPane = forwardRef<HTMLElement, AppsRightPaneProps>(
                     disabled={scanningLeftovers}
                     onClick={() => {
                       setCheckedPaths(new Set());
+                      setOneTimePermanent(false);
                       onScanLeftovers(selectedApp);
                     }}
                     className="flex h-8 items-center justify-center gap-1 px-2 text-[11.5px] hover:bg-[var(--hover)] disabled:opacity-45"
@@ -892,6 +894,7 @@ export const AppsRightPane = forwardRef<HTMLElement, AppsRightPaneProps>(
                       <button
                         type="button"
                         onClick={() => {
+                          setOneTimePermanent(false);
                           const cleanable = leftovers.filter(
                             (l) => !l.protected,
                           );

@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -22,20 +22,32 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject,
+    GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
-use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 
 pub const REDACTED_PLACEHOLDER: &str = "***REDACTED***";
 
+const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
 const MAX_CMDLINE_BUF_BYTES: usize = 128 * 1024;
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessBasicInformation {
+    exit_status: isize,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: isize,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
 
 #[repr(C)]
 struct UnicodeString {
@@ -104,19 +116,64 @@ pub(crate) fn query_process_times_from_handle(handle: HANDLE) -> Option<(u64, u6
     ))
 }
 
-/// Read the full Win32 executable path from an already-open process handle.
+/// Query `(unique_pid, inherited_ppid)` directly from an already-open process handle via
+/// `NtQueryInformationProcess(ProcessBasicInformation = 0)`. Eliminates Toolhelp snapshot PPID
+/// PID-reuse races (ZMB-P0-1)!
+pub(crate) fn query_basic_ids_from_handle(handle: HANDLE) -> Option<(u32, u32)> {
+    let query_fn = nt_query_information_process()?;
+    let mut pbi = ProcessBasicInformation::default();
+    let mut ret_len = 0u32;
+    let status = unsafe {
+        query_fn(
+            handle,
+            PROCESS_BASIC_INFORMATION_CLASS,
+            (&mut pbi as *mut ProcessBasicInformation).cast::<c_void>(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return None;
+    }
+    let pid = u32::try_from(pbi.unique_process_id).ok()?;
+    let ppid = u32::try_from(pbi.inherited_from_unique_process_id).ok()?;
+    Some((pid, ppid))
+}
+
+/// Fail-closed critical process check via Win32 `IsProcessCritical` on an open handle (ZMB-P1-17).
+/// Returns `Ok(true)` if critical, `Ok(false)` if proven non-critical, `Err(())` if query failed.
+pub(crate) fn query_is_process_critical(handle: HANDLE) -> Result<bool, ()> {
+    let mut critical = BOOL(0);
+    unsafe { IsProcessCritical(handle, &mut critical) }.map_err(|_| ())?;
+    Ok(critical.as_bool())
+}
+
+/// Read the full Win32 executable path from an already-open process handle, dynamically growing up
+/// to 32,768 UTF-16 code units if `ERROR_INSUFFICIENT_BUFFER` is returned (ZMB-P1-3).
 pub(crate) fn query_exe_path_from_handle(handle: HANDLE) -> String {
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    if unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    let mut cap = 1024usize;
+    for _ in 0..4 {
+        let mut buf = vec![0u16; cap];
+        let mut len = buf.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok()
+        {
+            return String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        }
+        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
+            cap = (cap * 2).min(32_768);
+            continue;
+        }
+        break;
     }
-    .is_ok()
-    {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        String::new()
-    }
+    String::new()
 }
 
 /// Read `(working_set_bytes, private_usage_bytes)` from an already-open process handle.
@@ -162,29 +219,38 @@ pub(crate) fn query_cmdline_from_handle(handle: HANDLE, scratch: &mut Vec<u8>) -
         };
 
         if status == STATUS_SUCCESS {
-            if (ret_len as usize) < std::mem::size_of::<UnicodeString>()
-                || scratch.len() < std::mem::size_of::<UnicodeString>()
-            {
+            let valid_len = (ret_len as usize).min(scratch.len());
+            if valid_len < std::mem::size_of::<UnicodeString>() {
                 return None;
             }
-            let us = unsafe { &*(scratch.as_ptr().cast::<UnicodeString>()) };
-            if us.length == 0 || us.buffer.is_null() {
+            // Read header unaligned safely (ZMB-P2-1) and bound string strictly inside `valid_len`.
+            let us = unsafe { std::ptr::read_unaligned(scratch.as_ptr().cast::<UnicodeString>()) };
+            if us.length > us.maximum_length {
+                return None;
+            }
+            if us.length == 0 {
                 return Some(String::new());
+            }
+            if us.buffer.is_null() {
+                return None;
             }
             let byte_len = us.length as usize;
             if !byte_len.is_multiple_of(2) {
                 return None;
             }
             let buf_start = scratch.as_ptr() as usize;
-            let buf_end = buf_start.saturating_add(scratch.len());
+            let buf_end = buf_start.checked_add(valid_len)?;
             let str_start = us.buffer as usize;
             let str_end = str_start.checked_add(byte_len)?;
             if str_start < buf_start || str_end > buf_end {
                 return None;
             }
-            let u16_len = byte_len / 2;
-            let slice = unsafe { std::slice::from_raw_parts(us.buffer, u16_len) };
-            return Some(String::from_utf16_lossy(slice));
+            let offset = str_start - buf_start;
+            let u16s: Vec<u16> = scratch[offset..offset + byte_len]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&u16s));
         }
 
         if matches!(
@@ -249,8 +315,8 @@ impl ImmunityReason {
 }
 
 /// Returns `true` if the command line indicates an explicit headless automation browser
-/// (Playwright / Puppeteer / MCP / Agent remote debugging), allowing non-visible headless
-/// browser instances to be evaluated as agent companions while normal user browsers stay immune.
+/// (Playwright / Puppeteer / MCP / Agent remote debugging) by checking discrete CLI flag tokens
+/// (never matching URL query strings containing `--headless`, ZMB-P1-16).
 pub fn is_headless_automation_browser(exe_name_lower: &str, cmdline_lower: Option<&str>) -> bool {
     if exe_name_lower == "chrome-headless-shell.exe" {
         return true;
@@ -264,20 +330,33 @@ pub fn is_headless_automation_browser(exe_name_lower: &str, cmdline_lower: Optio
     let Some(cmd) = cmdline_lower else {
         return false;
     };
-    let has_headless = cmd.contains("--headless");
-    if !has_headless {
+    let mut has_headless_flag = false;
+    let mut has_automation_marker = false;
+    for raw_tok in cmd.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c| c == '"' || c == '\'');
+        if tok == "--headless" || tok.starts_with("--headless=") {
+            has_headless_flag = true;
+        }
+        if tok == "--remote-debugging-pipe"
+            || tok.starts_with("--remote-debugging-port=")
+            || tok == "--remote-debugging-port"
+            || tok.starts_with("--user-data-dir=")
+                && (tok.contains("playwright")
+                    || tok.contains("puppeteer")
+                    || tok.contains("mcp"))
+            || tok == "--enable-automation"
+        {
+            has_automation_marker = true;
+        }
+    }
+    if !has_headless_flag {
         return false;
     }
-    cmd.contains("--remote-debugging-port")
-        || cmd.contains("--remote-debugging-pipe")
+    has_automation_marker
         || cmd.contains("playwright")
         || cmd.contains("puppeteer")
-        || cmd.contains("mcp")
-        || cmd.contains("cursor")
-        || cmd.contains("claude")
-        || cmd.contains("codex")
-        || cmd.contains("windsurf")
-        || cmd.contains("antigravity")
+        || cmd.contains("chrome-devtools-mcp")
+        || cmd.contains("@playwright/mcp")
 }
 
 /// Fast pre-check: returns `true` if `exe_name_lower` is unconditionally immune regardless of
@@ -294,10 +373,27 @@ pub fn is_unconditionally_immune_by_name(pid: u32, exe_name_lower: &str) -> bool
     is_hardcoded_immune_process(pid, exe_name_lower, "", None).is_some()
 }
 
-/// Check hardcoded immunity rules for a process (excluding dynamic `self_ancestor_pids` which is
-/// checked separately via `collect_self_ancestor_pids`).
+/// Check hardcoded immunity rules for a process using the current process PID.
 pub fn is_hardcoded_immune_process(
     pid: u32,
+    exe_name_lower: &str,
+    exe_path_lower: &str,
+    cmdline_lower: Option<&str>,
+) -> Option<ImmunityReason> {
+    is_hardcoded_immune_process_with_self(
+        pid,
+        std::process::id(),
+        exe_name_lower,
+        exe_path_lower,
+        cmdline_lower,
+    )
+}
+
+/// Pure testable variant taking an explicit `self_pid` so synthetic tests never collide with
+/// the test runner's real OS PID (ZMB-P2-10).
+pub fn is_hardcoded_immune_process_with_self(
+    pid: u32,
+    self_pid: u32,
     exe_name_lower: &str,
     exe_path_lower: &str,
     cmdline_lower: Option<&str>,
@@ -305,7 +401,7 @@ pub fn is_hardcoded_immune_process(
     if pid <= 4 {
         return Some(ImmunityReason::SystemCore);
     }
-    if pid == std::process::id() {
+    if pid == self_pid {
         return Some(ImmunityReason::SelfProcess);
     }
     if matches!(
@@ -579,7 +675,8 @@ pub fn collect_self_ancestor_pids(
 ) -> HashSet<u32> {
     let mut protected = HashSet::new();
     let mut cur = self_pid;
-    for _ in 0..32 {
+    let max_steps = parent_map.len().saturating_add(2);
+    for _ in 0..max_steps {
         if cur == 0 || !protected.insert(cur) {
             break;
         }
@@ -599,6 +696,34 @@ pub fn collect_self_ancestor_pids(
         cur = ppid;
     }
     protected
+}
+
+/// Stateful secret redactor for structured CLI argument arrays (`args: &[String]` in JSON/TOML MCP configs)
+/// so `--token` followed by `"secret"` in the next array element is always redacted (ZMB-P1-12)!
+pub fn redact_cmdline_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for raw in args {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            out.push(REDACTED_PLACEHOLDER.to_string());
+            continue;
+        }
+        let unquoted = strip_outer_quotes(trimmed);
+        if (unquoted.starts_with("--") || unquoted.starts_with('/')) && !unquoted.contains('=') {
+            if is_sensitive_flag_name(unquoted) {
+                out.push(trimmed.to_string());
+                redact_next = true;
+                continue;
+            }
+        }
+        out.push(redact_cmdline_secrets(trimmed));
+    }
+    out
 }
 
 /// Redact API keys, bearer/basic tokens, CLI secret flags, `KEY=VALUE` env pairs, and URL
@@ -627,24 +752,71 @@ fn redact_url_credentials(input: &str) -> String {
         let after_scheme = scheme_pos + 3;
         out.push_str(&rest[..after_scheme]);
         let tail = &rest[after_scheme..];
-        let auth_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+        let url_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .unwrap_or(tail.len());
-        let authority = &tail[..auth_end];
+        let full_url = &tail[..url_end];
+
+        let auth_end = full_url
+            .find(|c: char| matches!(c, '/' | '?' | '#'))
+            .unwrap_or(full_url.len());
+        let authority = &full_url[..auth_end];
+        let path_and_query = &full_url[auth_end..];
+
+        // Redact BOTH `user:pass@host` AND single-token `token@host` userinfo (ZMB-P1-11)!
         if let Some(at_pos) = authority.rfind('@') {
             let userinfo = &authority[..at_pos];
-            if userinfo.contains(':') && !userinfo.is_empty() {
+            if !userinfo.is_empty() {
                 out.push_str(REDACTED_PLACEHOLDER);
                 out.push_str(&authority[at_pos..]);
-                rest = &tail[auth_end..];
-                continue;
+            } else {
+                out.push_str(authority);
             }
+        } else {
+            out.push_str(authority);
         }
-        out.push_str(authority);
-        rest = &tail[auth_end..];
+
+        // Redact sensitive URL query params (`?api_key=...`, `&access_token=...`, etc.)
+        if let Some(q_idx) = path_and_query.find('?') {
+            out.push_str(&path_and_query[..=q_idx]);
+            let query_and_frag = &path_and_query[q_idx + 1..];
+            let (query, frag) = match query_and_frag.find('#') {
+                Some(f) => (&query_and_frag[..f], &query_and_frag[f..]),
+                None => (query_and_frag, ""),
+            };
+            for (idx, pair) in query.split('&').enumerate() {
+                if idx > 0 {
+                    out.push('&');
+                }
+                if let Some((k, _v)) = pair.split_once('=') {
+                    if is_sensitive_env_key(k) || is_sensitive_flag_name(k) {
+                        out.push_str(k);
+                        out.push('=');
+                        out.push_str(REDACTED_PLACEHOLDER);
+                        continue;
+                    }
+                }
+                out.push_str(pair);
+            }
+            out.push_str(frag);
+        } else {
+            out.push_str(path_and_query);
+        }
+
+        rest = &tail[url_end..];
     }
     out.push_str(rest);
     out
+}
+
+fn match_ci_word_ws(bytes: &[u8], offset: usize, word_lower: &[u8]) -> Option<usize> {
+    let wlen = match_ci_prefix(bytes, offset, word_lower)?;
+    let next = offset + wlen;
+    if next < bytes.len() && bytes[next].is_ascii_whitespace() {
+        Some(wlen + 1)
+    } else {
+        None
+    }
 }
 
 fn redact_auth_headers_and_schemes(input: &str) -> String {
@@ -654,10 +826,10 @@ fn redact_auth_headers_and_schemes(input: &str) -> String {
     let mut i = 0usize;
 
     while i < len {
-        // Check case-insensitive `Bearer ` or `Basic ` at boundary
+        // Check case-insensitive `Bearer<ws>` or `Basic<ws>` at boundary (supports space, tab, newline!)
         if is_token_start_boundary(bytes, i) {
-            if let Some(prefix_len) = match_ci_prefix(bytes, i, b"bearer ")
-                .or_else(|| match_ci_prefix(bytes, i, b"basic "))
+            if let Some(prefix_len) = match_ci_word_ws(bytes, i, b"bearer")
+                .or_else(|| match_ci_word_ws(bytes, i, b"basic"))
             {
                 let val_start = skip_ascii_spaces(bytes, i + prefix_len);
                 if val_start < len {
@@ -676,9 +848,9 @@ fn redact_auth_headers_and_schemes(input: &str) -> String {
             {
                 let after_colon = skip_ascii_spaces(bytes, i + hdr_len);
                 // If `Authorization: Bearer <tok>` or `Authorization: Basic <tok>`, preserve scheme word!
-                if let Some(scheme_len) = match_ci_prefix(bytes, after_colon, b"bearer ")
-                    .or_else(|| match_ci_prefix(bytes, after_colon, b"basic "))
-                    .or_else(|| match_ci_prefix(bytes, after_colon, b"token "))
+                if let Some(scheme_len) = match_ci_word_ws(bytes, after_colon, b"bearer")
+                    .or_else(|| match_ci_word_ws(bytes, after_colon, b"basic"))
+                    .or_else(|| match_ci_word_ws(bytes, after_colon, b"token"))
                 {
                     let val_start = skip_ascii_spaces(bytes, after_colon + scheme_len);
                     out.push_str(&input[i..val_start]);
@@ -688,7 +860,8 @@ fn redact_auth_headers_and_schemes(input: &str) -> String {
                     continue;
                 } else if after_colon < len {
                     out.push_str(&input[i..after_colon]);
-                    let val_end = consume_secret_value(bytes, after_colon, true);
+                    // Redact entire header value up to closing quote/newline/delimiter
+                    let val_end = consume_header_value_until_quote_or_delim(bytes, after_colon);
                     emit_redacted_preserving_quotes(&input[after_colon..val_end], &mut out);
                     i = val_end;
                     continue;
@@ -705,8 +878,20 @@ fn redact_auth_headers_and_schemes(input: &str) -> String {
     out
 }
 
+fn consume_header_value_until_quote_or_delim(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b',' | b';' | b'\r' | b'\n') {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 fn redact_flags_and_env_pairs(input: &str) -> String {
-    // Tokenize preserving exact separators so output formatting stays intact.
+    // Tokenize preserving exact separators and respecting escaped quotes (`\"`) (ZMB-P1-10).
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -724,12 +909,16 @@ fn redact_flags_and_env_pairs(input: &str) -> String {
             continue;
         }
 
-        // Read one CLI argument token (respecting surrounding or embedded quotes)
+        // Read one CLI argument token (respecting surrounding/embedded quotes AND `\"` escapes)
         let tok_start = i;
         let mut in_quote: Option<u8> = None;
         while i < len {
             let b = bytes[i];
             if let Some(q) = in_quote {
+                if q == b'"' && b == b'\\' && i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
                 i += 1;
                 if b == q {
                     in_quote = None;
@@ -747,31 +936,44 @@ fn redact_flags_and_env_pairs(input: &str) -> String {
 
         if redact_next_arg {
             redact_next_arg = false;
-            // Don't accidentally consume the next `--flag` if the previous flag had no value
-            if !token.starts_with("--") {
-                emit_redacted_preserving_quotes(token, &mut out);
-                continue;
-            }
+            // Always redact the value following a sensitive flag (even if value starts with `--`, ZMB-P1-10)!
+            emit_redacted_preserving_quotes(token, &mut out);
+            continue;
         }
 
-        // Strip outer quotes for flag/env inspection only
+        // Strip outer quotes for flag/env inspection (`"--token=VALUE"` -> `--token=VALUE`, ZMB-P1-10!)
         let unquoted = strip_outer_quotes(token);
 
-        // Case A: `--flag=value` or `--flag` (expecting next arg), plus `--env=SECRET=VALUE`
+        // Case A: `--flag=value` or `"--flag=value"` or `--flag` (expecting next arg), plus `--env=SECRET=VALUE`
         if unquoted.starts_with("--") || unquoted.starts_with('/') || unquoted.starts_with("-e=") {
-            if let Some(eq_idx) = token.find('=') {
-                let flag_raw = strip_outer_quotes(&token[..eq_idx]);
-                let val_part = &token[eq_idx + 1..];
+            if let Some(eq_idx) = unquoted.find('=') {
+                let flag_raw = strip_outer_quotes(&unquoted[..eq_idx]);
+                let val_part = &unquoted[eq_idx + 1..];
                 if is_sensitive_flag_name(flag_raw) {
-                    out.push_str(&token[..=eq_idx]);
-                    emit_redacted_preserving_quotes(val_part, &mut out);
+                    let quote_wrap = if token.len() >= 2
+                        && ((token.starts_with('"') && token.ends_with('"'))
+                            || (token.starts_with('\'') && token.ends_with('\'')))
+                    {
+                        Some(token.as_bytes()[0] as char)
+                    } else {
+                        None
+                    };
+                    if let Some(q) = quote_wrap {
+                        out.push(q);
+                        out.push_str(&unquoted[..=eq_idx]);
+                        out.push_str(REDACTED_PLACEHOLDER);
+                        out.push(q);
+                    } else {
+                        out.push_str(&unquoted[..=eq_idx]);
+                        emit_redacted_preserving_quotes(val_part, &mut out);
+                    }
                     continue;
                 }
                 // Handle `--env=MY_SECRET=val` / `--env="MY_SECRET=val"` / `-e=API_KEY=val`
                 if matches!(flag_raw.to_ascii_lowercase().as_str(), "--env" | "-e")
                     && let Some(redacted_inner) = try_redact_env_assignment_token(val_part)
                 {
-                    out.push_str(&token[..=eq_idx]);
+                    out.push_str(&unquoted[..=eq_idx]);
                     out.push_str(&redacted_inner);
                     continue;
                 }
@@ -859,7 +1061,7 @@ fn redact_known_token_prefixes(input: &str) -> String {
 
     while i < len {
         if is_token_start_boundary(bytes, i) {
-            // Check JWT pattern (`eyJ<b64>.<b64>.<b64>`)
+            // Check JWT pattern (`eyJ<b64>.<b64>.<b64>`) in strictly linear O(N) time (ZMB-P2-7)
             if bytes[i..].starts_with(b"eyJ") {
                 let end = consume_token_chars(bytes, i);
                 let cand = &input[i..end];
@@ -869,9 +1071,11 @@ fn redact_known_token_prefixes(input: &str) -> String {
                 let p3 = parts.next().unwrap_or("");
                 if p1.len() >= 6 && p2.len() >= 6 && p3.len() >= 6 && parts.next().is_none() {
                     out.push_str(REDACTED_PLACEHOLDER);
-                    i = end;
-                    continue;
+                } else {
+                    out.push_str(cand);
                 }
+                i = end;
+                continue;
             }
 
             let mut matched_end: Option<usize> = None;
@@ -914,6 +1118,9 @@ fn is_sensitive_flag_name(flag: &str) -> bool {
             | "api-key"
             | "apikey"
             | "api_key"
+            | "api-token"
+            | "api_token"
+            | "apitoken"
             | "secret"
             | "secret-key"
             | "secret_key"
@@ -941,11 +1148,20 @@ fn is_sensitive_flag_name(flag: &str) -> bool {
             | "openai-api-key"
             | "anthropic-api-key"
             | "github-token"
+            | "database-url"
+            | "database_url"
+            | "connection-string"
     )
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "database_url" | "db_url" | "redis_url" | "mongo_uri" | "mongodb_uri" | "connection_string"
+    ) {
+        return true;
+    }
     for seg in lower.split(['_', '-', '.']) {
         if matches!(
             seg,
@@ -979,7 +1195,7 @@ fn is_token_start_boundary(bytes: &[u8], i: usize) -> bool {
     prev.is_ascii_whitespace()
         || matches!(
             prev,
-            b'"' | b'\'' | b'=' | b':' | b',' | b';' | b'&' | b'(' | b'[' | b'{'
+            b'"' | b'\'' | b'=' | b':' | b',' | b';' | b'&' | b'(' | b'[' | b'{' | b'/' | b'\\' | b'?'
         )
 }
 
@@ -1103,6 +1319,10 @@ pub struct ZombieKillTarget {
     /// When `true` (default), terminates verified descendants in the orphan tree as well.
     #[serde(default = "default_true", alias = "killTree")]
     pub kill_tree: bool,
+    /// Optional reviewed descendant PID allowlist captured at scan time (ZMB-P0-2).
+    /// When `Some`, any newly spawned unreviewed child PID outside this allowlist is NEVER killed.
+    #[serde(default, alias = "expectedDescendantPids")]
+    pub expected_descendant_pids: Option<Vec<u32>>,
 }
 
 /// Structured, JSON-serializable audit receipt returned for each `ZombieKillTarget`.
@@ -1128,20 +1348,21 @@ struct LiveSnapNode {
     creation_ft: u64,
 }
 
-fn snapshot_live_process_tree() -> HashMap<u32, LiveSnapNode> {
+fn snapshot_live_process_tree() -> Result<HashMap<u32, LiveSnapNode>, String> {
     let mut map = HashMap::with_capacity(256);
-    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return map;
-    };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+        .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
+    if snap.is_invalid() || snap == HANDLE::default() {
+        return Err("CreateToolhelp32Snapshot returned invalid handle".to_string());
+    }
     let snap = OwnedHandle(snap);
 
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    if unsafe { Process32FirstW(snap.0, &mut entry) }.is_err() {
-        return map;
-    }
+    unsafe { Process32FirstW(snap.0, &mut entry) }
+        .map_err(|e| format!("Process32FirstW failed: {e}"))?;
 
     loop {
         let pid = entry.th32ProcessID;
@@ -1173,17 +1394,23 @@ fn snapshot_live_process_tree() -> HashMap<u32, LiveSnapNode> {
             },
         );
         if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_NO_MORE_FILES {
+                return Err(format!("Process32NextW terminated abnormally: {err:?}"));
+            }
             break;
         }
     }
-    map
+    Ok(map)
 }
 
-fn collect_verified_descendants(
+/// Returns candidate `(child_pid, expected_parent_pid, parent_creation_ft)` edges in BFS order.
+/// Every edge will be re-verified ON THE OPEN CHILD HANDLE via `ProcessBasicInformation` (`ZMB-P0-1`)!
+fn collect_candidate_descendant_edges(
     tree: &HashMap<u32, LiveSnapNode>,
     root_pid: u32,
     root_creation_ft: u64,
-) -> Vec<(u32, u64)> {
+) -> Vec<(u32, u32, u64)> {
     let mut children_by_parent: HashMap<u32, Vec<&LiveSnapNode>> = HashMap::new();
     for node in tree.values() {
         if node.ppid != 0 && node.ppid != node.pid {
@@ -1203,9 +1430,8 @@ fn collect_verified_descendants(
                 if !visited.insert(child.pid) {
                     continue;
                 }
-                // Anti-PID-reuse check: true descendant MUST have creation_ft >= parent creation_ft.
                 if child.creation_ft > 0 && child.creation_ft >= parent_ct {
-                    out.push((child.pid, child.creation_ft));
+                    out.push((child.pid, parent_pid, parent_ct));
                     queue.push_back((child.pid, child.creation_ft));
                 }
             }
@@ -1225,20 +1451,36 @@ fn exe_basename_lower(path: &str, fallback: &str) -> String {
     fallback.to_ascii_lowercase()
 }
 
-/// Pure Win32 triple-verification safe tree terminator.
-///
-/// For each target:
-/// 1. Rejects PID <= 4, missing `expected_creation_ft`, self PID, and any PID in the caller's live ancestor chain.
-/// 2. Opens the process handle with `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE`.
-/// 3. Re-verifies `GetProcessTimes == expected_creation_ft` (exact 100ns TOCTOU check) on the open handle.
-/// 4. Re-verifies `QueryFullProcessImageNameW` + optional `expected_exe_name` + hardcoded immunity on the open handle.
-/// 5. Locks and verifies all descendants before executing pure Win32 `TerminateProcess` top-down.
+/// Pure Win32 triple-verification safe tree terminator (fail-closed on snapshot/identity/critical checks).
 pub fn kill_zombie_tree_safe(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
     if targets.is_empty() {
         return Vec::new();
     }
 
-    let live_tree = snapshot_live_process_tree();
+    let live_tree = match snapshot_live_process_tree() {
+        Ok(t) => t,
+        Err(err) => {
+            return targets
+                .iter()
+                .map(|t| ZombieKillOutcome {
+                    pid: t.pid,
+                    expected_creation_ft: t.expected_creation_ft,
+                    exe_name: t.expected_exe_name.clone().unwrap_or_default(),
+                    killed: false,
+                    terminated_pids: Vec::new(),
+                    skipped_pids: vec![t.pid],
+                    reclaimed_rss_bytes: 0,
+                    reason_code: "refused_snapshot_failed".to_string(),
+                    reason_en: format!(
+                        "Refused (fail-closed): process tree snapshot failed ({err})."
+                    ),
+                    reason_zh: format!(
+                        "安全拒绝（fail-closed）：进程树快照失败（{err}），已中止全部终止操作。"
+                    ),
+                })
+                .collect();
+        }
+    };
     let parent_map: HashMap<u32, (u32, u64)> = live_tree
         .values()
         .map(|n| (n.pid, (n.ppid, n.creation_ft)))
@@ -1403,18 +1645,47 @@ fn kill_one_target_safe(
     }
 
     let live_exe_path = query_exe_path_from_handle(root_handle.0);
+    if live_exe_path.trim().is_empty() {
+        return refuse(
+            "exe_path_unreadable",
+            format!(
+                "Refused (fail-closed): unable to verify live executable image path for PID {}.",
+                target.pid
+            ),
+            format!(
+                "安全拒绝（fail-closed）：无法核验 PID {} 的实时映像路径，已中止终止。",
+                target.pid
+            ),
+            snap_name,
+        );
+    }
     let live_exe_path_lower = live_exe_path.to_ascii_lowercase();
-    let live_exe_name_lower = exe_basename_lower(&live_exe_path, &snap_name);
-    let display_exe_name = if !live_exe_name_lower.is_empty() {
-        live_exe_path
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&snap_name)
-            .to_string()
-    } else {
-        snap_name
-    };
+    let live_exe_name_lower = exe_basename_lower(&live_exe_path, "");
+    let display_exe_name = live_exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&snap_name)
+        .to_string();
+
+    // Fail-closed Windows critical process check (`IsProcessCritical`, ZMB-P1-17)
+    match query_is_process_critical(root_handle.0) {
+        Ok(false) => {}
+        _ => {
+            return refuse(
+                "refused_critical_process",
+                format!(
+                    "Refused: {} (PID {}) is marked critical by Windows (or critical status unreadable).",
+                    display_exe_name, target.pid
+                ),
+                format!(
+                    "安全拒绝：{}（PID {}）为系统关键进程或关键状态不可核验，禁止终止。",
+                    display_exe_name, target.pid
+                ),
+                display_exe_name,
+            );
+        }
+    }
 
     if let Some(expected_exe) = target
         .expected_exe_name
@@ -1439,8 +1710,9 @@ fn kill_one_target_safe(
 
     let live_cmdline_lower =
         query_cmdline_from_handle(root_handle.0, scratch).map(|s| s.to_ascii_lowercase());
-    if let Some(reason) = is_hardcoded_immune_process(
+    if let Some(reason) = is_hardcoded_immune_process_with_self(
         target.pid,
+        self_pid,
         &live_exe_name_lower,
         &live_exe_path_lower,
         live_cmdline_lower.as_deref(),
@@ -1465,13 +1737,28 @@ fn kill_one_target_safe(
 
     let (root_rss, _) = query_memory_from_handle(root_handle.0);
 
-    // Gate 4: Lock & verify all descendants BEFORE terminating anything
+    // Gate 4: Lock & verify all descendants ON THEIR OPEN HANDLES via `ProcessBasicInformation`
+    // (eliminates child PID reuse ZMB-P0-1 & unreviewed descendant expansion ZMB-P0-2!).
     let mut verified_descendants: Vec<(u32, OwnedHandle, u64)> = Vec::new();
     let mut skipped_pids: Vec<u32> = Vec::new();
 
     if target.kill_tree {
-        let candidates = collect_verified_descendants(live_tree, target.pid, actual_creation_ft);
-        for (dpid, expected_dct) in candidates {
+        let allowed_desc_set: Option<HashSet<u32>> = target
+            .expected_descendant_pids
+            .as_ref()
+            .map(|v| v.iter().copied().collect());
+        let mut verified_parents: HashMap<u32, u64> = HashMap::new();
+        verified_parents.insert(target.pid, actual_creation_ft);
+
+        let candidate_edges =
+            collect_candidate_descendant_edges(live_tree, target.pid, actual_creation_ft);
+        for (dpid, expected_ppid, _snap_parent_ct) in candidate_edges {
+            // Only continue along branches whose immediate parent was itself verified! (ZMB-P1-4)
+            let Some(&verified_parent_ct) = verified_parents.get(&expected_ppid) else {
+                skipped_pids.push(dpid);
+                continue;
+            };
+
             if self_ancestors.contains(&dpid) || dpid == self_pid {
                 return refuse(
                     "refused_descendant_in_self_chain",
@@ -1496,37 +1783,85 @@ fn kill_one_target_safe(
                 continue;
             }
             let dh = OwnedHandle(dh);
+
+            // Handle-bound PPID + PID verification via NtQueryInformationProcess(ProcessBasicInformation) (ZMB-P0-1)!
+            let Some((live_dpid, live_dppid)) = query_basic_ids_from_handle(dh.0) else {
+                skipped_pids.push(dpid);
+                continue;
+            };
+            if live_dpid != dpid || live_dppid != expected_ppid {
+                skipped_pids.push(dpid);
+                continue;
+            }
+
             let Some((actual_dct, _, _)) = query_process_times_from_handle(dh.0) else {
                 skipped_pids.push(dpid);
                 continue;
             };
-            if actual_dct != expected_dct || actual_dct < actual_creation_ft {
+            if actual_dct < verified_parent_ct || actual_dct < actual_creation_ft {
                 skipped_pids.push(dpid);
                 continue;
             }
 
             let d_path = query_exe_path_from_handle(dh.0);
+            if d_path.trim().is_empty() {
+                skipped_pids.push(dpid);
+                continue;
+            }
             let d_path_lower = d_path.to_ascii_lowercase();
-            let d_fallback = live_tree
-                .get(&dpid)
-                .map(|n| n.exe_name.as_str())
-                .unwrap_or("");
-            let d_name_lower = exe_basename_lower(&d_path, d_fallback);
+            let d_name_lower = exe_basename_lower(&d_path, "");
+
+            // `conhost.exe` / `openconsole.exe` auto-exit when their console process dies; skip peacefully.
+            if matches!(d_name_lower.as_str(), "conhost.exe" | "openconsole.exe") {
+                skipped_pids.push(dpid);
+                continue;
+            }
+
+            // Unreviewed descendant guard (ZMB-P0-2): if caller supplied scanned descendant allowlist,
+            // refuse to kill newly spawned children that the user never reviewed!
+            if let Some(ref allowed) = allowed_desc_set {
+                if !allowed.contains(&dpid) {
+                    return refuse(
+                        "refused_unreviewed_descendant",
+                        format!(
+                            "Refused: process tree for PID {} spawned unreviewed child {} (PID {}) after scan; rescan to review.",
+                            target.pid, d_name_lower, dpid
+                        ),
+                        format!(
+                            "安全拒绝：PID {} 的进程树在扫描后新派生了未经审查的子进程 {}（PID {}），请重新扫描确认。",
+                            target.pid, d_name_lower, dpid
+                        ),
+                        display_exe_name,
+                    );
+                }
+            }
+
+            // Fail-closed Windows critical process check on every descendant (ZMB-P1-17)
+            if !matches!(query_is_process_critical(dh.0), Ok(false)) {
+                return refuse(
+                    "refused_critical_descendant",
+                    format!(
+                        "Refused: descendant PID {} ({}) is marked critical by Windows.",
+                        dpid, d_name_lower
+                    ),
+                    format!(
+                        "安全拒绝：子进程 PID {}（{}）为系统关键进程，已中止整树终止。",
+                        dpid, d_name_lower
+                    ),
+                    display_exe_name,
+                );
+            }
+
             let d_cmd_lower =
                 query_cmdline_from_handle(dh.0, scratch).map(|s| s.to_ascii_lowercase());
 
-            if let Some(imm) = is_hardcoded_immune_process(
+            if let Some(imm) = is_hardcoded_immune_process_with_self(
                 dpid,
+                self_pid,
                 &d_name_lower,
                 &d_path_lower,
                 d_cmd_lower.as_deref(),
             ) {
-                // `conhost.exe` / `openconsole.exe` auto-exit when their console process dies;
-                // skip them peacefully. Any real IDE/infra host inside the tree aborts the kill!
-                if matches!(d_name_lower.as_str(), "conhost.exe" | "openconsole.exe") {
-                    skipped_pids.push(dpid);
-                    continue;
-                }
                 return refuse(
                     "refused_immune_descendant",
                     format!(
@@ -1546,11 +1881,12 @@ fn kill_one_target_safe(
             }
 
             let (d_rss, _) = query_memory_from_handle(dh.0);
+            verified_parents.insert(dpid, actual_dct);
             verified_descendants.push((dpid, dh, d_rss));
         }
     }
 
-    // Gate 5: Pure Win32 top-down termination (root first to prevent wrapper respawning children)
+    // Gate 5: Pure Win32 top-down termination with strict `WaitForSingleObject == WAIT_OBJECT_0` check (ZMB-P1-9)
     let mut terminated_pids = Vec::new();
     let mut reclaimed_rss_bytes = 0u64;
 
@@ -1568,20 +1904,55 @@ fn kill_one_target_safe(
             display_exe_name,
         );
     }
-    let _ = unsafe { WaitForSingleObject(root_handle.0, 1000) };
-    terminated_pids.push(target.pid);
-    reclaimed_rss_bytes = reclaimed_rss_bytes.saturating_add(root_rss);
+    let root_wait = unsafe { WaitForSingleObject(root_handle.0, 2000) };
+    let root_exited = root_wait == WAIT_OBJECT_0;
+    if root_exited {
+        terminated_pids.push(target.pid);
+        reclaimed_rss_bytes = reclaimed_rss_bytes.saturating_add(root_rss);
+    } else {
+        skipped_pids.push(target.pid);
+    }
 
     for (dpid, dh, d_rss) in verified_descendants {
         if unsafe { TerminateProcess(dh.0, 1) }.is_ok() {
-            let _ = unsafe { WaitForSingleObject(dh.0, 500) };
-            terminated_pids.push(dpid);
-            reclaimed_rss_bytes = reclaimed_rss_bytes.saturating_add(d_rss);
+            let w = unsafe { WaitForSingleObject(dh.0, 1000) };
+            if w == WAIT_OBJECT_0 {
+                terminated_pids.push(dpid);
+                reclaimed_rss_bytes = reclaimed_rss_bytes.saturating_add(d_rss);
+            } else {
+                skipped_pids.push(dpid);
+            }
         } else {
             // Child may have already exited immediately after parent died.
-            let _ = unsafe { WaitForSingleObject(dh.0, 100) };
-            skipped_pids.push(dpid);
+            let w = unsafe { WaitForSingleObject(dh.0, 200) };
+            if w == WAIT_OBJECT_0 {
+                terminated_pids.push(dpid);
+                reclaimed_rss_bytes = reclaimed_rss_bytes.saturating_add(d_rss);
+            } else {
+                skipped_pids.push(dpid);
+            }
         }
+    }
+
+    if !root_exited {
+        return ZombieKillOutcome {
+            pid: target.pid,
+            expected_creation_ft: target.expected_creation_ft,
+            exe_name: display_exe_name.clone(),
+            killed: false,
+            terminated_pids,
+            skipped_pids,
+            reclaimed_rss_bytes,
+            reason_code: "terminate_wait_timeout".to_string(),
+            reason_en: format!(
+                "Termination signaled for {} (PID {}), but process did not exit within 2s wait timeout.",
+                display_exe_name, target.pid
+            ),
+            reason_zh: format!(
+                "已向 {}（PID {}）发送终止信号，但进程未在 2 秒内确认退出。",
+                display_exe_name, target.pid
+            ),
+        };
     }
 
     let total_killed = terminated_pids.len();

@@ -20,6 +20,7 @@ const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 const EXIT_CAS_CONFLICT: i32 = 3;
+const EXIT_CANCELLED: i32 = 130;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -126,7 +127,7 @@ enum Commands {
         #[arg(long)]
         apply: bool,
         /// Permanently delete instead of moving to Windows Recycle Bin (only valid with --apply).
-        #[arg(long)]
+        #[arg(long, requires = "apply")]
         permanent: bool,
     },
     /// Analyze disk space usage of a directory or drive root (Zero-UAC fast scan by default).
@@ -168,7 +169,7 @@ enum Commands {
         #[arg(long = "compact-vscdb")]
         compact_vscdb: Option<PathBuf>,
         /// Optional staging temp directory on another drive (e.g., D:\Temp) when C:\ has <1.35x free space.
-        #[arg(long = "temp-dir")]
+        #[arg(long = "temp-dir", requires = "compact_vscdb")]
         temp_dir: Option<PathBuf>,
     },
     /// Generate a 100% local, privacy-redacted 5-line shareable receipt (zero paths, usernames, or repo names).
@@ -905,10 +906,11 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
             let db_path = cli
                 .db
                 .unwrap_or_else(atlas_core::state::db::default_db_path);
-            let snap = atlas_core::maintenance::deep_clean::scan_deep_clean(
-                &db_path,
-                &ctrl_c_token(),
-            );
+            let cancel = ctrl_c_token();
+            let snap = atlas_core::maintenance::deep_clean::scan_deep_clean(&db_path, &cancel);
+            if cancel.is_cancelled() {
+                return Ok(EXIT_CANCELLED);
+            }
             let filtered: Vec<_> = snap
                 .items
                 .iter()
@@ -928,14 +930,16 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                             && it.default_checked
                             && !it.whitelisted
                             && it.action_kind != "advisory_only"
+                            && it.action_kind != "empty_recycle_bin"
                     })
                     .collect();
                 let outcomes = atlas_core::maintenance::deep_clean::execute_deep_clean_items(
                     &db_path,
                     &targets,
                     permanent,
-                    &ctrl_c_token(),
+                    &cancel,
                 );
+                let any_failed = outcomes.iter().any(|o| !o.ok);
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&outcomes)?);
                 } else {
@@ -948,14 +952,40 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                         );
                     }
                 }
+                if cancel.is_cancelled() {
+                    return Ok(EXIT_CANCELLED);
+                }
+                return Ok(if any_failed { EXIT_ERROR } else { EXIT_OK });
             } else if cli.json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
+                // Respect `--category` filter in JSON preview too (CLI-P2-2)!
+                let mut filtered_snap = snap;
+                if category.is_some() {
+                    filtered_snap.total_bytes = filtered.iter().map(|i| i.bytes).sum();
+                    filtered_snap.safe_bytes = filtered
+                        .iter()
+                        .filter(|i| i.tier == "safe" && i.default_checked && !i.whitelisted)
+                        .map(|i| i.bytes)
+                        .sum();
+                    filtered_snap.categories.retain(|c| {
+                        category
+                            .as_deref()
+                            .map_or(true, |cat| c.category.eq_ignore_ascii_case(cat))
+                    });
+                    filtered_snap.items = filtered;
+                }
+                println!("{}", serde_json::to_string_pretty(&filtered_snap)?);
             } else {
+                let total_f: u64 = filtered.iter().map(|i| i.bytes).sum();
+                let safe_f: u64 = filtered
+                    .iter()
+                    .filter(|i| i.tier == "safe" && i.default_checked && !i.whitelisted)
+                    .map(|i| i.bytes)
+                    .sum();
                 println!(
                     "Deep Clean dry-run ({}ms) | total={} B | safe={} B ({} items)",
                     snap.scan_duration_ms,
-                    snap.total_bytes,
-                    snap.safe_bytes,
+                    total_f,
+                    safe_f,
                     filtered.len()
                 );
                 for it in filtered.iter().take(25) {
@@ -1060,8 +1090,12 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
             Ok(EXIT_OK)
         }
         Commands::Optimize { run } => {
+            let db_path = cli
+                .db
+                .unwrap_or_else(atlas_core::state::db::default_db_path);
             if let Some(task_id) = run {
-                let res = atlas_core::maintenance::optimize::run_optimize_task(
+                let res = atlas_core::maintenance::optimize::run_optimize_task_guarded(
+                    Some(&db_path),
                     &task_id,
                     &ctrl_c_token(),
                 );
@@ -1095,7 +1129,7 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                 .unwrap_or_else(atlas_core::state::db::default_db_path);
             match action {
                 WhitelistCmd::List => {
-                    let list = atlas_core::maintenance::whitelist::list_whitelist(&db_path);
+                    let list = atlas_core::maintenance::whitelist::try_list_whitelist(&db_path)?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&list)?);
                     } else if list.is_empty() {
@@ -1107,9 +1141,9 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                     }
                 }
                 WhitelistCmd::Add { path, label } => {
-                    let entry = atlas_core::maintenance::whitelist::add_whitelist(
+                    let entry = atlas_core::maintenance::whitelist::try_add_whitelist(
                         &db_path, &path, &label,
-                    );
+                    )?;
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&entry)?);
                     } else {
@@ -1117,7 +1151,7 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                     }
                 }
                 WhitelistCmd::Remove { path } => {
-                    atlas_core::maintenance::whitelist::remove_whitelist(&db_path, &path);
+                    atlas_core::maintenance::whitelist::try_remove_whitelist(&db_path, &path)?;
                     if cli.json {
                         println!("{}", json!({ "removed": path }));
                     } else {
@@ -1142,7 +1176,8 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
 
             let snap = zombies::scan_zombie_processes(&known_project_paths);
             if apply {
-                // Safety invariant: `--apply` ONLY targets L1 (`ConfirmedZombie`), NEVER L2 or L3!
+                // Safety invariant: `--apply` ONLY targets L1 (`ConfirmedZombie`) and pins reviewed
+                // descendant PIDs captured during scan so newly spawned children are NEVER killed (IPC-P1-4)!
                 let targets: Vec<ZombieKillTarget> = snap
                     .items
                     .iter()
@@ -1152,9 +1187,11 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                         expected_creation_ft: it.creation_ft,
                         expected_exe_name: Some(it.exe_name.clone()),
                         kill_tree: true,
+                        expected_descendant_pids: Some(it.descendant_pids.clone()),
                     })
                     .collect();
                 let outcomes = zombies::kill_zombie_processes(&targets);
+                let any_failed = outcomes.iter().any(|o| !o.killed && o.reason_code != "already_exited");
                 if cli.json {
                     println!(
                         "{}",
@@ -1178,6 +1215,7 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                         );
                     }
                 }
+                return Ok(if any_failed { EXIT_ERROR } else { EXIT_OK });
             } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {

@@ -61,6 +61,46 @@ const SAFE_CATEGORY_NAMES = new Set([
   "uv",
 ]);
 
+const SAFE_FILE_EXTENSIONS = new Set([
+  ".vhdx",
+  ".vhd",
+  ".vscdb",
+  ".backup",
+  ".exe",
+  ".msi",
+  ".zip",
+  ".7z",
+  ".tar",
+  ".gz",
+  ".gguf",
+  ".safetensors",
+  ".bin",
+  ".pt",
+  ".onnx",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".db",
+  ".sqlite",
+  ".iso",
+  ".dmg",
+  ".mp4",
+  ".mov",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".pdf",
+  ".txt",
+  ".md",
+]);
+
+function safeKnownFileExtension(name: string): string {
+  const dotIdx = name.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === name.length - 1) return "";
+  const ext = name.slice(dotIdx).toLowerCase();
+  return SAFE_FILE_EXTENSIONS.has(ext) ? ext : "";
+}
+
 function isSafeKnownSegment(segment: string): boolean {
   const lower = segment.trim().toLowerCase();
   if (!lower) return true;
@@ -84,10 +124,8 @@ export function maskFileSystemPath(rawPath: string): string {
       if (idx === 1 && seg.toLowerCase() === "users") return seg;
       if (idx === 2 && parts[1]?.toLowerCase() === "users") return "Developer";
       if (!seg || isSafeKnownSegment(seg)) return seg;
-      const dotIdx = seg.lastIndexOf(".");
-      const isFileTail = idx === parts.length - 1 && dotIdx > 0;
-      if (isFileTail) {
-        const ext = seg.slice(dotIdx).toLowerCase();
+      const ext = idx === parts.length - 1 ? safeKnownFileExtension(seg) : "";
+      if (ext) {
         if (ext === ".vhdx" || ext === ".vhd") return `VirtualDisk-${projectCounter++}${ext}`;
         if (ext === ".vscdb" || ext === ".backup") return `state${ext}`;
         if (ext === ".exe" || ext === ".msi") return `Installer-${projectCounter++}${ext}`;
@@ -96,6 +134,10 @@ export function maskFileSystemPath(rawPath: string): string {
       return `Workspace-${projectCounter++}`;
     })
     .join("\\");
+}
+
+export function maskProjectLabel(index: number): string {
+  return `Project #${index + 1}`;
 }
 
 export function createEntryMasker(entries: AnalyzeEntry[]) {
@@ -117,8 +159,7 @@ export function createEntryMasker(entries: AnalyzeEntry[]) {
       projIdx++;
       nameMap.set(e.path, label);
     } else {
-      const dotIdx = e.name.lastIndexOf(".");
-      const ext = dotIdx > 0 ? e.name.slice(dotIdx).toLowerCase() : "";
+      const ext = safeKnownFileExtension(e.name);
       nameMap.set(e.path, `Artifact #${fileIdx++}${ext}`);
     }
   }
@@ -137,21 +178,19 @@ export function maskLargeFile(
   file: AnalyzeLargeFile,
   index: number,
 ): { name: string; path: string } {
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith(".vhdx") || lower.endsWith(".vhd")) {
+  const ext = safeKnownFileExtension(file.name);
+  if (ext === ".vhdx" || ext === ".vhd") {
     return {
-      name: `WSL-VirtualDisk #${index + 1}.vhdx`,
+      name: `WSL-VirtualDisk #${index + 1}${ext}`,
       path: maskFileSystemPath(file.path),
     };
   }
-  if (lower.endsWith(".exe") || lower.endsWith(".msi")) {
+  if (ext === ".exe" || ext === ".msi") {
     return {
-      name: `Installer #${index + 1}${lower.slice(lower.lastIndexOf("."))}`,
+      name: `Installer #${index + 1}${ext}`,
       path: maskFileSystemPath(file.path),
     };
   }
-  const dotIdx = file.name.lastIndexOf(".");
-  const ext = dotIdx > 0 ? file.name.slice(dotIdx).toLowerCase() : "";
   return {
     name: `LargeFile #${index + 1}${ext}`,
     path: maskFileSystemPath(file.path),

@@ -13,13 +13,19 @@ const BUSY_TIMEOUT_MS: u64 = 3000;
 const MAX_ATTEMPTS: usize = 3;
 const BACKUP_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Gate a SQLite database file AND its `-wal` / `-shm` sidecar files against OneDrive cloud recall
-/// BEFORE SQLite ever opens them (Fixes P1-3!).
+/// Gate a SQLite database file AND its `-wal` / `-shm` / `-journal` sidecar files against OneDrive
+/// cloud recall and reparse points BEFORE SQLite ever opens them.
 pub fn ensure_sqlite_and_sidecars_not_cloud_offline(db_path: &Path) -> Result<()> {
     let main_probe = probe_location(db_path, false);
     if main_probe.is_cloud_placeholder || main_probe.state == LocationState::Offline {
         return Err(AtlasError::Platform(format!(
             "cloud_placeholder: {}",
+            db_path.display()
+        )));
+    }
+    if main_probe.is_reparse_point || main_probe.is_symlink_or_junction {
+        return Err(AtlasError::InvalidArgument(format!(
+            "reparse_point sqlite db refused: {}",
             db_path.display()
         )));
     }
@@ -30,7 +36,7 @@ pub fn ensure_sqlite_and_sidecars_not_cloud_offline(db_path: &Path) -> Result<()
         )));
     }
 
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = append_os_suffix(db_path, suffix);
         let sp = probe_location(&sidecar, false);
         if sp.state == LocationState::Missing {
@@ -42,7 +48,7 @@ pub fn ensure_sqlite_and_sidecars_not_cloud_offline(db_path: &Path) -> Result<()
                 sidecar.display()
             )));
         }
-        // Fail closed on inaccessible/unresolved/reparse/directory sidecars (Fixes Finding 7!).
+        // Fail closed on inaccessible/unresolved/reparse/directory sidecars.
         if sp.state != LocationState::Present || sp.is_dir || sp.is_reparse_point {
             return Err(AtlasError::Platform(format!(
                 "unsafe or inconclusive sqlite sidecar state ({:?}, reparse={}): {}",

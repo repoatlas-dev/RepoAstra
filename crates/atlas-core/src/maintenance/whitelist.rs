@@ -8,13 +8,15 @@
 //! `GetLongPathNameW` (8.3 short-name expansion) + `GetFinalPathNameByHandleW` (junction/symlink/`subst`
 //! resolution without hydrating cloud placeholders) before matching.
 
+use crate::error::Result;
 use crate::model::LocationState;
 use crate::platform::{
     final_path_from_handle, is_current_exe_inside, is_dangerous_root_path, probe_location,
     resolve_final_path,
 };
 use crate::warmup_cache::{
-    WhitelistEntry, delete_whitelist_entry, list_whitelist_entries, upsert_whitelist_entry,
+    WhitelistEntry, delete_whitelist_entry, list_whitelist_entries, try_delete_whitelist_entry,
+    try_list_whitelist_entries, try_upsert_whitelist_entry, upsert_whitelist_entry,
 };
 use std::path::{Path, PathBuf};
 
@@ -46,6 +48,95 @@ pub fn hardcoded_protected_zones_summary() -> Vec<String> {
     ]
 }
 
+/// Purely lexical check for WSL UNC paths (`\\wsl$\...`, `\\wsl.localhost\...`, and their
+/// `\\?\UNC\...` / forward-slash variants) so zero filesystem syscalls ever wake a dormant WSL2 VM.
+pub fn is_wsl_unc_lexical(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let s = trimmed.replace('/', "\\");
+    let stripped = if s
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        format!(r"\\{}", &s[8..])
+    } else if s
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\??\UNC\"))
+    {
+        format!(r"\\{}", &s[8..])
+    } else {
+        s
+    };
+    let bytes = stripped.as_bytes();
+    bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\wsl$\"))
+        || bytes
+            .get(..6)
+            .is_some_and(|b| b.eq_ignore_ascii_case(br"\\wsl$"))
+            && bytes.len() == 6
+        || bytes
+            .get(..16)
+            .is_some_and(|b| b.eq_ignore_ascii_case(br"\\wsl.localhost\"))
+        || bytes
+            .get(..15)
+            .is_some_and(|b| b.eq_ignore_ascii_case(br"\\wsl.localhost"))
+            && bytes.len() == 15
+}
+
+/// Strictly validate that a deletion path uses a supported absolute local Windows drive path
+/// without NTFS Alternate Data Streams (`:stream`), device namespaces (`\\.\`, `\??\`),
+/// drive-relative forms (`C:foo`), relative paths, WSL UNC paths, or NUL bytes.
+pub fn validate_supported_delete_path_syntax(path: &Path) -> Option<&'static str> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Some("无效空路径或包含 NUL 字节");
+    }
+    if is_wsl_unc_lexical(trimmed) {
+        return Some("WSL 虚拟网络路径禁止直接删除（且避免唤醒休眠 VM）");
+    }
+    let s = trimmed.replace('/', "\\");
+    let bytes = s.as_bytes();
+    if bytes.starts_with(br"\\.\") || bytes.starts_with(br"\??\") {
+        return Some("拒绝 Windows 设备命名空间路径");
+    }
+    if bytes
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+        || (bytes.starts_with(br"\\") && !bytes.starts_with(br"\\?\"))
+    {
+        return Some("拒绝网络共享 UNC 路径删除");
+    }
+    let body = if bytes.starts_with(br"\\?\") {
+        let rest = &s[4..];
+        if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"Volume{"))
+        {
+            return Some("拒绝直接通过卷 GUID 命名空间执行用户删除");
+        }
+        rest
+    } else {
+        s.as_str()
+    };
+    let b = body.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return Some("仅支持绝对本地盘符路径（拒绝相对路径或盘符相对路径）");
+    }
+    // Any colon after the `C:` drive prefix indicates an NTFS Alternate Data Stream (`file:stream`)
+    // or invalid Windows filename character — reject uniformly to prevent ADS bypasses.
+    if body[2..].contains(':') {
+        return Some("拒绝 NTFS 备用数据流 (ADS) 或非法冒号路径");
+    }
+    None
+}
+
 /// Strip verbatim Win32 prefixes (`\\?\UNC\`, `\\?\`, `\\.\`), standardize separators to `\`,
 /// fold `.` and `..` components, trim trailing Win32 dots/spaces per component, and lowercase.
 pub fn lexical_normalize_windows_key(raw: &str) -> String {
@@ -54,11 +145,22 @@ pub fn lexical_normalize_windows_key(raw: &str) -> String {
         return String::new();
     }
     let mut s = trimmed.replace('/', "\\");
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        s = format!(r"\\{}", &s[8..]);
+    } else if s
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\??\UNC\"))
+    {
         s = format!(r"\\{}", &s[8..]);
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         s = rest.to_string();
     } else if let Some(rest) = s.strip_prefix(r"\\.\") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix(r"\??\") {
         s = rest.to_string();
     }
 
@@ -122,7 +224,11 @@ pub fn lexical_normalize_windows_key(raw: &str) -> String {
 #[cfg(windows)]
 fn strip_verbatim_for_win32_canonical(raw: &str) -> String {
     let trimmed = raw.trim().replace('/', "\\");
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         format!(r"\\{}", &trimmed[8..])
     } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -256,6 +362,11 @@ pub fn collect_security_path_candidates(path: &Path) -> Vec<String> {
         return out;
     }
     push_unique(&mut out, lex);
+
+    // Zero-wakeup guarantee: never call Win32 path/handle APIs on WSL UNC paths.
+    if is_wsl_unc_lexical(&raw) {
+        return out;
+    }
 
     #[cfg(windows)]
     {
@@ -496,7 +607,16 @@ fn check_single_norm_hard_protected(norm: &str, original_path: Option<&Path>) ->
         }
     }
 
+    if let Some(local_appdata_norm) = env_norm("LOCALAPPDATA") {
+        if path_is_equal_or_ancestor(norm, &local_appdata_norm) {
+            return Some("用户 LocalAppData 根目录或其祖先目录");
+        }
+    }
+
     if let Some(appdata_norm) = env_norm("APPDATA") {
+        if path_is_equal_or_ancestor(norm, &appdata_norm) {
+            return Some("用户 AppData\\Roaming 根目录或其祖先目录");
+        }
         for ide in ["cursor", "code", "code - insiders", "windsurf"] {
             let state_anchor = format!(r"{appdata_norm}\{ide}\user\globalstorage\state.vscdb");
             let settings_anchor = format!(r"{appdata_norm}\{ide}\user\settings.json");
@@ -709,6 +829,29 @@ pub fn is_whitelisted_in_slice(entries: &[WhitelistEntry], display_path: &str) -
     })
 }
 
+pub fn try_list_whitelist(atlas_db_path: &Path) -> Result<Vec<WhitelistEntry>> {
+    try_list_whitelist_entries(atlas_db_path)
+}
+
+pub fn try_add_whitelist(
+    atlas_db_path: &Path,
+    display_path: &str,
+    label: &str,
+) -> Result<WhitelistEntry> {
+    try_upsert_whitelist_entry(atlas_db_path, display_path, label)
+}
+
+pub fn try_remove_whitelist(atlas_db_path: &Path, path_key_or_display: &str) -> Result<()> {
+    try_delete_whitelist_entry(atlas_db_path, path_key_or_display)
+}
+
+/// Fail-closed whitelist check: propagates SQLite read/parse errors so corrupt or locked
+/// whitelist databases NEVER silently allow deletion of protected paths.
+pub fn try_is_path_whitelisted(atlas_db_path: &Path, path: &Path) -> Result<bool> {
+    let entries = try_list_whitelist_entries(atlas_db_path)?;
+    Ok(is_whitelisted_in_slice(&entries, &path.to_string_lossy()))
+}
+
 pub fn list_whitelist(atlas_db_path: &Path) -> Vec<WhitelistEntry> {
     list_whitelist_entries(atlas_db_path)
 }
@@ -722,8 +865,11 @@ pub fn remove_whitelist(atlas_db_path: &Path, path_key_or_display: &str) {
 }
 
 pub fn is_path_whitelisted(atlas_db_path: &Path, path: &Path) -> bool {
-    let entries = list_whitelist_entries(atlas_db_path);
-    is_whitelisted_in_slice(&entries, &path.to_string_lossy())
+    // Fail-closed fallback: if DB read fails, treat path as protected/whitelisted!
+    match try_list_whitelist_entries(atlas_db_path) {
+        Ok(entries) => is_whitelisted_in_slice(&entries, &path.to_string_lossy()),
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]

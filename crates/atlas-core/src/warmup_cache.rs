@@ -295,10 +295,10 @@ pub fn save_maintenance_cache_json(atlas_db_path: &Path, cache_key: &str, payloa
     });
 }
 
-pub fn list_whitelist_entries(atlas_db_path: &Path) -> Vec<WhitelistEntry> {
+pub fn try_list_whitelist_entries(atlas_db_path: &Path) -> Result<Vec<WhitelistEntry>> {
     let p = warmup_db_path(atlas_db_path);
     if !p.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     with_cache_conn(atlas_db_path, |conn| {
         let mut stmt = conn.prepare_cached(
@@ -312,12 +312,23 @@ pub fn list_whitelist_entries(atlas_db_path: &Path) -> Vec<WhitelistEntry> {
                 added_s: r.get(3)?,
             })
         })?;
-        Ok(rows.flatten().collect())
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
     })
-    .unwrap_or_default()
 }
 
-pub fn upsert_whitelist_entry(atlas_db_path: &Path, display_path: &str, label: &str) -> WhitelistEntry {
+pub fn list_whitelist_entries(atlas_db_path: &Path) -> Vec<WhitelistEntry> {
+    try_list_whitelist_entries(atlas_db_path).unwrap_or_default()
+}
+
+pub fn try_upsert_whitelist_entry(
+    atlas_db_path: &Path,
+    display_path: &str,
+    label: &str,
+) -> Result<WhitelistEntry> {
     let key = norm_cache_path_key(display_path);
     let entry = WhitelistEntry {
         path_key: key.clone(),
@@ -332,7 +343,7 @@ pub fn upsert_whitelist_entry(atlas_db_path: &Path, display_path: &str, label: &
         },
         added_s: now_unix_s(),
     };
-    let _ = with_cache_conn(atlas_db_path, |conn| {
+    with_cache_conn(atlas_db_path, |conn| {
         let mut stmt = conn.prepare_cached(
             "INSERT OR REPLACE INTO whitelist (path_key, display_path, label, added_s) VALUES (?1, ?2, ?3, ?4)",
         )?;
@@ -343,17 +354,30 @@ pub fn upsert_whitelist_entry(atlas_db_path: &Path, display_path: &str, label: &
             entry.added_s
         ])?;
         Ok(())
-    });
-    entry
+    })?;
+    Ok(entry)
 }
 
-pub fn delete_whitelist_entry(atlas_db_path: &Path, path_key_or_display: &str) {
+pub fn upsert_whitelist_entry(atlas_db_path: &Path, display_path: &str, label: &str) -> WhitelistEntry {
+    try_upsert_whitelist_entry(atlas_db_path, display_path, label).unwrap_or_else(|_| WhitelistEntry {
+        path_key: norm_cache_path_key(display_path),
+        display_path: display_path.to_string(),
+        label: label.trim().to_string(),
+        added_s: now_unix_s(),
+    })
+}
+
+pub fn try_delete_whitelist_entry(atlas_db_path: &Path, path_key_or_display: &str) -> Result<()> {
     let key = norm_cache_path_key(path_key_or_display);
-    let _ = with_cache_conn(atlas_db_path, |conn| {
+    with_cache_conn(atlas_db_path, |conn| {
         let mut stmt = conn.prepare_cached("DELETE FROM whitelist WHERE path_key = ?1")?;
         stmt.execute(params![key])?;
         Ok(())
-    });
+    })
+}
+
+pub fn delete_whitelist_entry(atlas_db_path: &Path, path_key_or_display: &str) {
+    let _ = try_delete_whitelist_entry(atlas_db_path, path_key_or_display);
 }
 
 #[cfg(test)]

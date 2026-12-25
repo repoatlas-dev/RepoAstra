@@ -401,7 +401,11 @@ export type AtlasEvent =
       stage: string;
       completed: number;
       total: number;
-    };
+    }
+  | { type: "plan_exec_started"; plan_id?: string }
+  | { type: "plan_exec_finished"; plan_id?: string }
+  | { type: "plan_exec_failed"; error?: string }
+  | { type: "reconcile_finished" };
 
 export interface DroppedContext {
   id: string;
@@ -681,6 +685,7 @@ export interface ZombieKillTarget {
   expected_creation_ft: string | number;
   expected_exe_name?: string | null;
   kill_tree: boolean;
+  expected_descendant_pids?: number[];
 }
 
 export interface ZombieKillOutcome {
@@ -854,6 +859,9 @@ export interface VscdbCompactOutcome {
 
 export interface ReceiptCategoryStat {
   category: string;
+  key?: string;
+  label_en?: string;
+  label_zh?: string;
   bytes: number;
 }
 
@@ -867,6 +875,7 @@ export interface BuildRedactedReceiptInput {
 }
 
 export interface RedactedReceipt {
+  app_version?: string;
   locale: "en-US" | "zh-CN";
   reclaimed_bytes: number;
   zombies_killed: number;

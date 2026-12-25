@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const RECEIPT_FOOTER_URL: &str = "https://github.com/repoastra/RepoAstra";
-const DEFAULT_APP_VERSION: &str = "v0.2.0";
+const DEFAULT_APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceiptCategoryInput {
@@ -123,20 +123,21 @@ fn sanitize_version_tag(raw: Option<&str>) -> String {
         return DEFAULT_APP_VERSION.to_string();
     };
     let trimmed = v.trim();
-    // Only allow strict semver-like characters (v0.2.0 / 0.2.0-beta.1) so caller cannot smuggle PII via app_version!
-    if trimmed.is_empty()
-        || trimmed.len() > 24
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    let body = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    // Strict 3-part numeric SemVer ONLY (`MAJOR.MINOR.PATCH`) so usernames/repo names/IPv4 addresses
+    // can NEVER be smuggled through `app_version`!
+    let parts: Vec<&str> = body.split('.').collect();
+    if parts.len() != 3
+        || parts.iter().any(|p| {
+            p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_digit())
+        })
     {
         return DEFAULT_APP_VERSION.to_string();
     }
-    if trimmed.starts_with('v') || trimmed.starts_with('V') {
-        format!("v{}", &trimmed[1..])
-    } else {
-        format!("v{trimmed}")
-    }
+    format!("v{}.{}.{}", parts[0], parts[1], parts[2])
 }
 
 fn sanitize_locale(raw: Option<&str>) -> String {
@@ -294,8 +295,8 @@ pub fn build_redacted_receipt(input: &ReceiptInput) -> RedactedReceipt {
     sorted_buckets.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(b.0)));
     sorted_buckets.truncate(3);
 
-    let category_sum: u64 = sorted_buckets.iter().map(|x| x.3).sum();
-    let denom = input.reclaimed_bytes.max(category_sum).max(1) as f64;
+    let category_sum: u128 = sorted_buckets.iter().map(|x| x.3 as u128).sum();
+    let denom = (input.reclaimed_bytes as u128).max(category_sum).max(1) as f64;
 
     let top_categories: Vec<RedactedCategoryMetric> = sorted_buckets
         .into_iter()
@@ -476,27 +477,38 @@ fn detect_pattern_leaks(text: &str) -> Vec<String> {
         }
     }
 
-    // 2. UNC path regex equivalent: `\\\\[^\\\s]+\\[^\\\s]+`
-    if let Some(pos) = text.find(r"\\") {
+    // 2. UNC path regex equivalent: `\\\\[^\\\s]+\\[^\\\s]+` — scan ALL occurrences, not just first!
+    let mut unc_search = 0usize;
+    while let Some(rel) = text[unc_search..].find(r"\\") {
+        let pos = unc_search + rel;
         let rest = &text[pos + 2..];
-        if rest.contains('\\') && !rest.starts_with(char::is_whitespace) {
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) && rest.contains('\\') {
             leaks.push("unc_path_detected".to_string());
+            break;
         }
+        unc_search = pos + 2;
     }
 
-    // 3. Unix home paths: `/Users/<segment>` or `/home/<segment>`
+    // 3. Unix/Windows home paths: `/Users/<segment>`, `/home/<segment>`, `\Users\`
     let lower = text.to_ascii_lowercase();
     if lower.contains("/users/") || lower.contains("/home/") || lower.contains(r"\users\") {
         leaks.push("user_home_path_detected".to_string());
     }
 
-    // 4. Secret token prefixes (`sk-...`, `ghp_...`, `bearer ...`)
+    // 4. Secret token prefixes — scan ALL occurrences across every prefix!
     for (prefix, tag) in [
         ("sk-", "secret_sk_token"),
         ("ghp_", "secret_ghp_token"),
+        ("gho_", "secret_gho_token"),
+        ("github_pat_", "secret_github_pat_token"),
+        ("aiza", "secret_google_api_token"),
+        ("xoxb-", "secret_slack_token"),
+        ("akia", "secret_aws_key_token"),
         ("bearer ", "secret_bearer_token"),
     ] {
-        if let Some(idx) = lower.find(prefix) {
+        let mut s_idx = 0usize;
+        while let Some(rel) = lower[s_idx..].find(prefix) {
+            let idx = s_idx + rel;
             let after = &lower[idx + prefix.len()..];
             let token_len = after
                 .bytes()
@@ -504,7 +516,29 @@ fn detect_pattern_leaks(text: &str) -> Vec<String> {
                 .count();
             if token_len >= 8 {
                 leaks.push(tag.to_string());
+                break;
             }
+            s_idx = idx + prefix.len();
+        }
+    }
+
+    // 5. Email address pattern (`local@domain.tld`) and IPv4 address (`a.b.c.d`)
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.' && c != '-' && c != '_');
+        if let Some((local, dom)) = cleaned.split_once('@') {
+            if !local.is_empty() && dom.contains('.') && !dom.starts_with('.') && !dom.ends_with('.') {
+                leaks.push("email_address_detected".to_string());
+                break;
+            }
+        }
+        let octets: Vec<&str> = cleaned.split('.').collect();
+        if octets.len() == 4
+            && octets
+                .iter()
+                .all(|o| !o.is_empty() && o.len() <= 3 && o.parse::<u8>().is_ok())
+        {
+            leaks.push("ipv4_address_detected".to_string());
+            break;
         }
     }
 
@@ -527,21 +561,28 @@ fn contains_token_case_insensitive_bounded(haystack_lower: &str, needle_raw: &st
         if before_ok && after_ok {
             return true;
         }
-        start = idx + 1;
+        // Advance by full UTF-8 character width to prevent panicking inside multibyte UTF-8 characters!
+        let step = haystack_lower[idx..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        start = idx + step;
     }
     false
 }
 
 /// Audit EVERY user-facing text & metric field of `RedactedReceipt` against:
-/// - Windows drive paths, UNC paths, `/Users/`, `/home/`, secret token prefixes
-/// - Current OS `%USERNAME%` / `%COMPUTERNAME%` / `%USERPROFILE%` folder name
-/// - Any caller-supplied `extra_sensitive` strings (such as fake usernames or real repo names in tests)
+/// - Windows drive paths, UNC paths, `/Users/`, `/home/`, emails, IPv4, secret token prefixes
+/// - Current OS `%USERNAME%` / `%COMPUTERNAME%` / `%USERPROFILE%` (full path AND leaf folder name)
+/// - Any caller-supplied `extra_sensitive` strings (without echoing matched secrets into error output)
 pub fn verify_receipt_privacy(
     receipt: &RedactedReceipt,
     extra_sensitive: &[&str],
 ) -> std::result::Result<(), Vec<String>> {
     let mut all_fields: Vec<(&str, &str)> = vec![
         ("app_version", &receipt.app_version),
+        ("locale", &receipt.locale),
         ("text_zh", &receipt.text_zh),
         ("text_en", &receipt.text_en),
         ("footer_url", &receipt.footer_url),
@@ -552,6 +593,8 @@ pub fn verify_receipt_privacy(
         all_fields.push(("category.label_zh", &c.label_zh));
     }
     for m in &receipt.metrics {
+        all_fields.push(("metric.id", &m.id));
+        all_fields.push(("metric.unit", &m.unit));
         all_fields.push(("metric.label_en", &m.label_en));
         all_fields.push(("metric.label_zh", &m.label_zh));
         all_fields.push(("metric.value_en", &m.value_en));
@@ -578,8 +621,18 @@ pub fn verify_receipt_privacy(
         }
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            env_tokens.push(profile);
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            env_tokens.push(trimmed.to_string());
+            if let Some(leaf) = std::path::Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+                if leaf.len() >= 3
+                    && !COMMON_UI_WORDS
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(leaf))
+                {
+                    env_tokens.push(leaf.to_string());
+                }
+            }
         }
     }
 
@@ -594,10 +647,11 @@ pub fn verify_receipt_privacy(
                 violations.push(format!("{field_name}: leaked_env_identity"));
             }
         }
-        for tok in extra_sensitive {
+        for (idx, tok) in extra_sensitive.iter().enumerate() {
             let t = tok.trim();
             if !t.is_empty() && lower.contains(&t.to_ascii_lowercase()) {
-                violations.push(format!("{field_name}: leaked_sensitive_token('{t}')"));
+                // Never echo the raw secret into error logs/strings!
+                violations.push(format!("{field_name}: leaked_extra_sensitive_token[{idx}]"));
             }
         }
     }

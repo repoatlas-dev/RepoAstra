@@ -570,6 +570,15 @@ export function DeepCleanCenterPane({
                               {item.reason}
                             </div>
 
+                            {item.action_kind === "empty_recycle_bin" ? (
+                              <div
+                                className="mt-0.5 text-[11px]"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                {t("clean.emptyRecycleBinExclusive")}
+                              </div>
+                            ) : null}
+
                             {item.path ? (
                               <div
                                 className="truncate-cell font-mono-code mt-0.5 text-[11px] opacity-75"

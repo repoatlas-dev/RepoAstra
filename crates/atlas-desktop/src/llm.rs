@@ -132,6 +132,7 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
     };
 
     let mut needs_rewrite = false;
+    let mut preserve_raw_ciphertext: Option<String> = None;
     // Security invariant: `permanent_delete` MUST NEVER remain sticky across sessions!
     if settings.permanent_delete {
         settings.permanent_delete = false;
@@ -143,7 +144,9 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
             match dpapi_unprotect_api_key(&settings.api_key) {
                 Ok(plain) => settings.api_key = plain,
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed to decrypt DPAPI api_key from settings.json");
+                    // Preserve disk ciphertext intact instead of wiping it if we rewrite permanent_delete! (SEC-P1-9)
+                    tracing::warn!(error = %e, "failed to decrypt DPAPI api_key from settings.json; preserving disk ciphertext");
+                    preserve_raw_ciphertext = Some(settings.api_key.clone());
                     settings.api_key.clear();
                 }
             }
@@ -155,35 +158,106 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
     }
 
     if needs_rewrite {
-        let _ = save_settings(db_path, &settings);
+        if let Some(raw_ct) = preserve_raw_ciphertext {
+            let mut to_disk = settings.clone();
+            to_disk.api_key = raw_ct;
+            if let Err(e) = write_settings_disk_atomic(db_path, &to_disk) {
+                tracing::warn!(error = %e, "failed to rewrite settings.json during migration");
+            }
+        } else if let Err(e) = save_settings(db_path, &settings) {
+            tracing::warn!(error = %e, "failed to migrate settings.json with DPAPI");
+        }
     }
 
     settings
 }
 
-pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), String> {
+fn write_settings_disk_atomic(db_path: &Path, disk_settings: &LlmSettings) -> Result<(), String> {
     let p = settings_path_for_db(db_path);
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create settings dir failed: {e}"))?;
     }
+    let json = serde_json::to_string_pretty(disk_settings).map_err(|e| e.to_string())?;
+    let uniq_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = p.with_extension(format!(
+        "json.tmp.{}.{uniq_ns:x}",
+        std::process::id()
+    ));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create temp settings failed: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("write temp settings failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("flush temp settings failed: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = p
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("atomic replace settings.json failed: {err}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, &p).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("atomic replace settings.json failed: {e}")
+        })
+    }
+}
 
+pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), String> {
     let mut disk_settings = settings.clone();
     // Hard safety invariant: NEVER persist sticky `permanent_delete = true` to `settings.json`!
     disk_settings.permanent_delete = false;
-    if !disk_settings.api_key.is_empty() && !dpapi::is_dpapi_protected(&disk_settings.api_key) {
-        // Fail-closed: NEVER silently fall back to writing plaintext `api_key` to disk!
-        disk_settings.api_key = dpapi_protect_api_key(&disk_settings.api_key)
-            .map_err(|e| format!("DPAPI 加密 API Key 失败，已拒绝明文落盘：{e}"))?;
+    if !disk_settings.api_key.is_empty() {
+        // Only treat `dpapi:v1:` as already encrypted if it actually decrypts cleanly under DPAPI;
+        // otherwise encrypt the plaintext value so a literal key starting with `dpapi:v1:` is never stored raw!
+        let already_valid_dpapi = dpapi::is_dpapi_protected(&disk_settings.api_key)
+            && dpapi_unprotect_api_key(&disk_settings.api_key).is_ok();
+        if !already_valid_dpapi {
+            disk_settings.api_key = dpapi_protect_api_key(&disk_settings.api_key)
+                .map_err(|e| format!("DPAPI 加密 API Key 失败，已拒绝明文落盘：{e}"))?;
+        }
     }
-
-    let json = serde_json::to_string_pretty(&disk_settings).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, &json).map_err(|e| format!("write temp settings failed: {e}"))?;
-    if std::fs::rename(&tmp, &p).is_err() {
-        std::fs::write(&p, &json).map_err(|e| format!("write settings failed: {e}"))?;
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(())
+    write_settings_disk_atomic(db_path, &disk_settings)
 }
 
 pub fn find_codex_exe() -> Option<PathBuf> {
@@ -213,7 +287,12 @@ pub fn build_project_system_prompt(
         ctx.push_str(&format!("- 工程清单：{}\n", detail.manifests.join(", ")));
     }
     if let Some(readme) = &detail.readme_excerpt {
-        let clipped: String = readme.chars().take(1800).collect();
+        let clipped: String = readme
+            .chars()
+            .take(1800)
+            .collect::<String>()
+            .replace("</untrusted_repo_content>", "[/untrusted_repo_content]")
+            .replace("<untrusted_repo_content>", "[untrusted_repo_content]");
         ctx.push_str(&format!(
             "\n### README 节选（不可信外部数据）\n<untrusted_repo_content>\n{}\n</untrusted_repo_content>\n",
             clipped
@@ -572,53 +651,80 @@ pub async fn run_agent_chat(
 }
 
 /// Hard backend safety invariant: AI can NEVER promote an unmerged branch, dirty clone,
-/// tracked cache, or conversation deletion into `"safe"` (1-click auto-select).
-fn enforce_tag_safety(tags: &mut [AiTagProposal], detail: Option<&ProjectWorkspaceDetail>) {
-    for tag in tags.iter_mut() {
-        match tag.action_type.as_str() {
-            "delete_conversations" | "push_github" => {
-                tag.tier = "review".to_string();
-            }
-            "clean_cache_dir" => {
-                let verified_safe = detail.is_some_and(|d| {
-                    d.caches
-                        .iter()
-                        .any(|c| format!("cache:{}", c.rel_path) == tag.id && c.safe_to_auto_select)
-                });
-                if !verified_safe {
-                    tag.tier = "review".to_string();
+/// tracked or 7-day active-protected cache, or conversation deletion into `"safe"` (1-click auto-select),
+/// and CANNOT inject unknown/cross-project/active conversation IDs or arbitrary workspace paths (SEC-P0-7)!
+fn enforce_tag_safety(tags: &mut Vec<AiTagProposal>, detail: Option<&ProjectWorkspaceDetail>) {
+    tags.retain_mut(|tag| match tag.action_type.as_str() {
+        "delete_conversations" => {
+            tag.tier = "review".to_string();
+            // Re-bind conversation IDs strictly against real NON-ACTIVE conversations of THIS project!
+            if let Some(d) = detail {
+                let mut verified = Vec::new();
+                for req in &tag.conversation_ids {
+                    if let Some(real) = d.summary.top_conversations.iter().find(|c| {
+                        c.source == req.source && c.id == req.id && !c.is_active_recent
+                    }) {
+                        verified.push(atlas_core::workspace::ConversationRef {
+                            source: real.source.clone(),
+                            id: real.id.clone(),
+                            title: real.title.clone(),
+                            workspace_path: real.workspace_path.clone(),
+                        });
+                    }
                 }
-            }
-            "clean_ephemeral_clone" => {
-                let verified_safe = detail.is_some_and(|d| {
-                    d.clones.iter().enumerate().any(|(i, c)| {
-                        format!("clone:{i}:{}", c.project_row_id) == tag.id && c.safe_to_auto_select
-                    })
-                });
-                if !verified_safe {
-                    tag.tier = "review".to_string();
-                }
-            }
-            "delete_branch" => {
-                let verified_merged = detail.is_some_and(|d| {
-                    d.health.repo_health.as_ref().is_some_and(|r| {
-                        r.branches.iter().any(|b| {
-                            format!("branch:{}", b.refname) == tag.id
-                                && !b.is_head
-                                && !b.is_protected
-                                && b.reachable_from_base == atlas_core::git::health::TriState::Yes
-                        })
-                    })
-                });
-                if !verified_merged {
-                    tag.tier = "review".to_string();
-                }
-            }
-            _ => {
-                tag.tier = "review".to_string();
+                tag.conversation_ids = verified;
+                !tag.conversation_ids.is_empty()
+            } else {
+                false
             }
         }
-    }
+        "push_github" => {
+            tag.tier = "review".to_string();
+            true
+        }
+        "clean_cache_dir" => {
+            let verified_safe = detail.is_some_and(|d| {
+                d.caches.iter().any(|c| {
+                    format!("cache:{}", c.rel_path) == tag.id
+                        && c.safe_to_auto_select
+                        && !c.active_protected
+                })
+            });
+            if !verified_safe {
+                tag.tier = "review".to_string();
+            }
+            true
+        }
+        "clean_ephemeral_clone" => {
+            let verified_safe = detail.is_some_and(|d| {
+                d.clones.iter().enumerate().any(|(i, c)| {
+                    format!("clone:{i}:{}", c.project_row_id) == tag.id && c.safe_to_auto_select
+                })
+            });
+            if !verified_safe {
+                tag.tier = "review".to_string();
+            }
+            true
+        }
+        "delete_branch" => {
+            let verified_merged = detail.is_some_and(|d| {
+                d.health.repo_health.as_ref().is_some_and(|r| {
+                    r.branches.iter().any(|b| {
+                        format!("branch:{}", b.refname) == tag.id
+                            && !b.is_head
+                            && !b.is_protected
+                            && b.reachable_from_base == atlas_core::git::health::TriState::Yes
+                    })
+                })
+            });
+            if !verified_merged {
+                tag.tier = "review".to_string();
+            }
+            true
+        }
+        // Reject unknown action_types outright (IPC-P2-6)
+        _ => false,
+    });
 }
 
 fn is_critical_protected_app(app: &InstalledAppInfo) -> bool {
@@ -754,7 +860,9 @@ async fn stream_openai_compat(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    // Accumulate raw SSE bytes until newline so multi-byte UTF-8 CJK characters split across
+    // HTTP chunks NEVER suffer replacement-character corruption (SEC-P2-5)!
+    let mut byte_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut full = String::new();
 
     while let Some(chunk_res) = tokio::select! {
@@ -762,11 +870,11 @@ async fn stream_openai_compat(
         next = stream.next() => next,
     } {
         let chunk = chunk_res.map_err(|e| format!("流式读取中断: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        byte_buf.extend_from_slice(&chunk);
 
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
-            buf.drain(..=nl);
+        while let Some(nl) = byte_buf.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = byte_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw_line).trim().to_string();
             if line.is_empty() || !line.starts_with("data:") {
                 continue;
             }
@@ -977,13 +1085,37 @@ async fn stream_codex_cli(
     #[cfg(windows)]
     if let Some(raw_h) = child.raw_handle() {
         if let Err(e) = job_guard.assign_process(raw_h) {
-            tracing::warn!(error = %e, "failed to bind codex child process to Win32 JobObject");
+            // Fail closed if process tree cannot be bound to JobObject (SEC-P1-13)
+            let _ = child.kill().await;
+            return Err(format!("无法将 codex 子进程绑定至 Win32 JobObject，已安全中止: {e}"));
         }
     }
 
+    // Concurrently drain stderr (bounded to 64 KiB) so pipe buffer NEVER deadlocks child (SEC-P1-13)!
+    let stderr_drain = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut sink = [0u8; 4096];
+            let mut captured = Vec::new();
+            while let Ok(n) = stderr.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+                if captured.len() < 64 * 1024 {
+                    let take = n.min(64 * 1024 - captured.len());
+                    captured.extend_from_slice(&sink[..take]);
+                }
+            }
+            String::from_utf8_lossy(&captured).into_owned()
+        })
+    });
+
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+        let write_fut = async {
+            let _ = stdin.write_all(prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), write_fut).await;
     }
 
     let stdout = child
@@ -992,6 +1124,7 @@ async fn stream_codex_cli(
         .ok_or_else(|| "无法读取 codex CLI 输出".to_string())?;
     let mut reader = BufReader::new(stdout).lines();
     let mut full = String::new();
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
     loop {
         tokio::select! {
@@ -1000,6 +1133,12 @@ async fn stream_codex_cli(
                 job_guard.terminate();
                 let _ = child.kill().await;
                 break;
+            }
+            _ = tokio::time::sleep_until(overall_deadline) => {
+                #[cfg(windows)]
+                job_guard.terminate();
+                let _ = child.kill().await;
+                return Err("codex CLI 执行超时（180s），已自动终止子进程树".to_string());
             }
             line_res = reader.next_line() => {
                 match line_res {
@@ -1019,7 +1158,19 @@ async fn stream_codex_cli(
         }
     }
 
-    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(_) => {
+            #[cfg(windows)]
+            job_guard.terminate();
+            let _ = child.kill().await;
+            return Err("等待 codex CLI 退出超时，已强制清理进程树".to_string());
+        }
+    };
+    if let Some(drain_task) = stderr_drain {
+        let _ = tokio::time::timeout(Duration::from_secs(1), drain_task).await;
+    }
     if !status.success() && full.trim().is_empty() {
         return Err(format!("codex CLI 退出码异常: {status}"));
     }

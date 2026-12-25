@@ -968,7 +968,8 @@ pub async fn execute_deep_clean_items(
 
 #[tauri::command]
 pub fn list_whitelist(state: State<'_, Arc<DesktopState>>) -> Result<Vec<WhitelistEntry>, String> {
-    Ok(state.engine.list_whitelist())
+    atlas_core::maintenance::whitelist::try_list_whitelist(state.engine.db_path())
+        .map_err(|e| format!("读取白名单失败：{e}"))
 }
 
 #[tauri::command]
@@ -977,9 +978,12 @@ pub fn add_whitelist_entry(
     display_path: String,
     label: Option<String>,
 ) -> Result<WhitelistEntry, String> {
-    Ok(state
-        .engine
-        .add_whitelist(&display_path, label.as_deref().unwrap_or("")))
+    atlas_core::maintenance::whitelist::try_add_whitelist(
+        state.engine.db_path(),
+        &display_path,
+        label.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| format!("保存白名单失败：{e}"))
 }
 
 #[tauri::command]
@@ -987,8 +991,10 @@ pub fn remove_whitelist_entry(
     state: State<'_, Arc<DesktopState>>,
     path_key: String,
 ) -> Result<Vec<WhitelistEntry>, String> {
-    state.engine.remove_whitelist(&path_key);
-    Ok(state.engine.list_whitelist())
+    atlas_core::maintenance::whitelist::try_remove_whitelist(state.engine.db_path(), &path_key)
+        .map_err(|e| format!("移除白名单失败：{e}"))?;
+    atlas_core::maintenance::whitelist::try_list_whitelist(state.engine.db_path())
+        .map_err(|e| format!("刷新白名单失败：{e}"))
 }
 
 #[tauri::command]
@@ -1174,9 +1180,17 @@ pub async fn get_optimize_overview() -> Result<OptimizeOverview, String> {
 }
 
 #[tauri::command]
-pub async fn run_optimize_task(task_id: String) -> Result<OptimizeRunResult, String> {
+pub async fn run_optimize_task(
+    state: State<'_, Arc<DesktopState>>,
+    task_id: String,
+) -> Result<OptimizeRunResult, String> {
+    let db_p = state.engine.db_path().to_path_buf();
     tokio::task::spawn_blocking(move || {
-        atlas_core::maintenance::optimize::run_optimize_task(&task_id, &CancellationToken::new())
+        atlas_core::maintenance::optimize::run_optimize_task_guarded(
+            Some(&db_p),
+            &task_id,
+            &CancellationToken::new(),
+        )
     })
     .await
     .map_err(|e| format!("optimize task panicked: {e}"))
@@ -1212,6 +1226,7 @@ pub async fn chat_agent_turn(
     maintenance_context: Option<String>,
     apps_context: Option<Vec<InstalledAppInfo>>,
     deep_clean: Option<bool>,
+    locale: Option<String>,
     messages: Vec<ChatMessage>,
     on_event: Channel<ChatStreamEvent>,
 ) -> Result<(), String> {
@@ -1226,20 +1241,35 @@ pub async fn chat_agent_turn(
     let settings = load_settings(state.engine.db_path());
     let deep = deep_clean.unwrap_or(false);
     let apps_list = apps_context.filter(|v| !v.is_empty());
+    let is_en = locale
+        .as_deref()
+        .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
 
-    let (system_prompt, detail_opt) = if let Some(ref apps) = apps_list {
+    let (mut system_prompt, detail_opt) = if let Some(ref apps) = apps_list {
         (build_apps_advisor_prompt(apps), None)
     } else if let Some(maint_ctx) = maintenance_context {
-        let prompt = format!(
-            "你是 RepoAstra 本机系统与开发环境清理顾问（Windows 专家）。\n\
-            用户正在审查本机磁盘缓存、AI 工具残留、残余安装包、大目录、开机自启项或已安装应用。\n\
-            请基于下列上下文用简洁、直白的中文给出专业判断：\n\
-            1. 这个目录/文件/程序具体是什么用途？\n\
-            2. 删掉或禁用后会有什么实际影响（能不能自动重建、会不会丢数据或破坏配置）？\n\
-            3. 明确结论：**建议清理 / 建议保留 / 加入白名单**。\n\
-            不要废话，直接给重点。\n\n\
-            当前上下文：\n{maint_ctx}"
-        );
+        let prompt = if is_en {
+            format!(
+                "You are RepoAstra's local Windows system and developer-environment cleanup advisor.\n\
+                The user is reviewing local disk caches, AI tool artifacts, leftover installers, large folders, startup items, or installed apps.\n\
+                Respond in concise, direct English:\n\
+                1. What is this directory/file/program used for?\n\
+                2. What is the real impact of deleting or disabling it (auto-rebuildable vs data/config risk)?\n\
+                3. Clear recommendation: **Safe to clean / Keep / Add to whitelist**.\n\n\
+                Current context:\n{maint_ctx}"
+            )
+        } else {
+            format!(
+                "你是 RepoAstra 本机系统与开发环境清理顾问（Windows 专家）。\n\
+                用户正在审查本机磁盘缓存、AI 工具残留、残余安装包、大目录、开机自启项或已安装应用。\n\
+                请基于下列上下文用简洁、直白的中文给出专业判断：\n\
+                1. 这个目录/文件/程序具体是什么用途？\n\
+                2. 删掉或禁用后会有什么实际影响（能不能自动重建、会不会丢数据或破坏配置）？\n\
+                3. 明确结论：**建议清理 / 建议保留 / 加入白名单**。\n\
+                不要废话，直接给重点。\n\n\
+                当前上下文：\n{maint_ctx}"
+            )
+        };
         (prompt, None)
     } else if global_mode.unwrap_or(false) {
         let eng = state.engine.clone();
@@ -1265,6 +1295,10 @@ pub async fn chat_agent_turn(
         let prompt = build_project_system_prompt(&detail, deep);
         (prompt, Some(detail))
     };
+
+    if is_en {
+        system_prompt.push_str("\n\nIMPORTANT LANGUAGE REQUIREMENT: Respond strictly in concise, natural English (including all explanations and JSON `reason` fields).");
+    }
 
     run_agent_chat(
         settings,
@@ -1446,6 +1480,8 @@ pub struct ZombieKillTargetDto {
     pub expected_exe_name: Option<String>,
     #[serde(default = "default_true", alias = "killTree")]
     pub kill_tree: bool,
+    #[serde(default, alias = "expectedDescendantPids")]
+    pub expected_descendant_pids: Option<Vec<u32>>,
 }
 
 impl From<ZombieKillTargetDto> for ZombieKillTarget {
@@ -1455,6 +1491,7 @@ impl From<ZombieKillTargetDto> for ZombieKillTarget {
             expected_creation_ft: t.expected_creation_ft,
             expected_exe_name: t.expected_exe_name,
             kill_tree: t.kill_tree,
+            expected_descendant_pids: t.expected_descendant_pids,
         }
     }
 }
@@ -1943,11 +1980,16 @@ fn map_ai_storage_snapshot_to_dto(snap: ai_storage::AiStorageSnapshot) -> AiStor
         .into_iter()
         .map(|w| {
             let is_running = ai_storage::is_vhdx_currently_locked(Path::new(&w.vhdx_path));
+            let host_bytes = if w.allocated_bytes > 0 {
+                w.allocated_bytes
+            } else {
+                w.bytes
+            };
             WslVhdxAuditItemDto {
                 id: w.id,
                 distro_name: w.distro_name,
                 vhdx_path: w.vhdx_path,
-                host_bytes: w.allocated_bytes.max(w.bytes),
+                host_bytes,
                 logical_bytes: w.logical_bytes,
                 sparse_enabled: w.is_sparse,
                 is_running,
@@ -2194,6 +2236,7 @@ fn build_redacted_receipt_dto(
 }
 
 /// Generate a 100% locally redacted, allowlist-sanitized share receipt (5-line EN/ZH + Canvas metrics).
+/// Fail-closed: returns `Err` if privacy redaction verification does not pass (AIS-P1-22 / IPC-P1-13).
 #[tauri::command]
 pub fn build_redacted_receipt(
     locale: Option<String>,
@@ -2203,14 +2246,21 @@ pub fn build_redacted_receipt(
     top_categories: Vec<ReceiptCategoryInputDto>,
     elapsed_ms: u64,
 ) -> Result<RedactedReceiptDto, String> {
-    Ok(build_redacted_receipt_dto(
+    let dto = build_redacted_receipt_dto(
         locale,
         reclaimed_bytes,
         zombies_killed,
         projects_count,
         top_categories,
         elapsed_ms,
-    ))
+    );
+    if !dto.redaction_verified {
+        return Err(
+            "Privacy guard blocked receipt export: redaction verification failed (fail-closed)."
+                .to_string(),
+        );
+    }
+    Ok(dto)
 }
 
 #[cfg(test)]

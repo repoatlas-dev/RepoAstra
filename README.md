@@ -51,7 +51,7 @@ scoop install repoastra
 winget install RepoAstra.RepoAstra
 ```
 
-- **Portable ZIP (No installer, zero UAC)**: Download `RepoAstra-v*-windows-x64.zip` from [GitHub Releases](https://github.com/repoastra/RepoAstra/releases/latest) — bundles `RepoAstra.exe`, headless `astra.exe`, `atlas.exe` (transition alias through v0.4), `SHA256SUMS.txt`, and GitHub SLSA Build Provenance Attestations.
+- **Portable ZIP (No installer, zero UAC)**: Download `RepoAstra-v*-windows-x64.zip` from [GitHub Releases](https://github.com/repoastra/RepoAstra/releases/latest) — bundles `RepoAstra.exe`, headless `astra.exe`, `atlas.exe` (transition alias through v0.4), `README`, and `LICENSE`; accompanied on each release by `SHA256SUMS.txt` and GitHub SLSA Build Provenance Attestations.
 - **Manifest templates**: [`packaging/scoop/repoastra.json`](packaging/scoop/repoastra.json) · [`packaging/winget/RepoAstra.RepoAstra.yaml`](packaging/winget/RepoAstra.RepoAstra.yaml).
 
 ---

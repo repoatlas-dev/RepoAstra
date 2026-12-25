@@ -434,36 +434,93 @@ pub fn sample_system_status() -> SystemStatusSnapshot {
 }
 
 /// Safely terminate a user-selected local process (e.g. a stuck dev server occupying port 3000/5173).
-/// Refuses critical Windows system processes and Atlas itself.
+/// Refuses critical Windows system processes, Atlas/ancestor processes, and enforces handle-bound
+/// identity verification (IPC-P1-5).
 pub fn kill_process_safe(pid: u32) -> Result<String> {
+    kill_process_verified(pid, None)
+}
+
+/// Handle-bound verified process termination with optional exact FILETIME `expected_creation_ft`.
+pub fn kill_process_verified(pid: u32, expected_creation_ft: Option<u64>) -> Result<String> {
+    use crate::maintenance::process_guard::{
+        is_hardcoded_immune_process, query_exe_path_from_handle, query_is_process_critical,
+        query_process_times_from_handle,
+    };
+    use windows::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
     if pid <= 4 || pid == std::process::id() {
         return Err(AtlasError::InvalidArgument(
             "安全拒绝：禁止结束系统关键进程或 Atlas 自身。".to_string(),
         ));
     }
+
     let procs = enumerate_processes();
-    if let Some(pm) = procs.get(&pid) {
-        if pm.protected {
-            return Err(AtlasError::InvalidArgument(format!(
-                "安全拒绝：{}（PID {}）属于系统核心保护进程，不允许结束。",
-                pm.name, pid
-            )));
-        }
+    let Some(pm) = procs.get(&pid) else {
+        return Err(AtlasError::InvalidArgument(format!(
+            "进程 PID {pid} 已退出或无法核验，已拒绝终止。"
+        )));
+    };
+    if pm.protected {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拒绝：{}（PID {}）属于系统核心保护进程，不允许结束。",
+            pm.name, pid
+        )));
     }
-    let h = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map_err(|e| {
+
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| {
         AtlasError::Platform(format!(
             "无法打开进程 PID {pid}（可能已退出或需要管理员权限）：{e}"
         ))
     })?;
     let h = OwnedHandle(h);
+
+    if let Some(exp_ft) = expected_creation_ft {
+        let Some((live_ft, _, _)) = query_process_times_from_handle(h.0) else {
+            return Err(AtlasError::Platform(format!(
+                "安全拒绝：无法核验 PID {pid} 的进程创建时间。"
+            )));
+        };
+        if live_ft != exp_ft {
+            return Err(AtlasError::InvalidArgument(format!(
+                "安全中止（防 PID 复用）：PID {pid} 的创建时间已变化，请刷新列表后重试。"
+            )));
+        }
+    }
+
+    let live_path = query_exe_path_from_handle(h.0);
+    if live_path.is_empty() {
+        return Err(AtlasError::Platform(format!(
+            "安全拒绝：无法核验 PID {pid} 的实时可执行路径。"
+        )));
+    }
+    let live_path_lower = live_path.to_ascii_lowercase();
+    let live_name_lower = live_path_lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&live_path_lower);
+    if !matches!(query_is_process_critical(h.0), Ok(false))
+        || is_hardcoded_immune_process(pid, live_name_lower, &live_path_lower, None).is_some()
+    {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拒绝：{}（PID {}）属于受保护或系统关键进程，不允许结束。",
+            pm.name, pid
+        )));
+    }
+
     unsafe { TerminateProcess(h.0, 1) }
         .map_err(|e| AtlasError::Platform(format!("结束进程 PID {pid} 失败：{e}")))?;
+    let _ = unsafe { WaitForSingleObject(h.0, 1500) };
 
-    let pname = procs
-        .get(&pid)
-        .map(|p| p.name.as_str())
-        .unwrap_or("进程");
-    Ok(format!("已结束 {pname}（PID {pid}）"))
+    Ok(format!("已结束 {}（PID {pid}）", pm.name))
 }
 
 #[cfg(test)]

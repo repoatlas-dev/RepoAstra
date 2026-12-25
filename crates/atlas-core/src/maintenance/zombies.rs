@@ -14,10 +14,10 @@
 
 use crate::maintenance::process_guard::{
     ImmunityReason, OwnedHandle, collect_self_ancestor_pids, filetime_to_u64,
-    is_active_host_or_shell_ancestor, is_hardcoded_immune_process, is_headless_automation_browser,
-    is_ide_host_process, is_unconditionally_immune_by_name, kill_zombie_tree_safe,
-    query_cmdline_from_handle, query_exe_path_from_handle, query_memory_from_handle,
-    query_process_times_from_handle,
+    is_active_host_or_shell_ancestor, is_hardcoded_immune_process_with_self,
+    is_headless_automation_browser, is_ide_host_process, is_unconditionally_immune_by_name,
+    kill_zombie_tree_safe, query_cmdline_from_handle, query_exe_path_from_handle,
+    query_memory_from_handle, query_process_times_from_handle, redact_cmdline_args,
 };
 pub use crate::maintenance::process_guard::{
     ZombieKillOutcome, ZombieKillTarget, redact_cmdline_secrets,
@@ -270,9 +270,9 @@ pub fn scan_zombie_processes(known_project_paths: &[PathBuf]) -> ZombieScanSnaps
     let scanned_at_s = now_unix_s();
     let self_pid = std::process::id();
 
-    let mut raw_procs = enumerate_processes_win32();
-    let visible_window_pids = enumerate_visible_window_pids();
-    let tcp_map = enumerate_tcp_stats_v4_v6();
+    let (mut raw_procs, snap_ok) = enumerate_processes_win32_checked();
+    let (visible_window_pids, win_ok) = enumerate_visible_window_pids_checked();
+    let (tcp_map, tcp_ok) = enumerate_tcp_stats_v4_v6_checked();
     let mcp_configs = load_local_mcp_configs(known_project_paths);
 
     apply_dual_sample_io_and_cpu(
@@ -284,8 +284,16 @@ pub fn scan_zombie_processes(known_project_paths: &[PathBuf]) -> ZombieScanSnaps
         known_project_paths,
     );
 
-    let scan_duration_ms = start.elapsed().as_millis() as u64;
-    classify_process_snapshot(
+    // Fail-closed telemetry guard (ZMB-P1-1 / ZMB-P1-5): if snapshot, EnumWindows, or IPv4/IPv6
+    // TCP table query failed, mark processes as incomplete telemetry so ZERO items enter L1!
+    if !snap_ok || !win_ok || !tcp_ok {
+        for p in &mut raw_procs {
+            p.io_counters_available = false;
+            p.dual_sampled = false;
+        }
+    }
+
+    let mut snapshot = classify_process_snapshot(
         &raw_procs,
         now_ft,
         self_pid,
@@ -294,14 +302,71 @@ pub fn scan_zombie_processes(known_project_paths: &[PathBuf]) -> ZombieScanSnaps
         &mcp_configs,
         known_project_paths,
         scanned_at_s,
-        scan_duration_ms,
-    )
+        0,
+    );
+    // Measure total scan duration AFTER classification finishes (ZMB-P2-9).
+    snapshot.scan_duration_ms = start.elapsed().as_millis() as u64;
+    snapshot
 }
 
 /// Public API: Safely terminate user-confirmed zombie process trees using `process_guard`
-/// triple-verification (`GetProcessTimes` TOCTOU guard + live immunity re-check + pure Win32 tree kill).
+/// triple-verification + live active-window / ESTABLISHED-TCP re-check (ZMB-P0-3).
 pub fn kill_zombie_processes(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
-    kill_zombie_tree_safe(targets)
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let (visible_windows, win_ok) = enumerate_visible_window_pids_checked();
+    let (tcp_map, tcp_ok) = enumerate_tcp_stats_v4_v6_checked();
+
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !win_ok || !tcp_ok {
+            outcomes.push(ZombieKillOutcome {
+                pid: target.pid,
+                expected_creation_ft: target.expected_creation_ft,
+                exe_name: target.expected_exe_name.clone().unwrap_or_default(),
+                killed: false,
+                terminated_pids: Vec::new(),
+                skipped_pids: vec![target.pid],
+                reclaimed_rss_bytes: 0,
+                reason_code: "refused_telemetry_unavailable".to_string(),
+                reason_en: "Refused (fail-closed): unable to verify live desktop windows or TCP connections before termination.".to_string(),
+                reason_zh: "安全拒绝（fail-closed）：终止前无法核验实时桌面窗口或 TCP 连接状态。".to_string(),
+            });
+            continue;
+        }
+        let mut active_window_hit = visible_windows.contains(&target.pid);
+        let mut active_tcp_hit = tcp_map
+            .get(&target.pid)
+            .is_some_and(|s| s.established_count > 0);
+        if let Some(ref desc) = target.expected_descendant_pids {
+            for &dpid in desc {
+                if visible_windows.contains(&dpid) {
+                    active_window_hit = true;
+                }
+                if tcp_map.get(&dpid).is_some_and(|s| s.established_count > 0) {
+                    active_tcp_hit = true;
+                }
+            }
+        }
+        if active_window_hit || active_tcp_hit {
+            outcomes.push(ZombieKillOutcome {
+                pid: target.pid,
+                expected_creation_ft: target.expected_creation_ft,
+                exe_name: target.expected_exe_name.clone().unwrap_or_default(),
+                killed: false,
+                terminated_pids: Vec::new(),
+                skipped_pids: vec![target.pid],
+                reclaimed_rss_bytes: 0,
+                reason_code: "refused_active_now".to_string(),
+                reason_en: "Refused (live activity re-check): target process tree now holds a visible window or active ESTABLISHED TCP connection.".to_string(),
+                reason_zh: "安全拒绝（实时活性复核）：目标进程树当前已拥有可见窗口或活跃 ESTABLISHED TCP 连接。".to_string(),
+            });
+            continue;
+        }
+        outcomes.extend(kill_zombie_tree_safe(std::slice::from_ref(target)));
+    }
+    outcomes
 }
 
 fn current_system_filetime() -> u64 {
@@ -309,10 +374,10 @@ fn current_system_filetime() -> u64 {
     filetime_to_u64(ft)
 }
 
-fn enumerate_processes_win32() -> Vec<RawProcessInfo> {
+fn enumerate_processes_win32_checked() -> (Vec<RawProcessInfo>, bool) {
     let mut out = Vec::with_capacity(320);
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return out;
+        return (out, false);
     };
     let snap = OwnedHandle(snap);
 
@@ -321,7 +386,7 @@ fn enumerate_processes_win32() -> Vec<RawProcessInfo> {
         ..Default::default()
     };
     if unsafe { Process32FirstW(snap.0, &mut entry) }.is_err() {
-        return out;
+        return (out, false);
     }
 
     let mut cmd_scratch = Vec::with_capacity(4096);
@@ -410,11 +475,11 @@ fn enumerate_processes_win32() -> Vec<RawProcessInfo> {
         });
 
         if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
-            break;
+            let err = unsafe { windows::Win32::Foundation::GetLastError() };
+            let ok = err == windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+            return (out, ok);
         }
     }
-
-    out
 }
 
 unsafe extern "system" fn enum_visible_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -429,33 +494,47 @@ unsafe extern "system" fn enum_visible_windows_cb(hwnd: HWND, lparam: LPARAM) ->
     BOOL(1)
 }
 
-fn enumerate_visible_window_pids() -> HashSet<u32> {
+fn enumerate_visible_window_pids_checked() -> (HashSet<u32>, bool) {
     let mut pids = HashSet::with_capacity(64);
     let ptr = (&mut pids as *mut HashSet<u32>) as isize;
-    let _ = unsafe { EnumWindows(Some(enum_visible_windows_cb), LPARAM(ptr)) };
-    pids
+    let ok = unsafe { EnumWindows(Some(enum_visible_windows_cb), LPARAM(ptr)) }.is_ok();
+    (pids, ok)
 }
 
-fn enumerate_tcp_stats_v4_v6() -> HashMap<u32, TcpProcessStats> {
+fn enumerate_tcp_stats_v4_v6_checked() -> (HashMap<u32, TcpProcessStats>, bool) {
     let mut map: HashMap<u32, TcpProcessStats> = HashMap::with_capacity(64);
-    collect_tcp_v4(&mut map);
-    collect_tcp_v6(&mut map);
+    let v4_ok = collect_tcp_v4(&mut map);
+    let v6_ok = collect_tcp_v6(&mut map);
     for stats in map.values_mut() {
         stats.listening_ports.sort_unstable();
         stats.listening_ports.dedup();
     }
-    map
+    (map, v4_ok && v6_ok)
 }
 
-fn fetch_extended_tcp_table_buf(af: u32) -> Option<Vec<u8>> {
+const MAX_TCP_TABLE_BUF_BYTES: usize = 16 * 1024 * 1024;
+
+fn fetch_extended_tcp_table_buf(af: u32) -> Result<Option<Vec<u8>>, ()> {
     let mut size = 0u32;
-    let _ = unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0) };
-    if size == 0 {
-        return None;
+    let init_err =
+        unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_ALL, 0) };
+    if init_err == 0 && size == 0 {
+        return Ok(None);
     }
-    let mut buf = vec![0u8; size as usize + 2048];
-    for _ in 0..3 {
-        let mut actual = buf.len() as u32;
+    if init_err != ERROR_INSUFFICIENT_BUFFER.0 && init_err != 0 {
+        // IPv6 disabled on host can return ERROR_NOT_SUPPORTED (50) — treat only 0/50 as empty.
+        if init_err == 50 {
+            return Ok(None);
+        }
+        return Err(());
+    }
+    let init_cap = (size as usize).checked_add(2048).ok_or(())?;
+    if init_cap > MAX_TCP_TABLE_BUF_BYTES {
+        return Err(());
+    }
+    let mut buf = vec![0u8; init_cap];
+    for _ in 0..4 {
+        let mut actual = u32::try_from(buf.len()).map_err(|_| ())?;
         let err = unsafe {
             GetExtendedTcpTable(
                 Some(buf.as_mut_ptr().cast()),
@@ -468,32 +547,48 @@ fn fetch_extended_tcp_table_buf(af: u32) -> Option<Vec<u8>> {
         };
         if err == 0 {
             buf.truncate((actual as usize).min(buf.len()));
-            return Some(buf);
+            return Ok(Some(buf));
         }
         if err == ERROR_INSUFFICIENT_BUFFER.0 {
-            buf.resize((actual as usize).max(buf.len() * 2) + 1024, 0);
+            let next_len = (actual as usize)
+                .max(buf.len().saturating_mul(2))
+                .saturating_add(1024);
+            if next_len > MAX_TCP_TABLE_BUF_BYTES {
+                return Err(());
+            }
+            buf.resize(next_len, 0);
             continue;
         }
-        return None;
+        return Err(());
     }
-    None
+    Err(())
 }
 
-fn collect_tcp_v4(map: &mut HashMap<u32, TcpProcessStats>) {
-    let Some(buf) = fetch_extended_tcp_table_buf(AF_INET.0 as u32) else {
-        return;
+fn collect_tcp_v4(map: &mut HashMap<u32, TcpProcessStats>) -> bool {
+    let buf = match fetch_extended_tcp_table_buf(AF_INET.0 as u32) {
+        Ok(Some(b)) => b,
+        Ok(None) => return true,
+        Err(()) => return false,
     };
     if buf.len() < std::mem::size_of::<u32>() {
-        return;
+        return false;
     }
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
-    let count = table.dwNumEntries as usize;
-    let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let first_row_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let max_rows = buf.len().saturating_sub(first_row_off) / row_size;
+    let safe_count = count.min(max_rows);
 
     let estab = MIB_TCP_STATE_ESTAB.0 as u32;
     let listen = MIB_TCP_STATE_LISTEN.0 as u32;
-    for row in rows {
+    for i in 0..safe_count {
+        let Some(off) = i.checked_mul(row_size).and_then(|v| v.checked_add(first_row_off)) else {
+            break;
+        };
+        if off + row_size > buf.len() {
+            break;
+        }
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCPROW_OWNER_PID>()) };
         let pid = row.dwOwningPid;
         if pid == 0 {
             continue;
@@ -507,23 +602,34 @@ fn collect_tcp_v4(map: &mut HashMap<u32, TcpProcessStats>) {
             }
         }
     }
+    true
 }
 
-fn collect_tcp_v6(map: &mut HashMap<u32, TcpProcessStats>) {
-    let Some(buf) = fetch_extended_tcp_table_buf(AF_INET6.0 as u32) else {
-        return;
+fn collect_tcp_v6(map: &mut HashMap<u32, TcpProcessStats>) -> bool {
+    let buf = match fetch_extended_tcp_table_buf(AF_INET6.0 as u32) {
+        Ok(Some(b)) => b,
+        Ok(None) => return true,
+        Err(()) => return false,
     };
     if buf.len() < std::mem::size_of::<u32>() {
-        return;
+        return false;
     }
-    let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
-    let count = table.dwNumEntries as usize;
-    let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count.min(max_rows)) };
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let first_row_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+    let row_size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    let max_rows = buf.len().saturating_sub(first_row_off) / row_size;
+    let safe_count = count.min(max_rows);
 
     let estab = MIB_TCP_STATE_ESTAB.0 as u32;
     let listen = MIB_TCP_STATE_LISTEN.0 as u32;
-    for row in rows {
+    for i in 0..safe_count {
+        let Some(off) = i.checked_mul(row_size).and_then(|v| v.checked_add(first_row_off)) else {
+            break;
+        };
+        if off + row_size > buf.len() {
+            break;
+        }
+        let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCP6ROW_OWNER_PID>()) };
         let pid = row.dwOwningPid;
         if pid == 0 {
             continue;
@@ -537,6 +643,7 @@ fn collect_tcp_v6(map: &mut HashMap<u32, TcpProcessStats>) {
             }
         }
     }
+    true
 }
 
 /// Apply warm-cached or short targeted dual-sample I/O + CPU deltas to candidate processes.
@@ -583,8 +690,14 @@ fn apply_dual_sample_io_and_cpu(
         let exe_lower = p.exe_name.to_ascii_lowercase();
         let path_lower = p.exe_path.to_ascii_lowercase();
         let cmd_lower = p.cmdline.as_deref().map(str::to_ascii_lowercase);
-        if is_hardcoded_immune_process(p.pid, &exe_lower, &path_lower, cmd_lower.as_deref())
-            .is_some()
+        if is_hardcoded_immune_process_with_self(
+            p.pid,
+            self_pid,
+            &exe_lower,
+            &path_lower,
+            cmd_lower.as_deref(),
+        )
+        .is_some()
         {
             continue;
         }
@@ -597,7 +710,11 @@ fn apply_dual_sample_io_and_cpu(
             known_project_paths,
         );
 
-        if chain_broken && !has_live_host && (fp != FingerprintTier::None || is_transient_wrapper_shell(&exe_lower)) {
+        if chain_broken
+            && !has_live_host
+            && (fp != FingerprintTier::None
+                || is_non_interactive_wrapper_shell(&exe_lower, cmd_lower.as_deref()))
+        {
             is_eligible_cold_candidate[idx] = true;
         } else if fp == FingerprintTier::TierA
             && let Some((ide_pid, _)) = ide_host_key
@@ -642,18 +759,30 @@ fn apply_dual_sample_io_and_cpu(
             }
             let key = (p.pid, p.creation_ft);
             if let Some(prev) = cache.get(&key) {
-                let dt_ms = now.saturating_duration_since(prev.sampled_at).as_millis() as u64;
-                if (WARM_SAMPLE_MIN_AGE_MS..=WARM_SAMPLE_MAX_AGE_MS).contains(&dt_ms) {
-                    apply_delta(p, prev.io_ops, prev.io_bytes, prev.cpu_100ns, dt_ms);
-                    cache.insert(
-                        key,
-                        IoCpuSample {
-                            sampled_at: now,
-                            io_ops: p.io_ops,
-                            io_bytes: p.io_bytes,
-                            cpu_100ns: p.cpu_100ns,
-                        },
-                    );
+                // Reject out-of-order / counter-regressing concurrent samples (ZMB-P1-8)!
+                let monotonic = now >= prev.sampled_at
+                    && p.io_ops >= prev.io_ops
+                    && p.io_bytes >= prev.io_bytes
+                    && p.cpu_100ns >= prev.cpu_100ns;
+                if monotonic {
+                    let dt_ms = now.saturating_duration_since(prev.sampled_at).as_millis() as u64;
+                    if (WARM_SAMPLE_MIN_AGE_MS..=WARM_SAMPLE_MAX_AGE_MS).contains(&dt_ms) {
+                        apply_delta(p, prev.io_ops, prev.io_bytes, prev.cpu_100ns, dt_ms);
+                        cache.insert(
+                            key,
+                            IoCpuSample {
+                                sampled_at: now,
+                                io_ops: p.io_ops,
+                                io_bytes: p.io_bytes,
+                                cpu_100ns: p.cpu_100ns,
+                            },
+                        );
+                        continue;
+                    }
+                } else {
+                    if is_eligible_cold_candidate[idx] {
+                        need_cold_resample.push(idx);
+                    }
                     continue;
                 }
             }
@@ -883,8 +1012,16 @@ pub fn parse_mcp_json_str(
     }
 
     // `.claude.json` stores per-project `mcpServers` under `projects["C:\\..."].mcpServers`
+    // Bound total projects & parsed servers to prevent memory amplification (ZMB-P0-8).
+    const MAX_MCP_PROJECTS: usize = 256;
     if let Some(projects) = root.get("projects").and_then(|v| v.as_object()) {
-        for (proj_path, proj_val) in projects {
+        for (proj_path, proj_val) in projects.iter().take(MAX_MCP_PROJECTS) {
+            if out.len() >= 512 {
+                break;
+            }
+            if proj_path.len() > 2048 {
+                continue;
+            }
             if let Some(obj) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
                 extract_mcp_map_entries(obj, host_client, Some(proj_path.as_str()), &mut out);
             }
@@ -900,27 +1037,40 @@ fn extract_mcp_map_entries(
     project_path: Option<&str>,
     out: &mut Vec<McpServerConfigEntry>,
 ) {
+    const MAX_SERVERS_TOTAL: usize = 512;
+    const MAX_ARGS_PER_SERVER: usize = 64;
+    const MAX_STR_LEN: usize = 2048;
+
     for (server_name, cfg) in obj {
+        if out.len() >= MAX_SERVERS_TOTAL {
+            break;
+        }
+        if server_name.len() > 256 {
+            continue;
+        }
         let Some(cfg_obj) = cfg.as_object() else {
             continue;
         };
         let command = cfg_obj
             .get("command")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let args: Vec<String> = cfg_obj
+            .map(|s| redact_cmdline_secrets(s.trim()))
+            .filter(|s| s.len() <= MAX_STR_LEN)
+            .unwrap_or_default();
+        let raw_args: Vec<String> = cfg_obj
             .get("args")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
+                    .take(MAX_ARGS_PER_SERVER)
                     .filter_map(|v| v.as_str())
-                    .map(|s| redact_cmdline_secrets(s.trim()))
-                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_STR_LEN)
                     .collect()
             })
             .unwrap_or_default();
+        // Stateful cross-element redaction so `["--token", "SECRET"]` never leaks into args/match_tokens (ZMB-P1-12)!
+        let args = redact_cmdline_args(&raw_args);
 
         if command.is_empty() && args.is_empty() {
             continue;
@@ -935,7 +1085,9 @@ fn extract_mcp_map_entries(
             command,
             args,
             match_tokens,
-            project_path: project_path.map(ToOwned::to_owned),
+            project_path: project_path
+                .filter(|p| p.len() <= MAX_STR_LEN)
+                .map(ToOwned::to_owned),
         });
     }
 }
@@ -1069,7 +1221,7 @@ fn parse_toml_string_scalar(val: &str) -> String {
 }
 
 fn parse_toml_string_array(val: &str) -> Vec<String> {
-    let mut items = Vec::new();
+    let mut raw_items = Vec::new();
     let inner = val
         .trim()
         .trim_start_matches('[')
@@ -1092,13 +1244,13 @@ fn parse_toml_string_array(val: &str) -> Vec<String> {
                     s.push(c);
                 }
             }
-            let red = redact_cmdline_secrets(s.trim());
-            if !red.is_empty() {
-                items.push(red);
+            let t = s.trim().to_string();
+            if !t.is_empty() {
+                raw_items.push(t);
             }
         }
     }
-    items
+    redact_cmdline_args(&raw_items)
 }
 
 fn is_generic_runner_token(tok_lower: &str) -> bool {
@@ -1160,28 +1312,106 @@ fn is_generic_runner_token(tok_lower: &str) -> bool {
     )
 }
 
+fn is_weak_non_distinctive_arg(lower: &str) -> bool {
+    if lower.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b':') {
+        return true;
+    }
+    matches!(
+        lower,
+        "localhost"
+            | "127.0.0.1"
+            | "0.0.0.0"
+            | "true"
+            | "false"
+            | "debug"
+            | "info"
+            | "warn"
+            | "error"
+            | "json"
+            | "http"
+            | "https"
+            | "sse"
+            | "dev"
+            | "prod"
+            | "test"
+            | "build"
+            | "watch"
+            | "dist"
+            | "src"
+            | "app"
+            | "api"
+            | "web"
+            | "docs"
+            | "mcp"
+            | "agent"
+            | "client"
+    )
+}
+
 fn build_mcp_match_tokens(command: &str, args: &[String]) -> Vec<String> {
     let mut tokens = Vec::new();
     let cmd_norm = command.trim().replace('/', "\\").to_ascii_lowercase();
     let cmd_base = cmd_norm.rsplit('\\').next().unwrap_or(&cmd_norm);
-    if !cmd_base.is_empty() && !is_generic_runner_token(cmd_base) && cmd_base.len() >= 3 {
+    if !cmd_base.is_empty()
+        && !is_generic_runner_token(cmd_base)
+        && !is_weak_non_distinctive_arg(cmd_base)
+        && cmd_base.len() >= 4
+    {
         tokens.push(cmd_base.to_string());
     }
 
+    let mut skip_flag_value = false;
     for arg in args {
         let a = arg.trim().trim_matches(|c| c == '"' || c == '\'');
-        if a.is_empty() || a.starts_with('-') || a.contains("***REDACTED***") {
+        if a.is_empty() || a.contains("***REDACTED***") {
+            skip_flag_value = false;
+            continue;
+        }
+        if a.starts_with('-') {
+            let lower_flag = a.to_ascii_lowercase();
+            skip_flag_value = !lower_flag.contains('=')
+                && matches!(
+                    lower_flag.as_str(),
+                    "-p" | "--port"
+                        | "-h"
+                        | "--host"
+                        | "--bind"
+                        | "--log-level"
+                        | "--transport"
+                        | "--timeout"
+                        | "--env"
+                        | "-e"
+                        | "--cwd"
+                        | "--dir"
+                        | "--mode"
+                );
+            continue;
+        }
+        if skip_flag_value {
+            skip_flag_value = false;
             continue;
         }
         let lower = a.replace('/', "\\").to_ascii_lowercase();
-        if is_generic_runner_token(&lower) || lower.len() < 3 {
+        if is_generic_runner_token(&lower) || is_weak_non_distinctive_arg(&lower) || lower.len() < 4 {
             continue;
         }
-        // Strip trailing `@latest` / `@1.2.3` npm version specifier for robust matching
         let stripped = strip_npm_version_suffix(&lower);
-        if stripped.len() >= 3 && !is_generic_runner_token(stripped) {
+        let distinctive = stripped.starts_with('@')
+            || stripped.contains('\\')
+            || stripped.contains('/')
+            || stripped.ends_with(".js")
+            || stripped.ends_with(".mjs")
+            || stripped.ends_with(".cjs")
+            || stripped.ends_with(".ts")
+            || stripped.ends_with(".py")
+            || stripped.ends_with(".exe")
+            || ((stripped.contains('-') || stripped.contains('_')) && stripped.len() >= 5);
+        if distinctive
+            && stripped.len() >= 4
+            && !is_generic_runner_token(stripped)
+            && !is_weak_non_distinctive_arg(stripped)
+        {
             tokens.push(stripped.to_string());
-            // Also keep normalized forward-slash form for `@scope/pkg` or script paths
             let fwd = stripped.replace('\\', "/");
             if fwd != stripped {
                 tokens.push(fwd);
@@ -1241,8 +1471,12 @@ fn match_known_project_in_cmdline(
 }
 
 fn contains_path_with_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let mut search = haystack;
     while let Some(pos) = search.find(needle) {
+        let left_ok = pos == 0 || !search.as_bytes()[pos - 1].is_ascii_alphanumeric();
         let after_idx = pos + needle.len();
         let after_ok = if after_idx >= search.len() {
             true
@@ -1252,10 +1486,15 @@ fn contains_path_with_boundary(haystack: &str, needle: &str) -> bool {
                 b'\\' | b'/' | b' ' | b'\t' | b'"' | b'\'' | b';' | b',' | b')'
             )
         };
-        if after_ok {
+        if left_ok && after_ok {
             return true;
         }
-        search = &search[pos + 1..];
+        let step = search[pos..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+        search = &search[pos + step..];
     }
     false
 }
@@ -1342,9 +1581,11 @@ fn classify_fingerprint(
 
     // 2. Explicit Tier-A headless MCP / Agent executables
     let is_claude_desktop = exe_lower == "claude.exe"
-        && (exe_path_lower.contains(r"\anthropicclaude\")
+        && (exe_path_lower.is_empty()
+            || exe_path_lower.contains(r"\anthropicclaude\")
             || exe_path_lower.contains(r"\claude\app-")
-            || exe_path_lower.contains(r"\programs\claude\"));
+            || exe_path_lower.contains(r"\programs\claude\")
+            || exe_path_lower.contains(r"\windowsapps\claude"));
 
     if matches!(
         exe_lower,
@@ -1402,7 +1643,8 @@ fn classify_fingerprint(
         "codex-cli",
         "cursor-agent",
         "windsurf-agent",
-        "opencode",
+        "@opencode/",
+        "opencode-ai",
     ];
     if !cmd_fs.is_empty()
         && (TIER_A_MARKERS.iter().any(|m| cmd_fs.contains(m))
@@ -1459,11 +1701,25 @@ fn classify_fingerprint(
     (FingerprintTier::None, attr)
 }
 
-fn is_transient_wrapper_shell(exe_lower: &str) -> bool {
-    matches!(
-        exe_lower,
-        "cmd.exe" | "powershell.exe" | "pwsh.exe" | "bash.exe" | "sh.exe" | "npx.exe" | "uvx.exe"
-    )
+fn is_non_interactive_wrapper_shell(exe_lower: &str, cmdline_lower: Option<&str>) -> bool {
+    if matches!(exe_lower, "npx.exe" | "uvx.exe") {
+        return true;
+    }
+    let Some(cmd) = cmdline_lower else {
+        return false;
+    };
+    let tokens: Vec<&str> = cmd
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+    match exe_lower {
+        "cmd.exe" => tokens.iter().any(|t| *t == "/c") && !tokens.iter().any(|t| *t == "/k"),
+        "powershell.exe" | "pwsh.exe" => tokens
+            .iter()
+            .any(|t| matches!(*t, "-c" | "-command" | "-encodedcommand" | "-enc")),
+        "bash.exe" | "sh.exe" => tokens.iter().any(|t| *t == "-c"),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1539,7 +1795,13 @@ pub fn classify_process_snapshot(
         } else if self_ancestors.contains(&p.pid) {
             Some(ImmunityReason::SelfAncestorChain)
         } else {
-            is_hardcoded_immune_process(p.pid, &exe_lower, &path_lower, cmd_lower.as_deref())
+            is_hardcoded_immune_process_with_self(
+                p.pid,
+                self_pid,
+                &exe_lower,
+                &path_lower,
+                cmd_lower.as_deref(),
+            )
         };
         if immunity.is_some() {
             immune_processes_skipped += 1;
@@ -1610,17 +1872,14 @@ pub fn classify_process_snapshot(
         }
     }
 
-    // For each candidate, find its effective root PID:
-    // - If an ancestor is also a candidate (same broken subtree or MCP wrapper tree), merge upward.
-    // - If a broken-chain non-immune transient wrapper shell (`cmd.exe` / `pwsh.exe`) wraps a
-    //   broken Tier-A candidate and has no live host ancestor, promote that wrapper as subtree root!
+    // For each candidate, find its effective root PID (ZMB-P0-6 hardened):
     let mut root_pids: HashSet<u32> = HashSet::new();
     for &cpid in &candidate_pids {
         let mut best_root = cpid;
         let mut cur = cpid;
         let mut visited = HashSet::new();
         visited.insert(cur);
-        for _ in 0..32 {
+        while visited.len() <= raw_procs.len() {
             let cur_raw = &raw_procs[by_pid[&cur]];
             let Some(&parent_idx) = by_pid.get(&cur_raw.ppid) else {
                 break;
@@ -1641,14 +1900,29 @@ pub fn classify_process_snapshot(
             if parent_a.immunity.is_some() {
                 break;
             }
-            let should_promote_root = candidate_pids.contains(&parent_raw.pid)
-                || (parent_a.chain_broken
-                    && !parent_a.has_live_host_ancestor
-                    && is_transient_wrapper_shell(&parent_a.exe_lower)
-                    && analyzed[&cpid].fingerprint_tier == FingerprintTier::TierA);
-            if should_promote_root {
-                best_root = parent_raw.pid;
+            let all_children_are_candidates = true_children
+                .get(&parent_raw.pid)
+                .is_some_and(|children| {
+                    children.iter().all(|&kid| {
+                        let ka = &analyzed[&kid];
+                        matches!(ka.exe_lower.as_str(), "conhost.exe" | "openconsole.exe")
+                            || candidate_pids.contains(&kid)
+                    })
+                });
+            let parent_cmd_lower = parent_raw.cmdline.as_deref().map(str::to_ascii_lowercase);
+            let is_dedicated_wrapper = parent_a.chain_broken
+                && !parent_a.has_live_host_ancestor
+                && all_children_are_candidates
+                && is_non_interactive_wrapper_shell(&parent_a.exe_lower, parent_cmd_lower.as_deref())
+                && analyzed[&cpid].fingerprint_tier == FingerprintTier::TierA;
+
+            let should_promote_root =
+                (candidate_pids.contains(&parent_raw.pid) && all_children_are_candidates)
+                    || is_dedicated_wrapper;
+            if !should_promote_root {
+                break;
             }
+            best_root = parent_raw.pid;
             cur = parent_raw.pid;
         }
         root_pids.insert(best_root);
@@ -1689,6 +1963,7 @@ pub fn classify_process_snapshot(
         let mut desc_names = Vec::new();
         let mut effective_cmdline_redacted = root_a.cmdline_redacted.clone();
         let mut telemetry_complete = root_raw.io_counters_available && root_raw.dual_sampled;
+        let mut min_tree_uptime_seconds = root_a.uptime_seconds;
 
         for &dpid in &raw_desc_pids {
             let da = &analyzed[&dpid];
@@ -1706,6 +1981,9 @@ pub fn classify_process_snapshot(
             desc_pids.push(dpid);
             desc_names.push(draw.exe_name.clone());
             tree_rss_bytes = tree_rss_bytes.saturating_add(draw.rss_bytes);
+            if da.uptime_seconds < min_tree_uptime_seconds {
+                min_tree_uptime_seconds = da.uptime_seconds;
+            }
 
             if da.immunity.is_some() {
                 tree_has_immune = true;
@@ -1714,7 +1992,7 @@ pub fn classify_process_snapshot(
                 established_tcp_count = established_tcp_count.saturating_add(t.established_count);
                 listening_ports.extend_from_slice(&t.listening_ports);
             }
-            if draw.dual_sampled {
+            if draw.dual_sampled && draw.io_counters_available {
                 tree_delta_io_ops = tree_delta_io_ops.saturating_add(draw.delta_io_ops);
                 tree_delta_io_bytes = tree_delta_io_bytes.saturating_add(draw.delta_io_bytes);
                 if draw.delta_cpu_pct > tree_delta_cpu_pct {
@@ -1726,7 +2004,7 @@ pub fn classify_process_snapshot(
                 {
                     tree_active_io = true;
                 }
-            } else if da.fingerprint_tier == FingerprintTier::TierA && !draw.io_counters_available {
+            } else {
                 telemetry_complete = false;
             }
             if da.fingerprint_tier > best_fp {
@@ -1761,8 +2039,16 @@ pub fn classify_process_snapshot(
         listening_ports.dedup();
         let has_established_tcp = established_tcp_count > 0;
 
+        let is_serve_daemon_mode = effective_cmdline_redacted
+            .split_whitespace()
+            .any(|t| {
+                let low = t.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+                matches!(low.as_str(), "serve" | "server" | "--serve" | "daemon")
+            });
+
         let (tier, reason_code, reason_en, reason_zh, evidence_tags) = evaluate_tier_and_reasons(
             root_a,
+            min_tree_uptime_seconds,
             best_fp,
             &best_attr,
             any_reload_dup,
@@ -1770,6 +2056,7 @@ pub fn classify_process_snapshot(
             has_established_tcp,
             established_tcp_count,
             &listening_ports,
+            is_serve_daemon_mode,
             telemetry_complete,
             tree_active_io,
             tree_delta_io_ops,
@@ -2119,6 +2406,7 @@ fn collect_subtree_descendants(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_tier_and_reasons(
     root_a: &AnalyzedProc,
+    effective_uptime_seconds: u64,
     best_fp: FingerprintTier,
     attr: &AttributionMatch,
     is_reload_dup: bool,
@@ -2126,6 +2414,7 @@ fn evaluate_tier_and_reasons(
     has_established_tcp: bool,
     established_tcp_count: u32,
     listening_ports: &[u16],
+    is_serve_daemon_mode: bool,
     telemetry_complete: bool,
     tree_active_io: bool,
     tree_delta_io_ops: u64,
@@ -2225,8 +2514,8 @@ fn evaluate_tier_and_reasons(
 
         match best_fp {
             FingerprintTier::TierA => {
-                if root_a.uptime_seconds >= L1_MIN_UPTIME_SECS {
-                    tags.push(format!("uptime_s:{}", root_a.uptime_seconds));
+                if effective_uptime_seconds >= L1_MIN_UPTIME_SECS {
+                    tags.push(format!("uptime_s:{}", effective_uptime_seconds));
                     let parent_desc_en = if root_a.parent_state == ParentLinkState::ParentPidRecycled
                     {
                         "original parent exited (PID recycled)"
@@ -2239,54 +2528,70 @@ fn evaluate_tier_and_reasons(
                     } else {
                         "父进程已退出"
                     };
-                    let port_note_en = if listening_ports.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " Reclaims listening port(s) {}.",
-                            listening_ports
-                                .iter()
-                                .map(|p| format!(":{p}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    let port_note_zh = if listening_ports.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "清理后可释放监听端口 {}。",
-                            listening_ports
-                                .iter()
-                                .map(|p| format!(":{p}"))
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        )
-                    };
-                    let mins = root_a.uptime_seconds / 60;
+                    let mins = effective_uptime_seconds / 60;
+
+                    if !listening_ports.is_empty() || is_serve_daemon_mode {
+                        let port_note_en = if listening_ports.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " Holding listening port(s) {}.",
+                                listening_ports
+                                    .iter()
+                                    .map(|p| format!(":{p}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        let port_note_zh = if listening_ports.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "占用监听端口 {}。",
+                                listening_ports
+                                    .iter()
+                                    .map(|p| format!(":{p}"))
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            )
+                        };
+                        tags.push("listening_or_serve_demoted_l2".to_string());
+                        return (
+                            ZombieTier::NeedsReview,
+                            "l2_listening_or_serve_mcp".to_string(),
+                            format!(
+                                "Needs review (listening/serve daemon): {parent_desc_en}, running {mins}m with 0 I/O.{port_note_en} Review manually before terminating."
+                            ),
+                            format!(
+                                "建议复核（监听/常驻服务模式）：{parent_desc_zh}、已运行 {mins} 分钟且双采样 0 I/O。{port_note_zh}请人工确认非活跃服务后再清理（默认不勾选）。"
+                            ),
+                            tags,
+                        );
+                    }
+
                     return (
                         ZombieTier::ConfirmedZombie,
                         "l1_confirmed_zombie_mcp".to_string(),
                         format!(
-                            "Confirmed zombie MCP/Agent: {parent_desc_en}, no live IDE/terminal ancestor, no visible window, no ESTABLISHED TCP, running {mins}m with 0 I/O.{port_note_en}"
+                            "Confirmed zombie MCP/Agent: {parent_desc_en}, no live IDE/terminal ancestor, no visible window, no ESTABLISHED TCP, running {mins}m with 0 I/O."
                         ),
                         format!(
-                            "确认僵尸 MCP/Agent：{parent_desc_zh}、祖先链无活跃 IDE/终端、无可见窗口、无活跃 TCP 连接、已运行 {mins} 分钟且双采样 0 I/O。{port_note_zh}"
+                            "确认僵尸 MCP/Agent：{parent_desc_zh}、祖先链无活跃 IDE/终端、无可见窗口、无活跃 TCP 连接、已运行 {mins} 分钟且双采样 0 I/O。"
                         ),
                         tags,
                     );
                 } else {
-                    tags.push(format!("warmup_grace_s:{}", root_a.uptime_seconds));
+                    tags.push(format!("warmup_grace_s:{}", effective_uptime_seconds));
                     return (
                         ZombieTier::ObserveOnly,
                         "observe_warmup_grace".to_string(),
                         format!(
-                            "Observe only: orphaned MCP/Agent is within 5-minute cold-start grace period (uptime {}s).",
-                            root_a.uptime_seconds
+                            "Observe only: orphaned MCP/Agent (or descendant) is within 5-minute cold-start grace period (uptime {}s).",
+                            effective_uptime_seconds
                         ),
                         format!(
-                            "仅观察：孤立 MCP/Agent 运行未满 5 分钟冷启动宽限期（当前 {} 秒），暂不纳入清理。",
-                            root_a.uptime_seconds
+                            "仅观察：孤立 MCP/Agent（或子进程）运行未满 5 分钟冷启动宽限期（当前 {} 秒），暂不纳入清理。",
+                            effective_uptime_seconds
                         ),
                         tags,
                     );

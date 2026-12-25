@@ -27,17 +27,19 @@
 //!      safe compaction scripts (NEVER emits `--allow-unsafe`).
 
 use crate::error::{AtlasError, Result};
+use crate::maintenance::whitelist::is_wsl_unc_lexical;
 use crate::model::{FileIdentity, LocationState};
 use crate::platform::path::{normalize_native_path, to_win32_wide_path};
 use crate::platform::{
     enumerate_dir, fast_dir_stats_with_workers, fast_list_children, move_to_recycle_bin,
-    probe_location, stat_file_for_sizing,
+    probe_location, read_file_standard_info, stat_file_for_sizing,
 };
 use crate::sniff::sqlite_ro::{ensure_sqlite_and_sidecars_not_cloud_offline, read_live_sqlite};
 use crate::state::db::now_unix_s;
 use crate::warmup_cache::norm_cache_path_key;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::fs::File;
@@ -52,14 +54,17 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, INVALID_HANDLE_VA
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, GetDiskFreeSpaceExW, OPEN_EXISTING,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_MODE, GetDiskFreeSpaceExW,
+    GetVolumePathNameW, OPEN_EXISTING, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
 };
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 #[cfg(windows)]
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 #[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
@@ -339,7 +344,10 @@ fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Non-destructive check whether the matching IDE for a `state.vscdb` path is running or holds a lock.
 /// Strictly read-only: NEVER kills or signals any editor process.
 pub fn is_vscdb_editor_running(db_path: &Path) -> bool {
-    !running_ide_processes_matching(db_path).is_empty() || is_file_currently_locked(db_path)
+    running_ide_processes_matching(db_path)
+        .map(|v| !v.is_empty())
+        .unwrap_or(true)
+        || is_file_currently_locked(db_path)
 }
 
 /// Non-destructive check whether a `.vhdx` virtual disk currently has an exclusive host handle open
@@ -400,64 +408,97 @@ pub struct OllamaAudit {
 }
 
 /// Resolve Ollama models root: `OLLAMA_MODELS` (env/registry) -> `%USERPROFILE%\.ollama\models`.
+/// Strictly rejects WSL UNC paths lexically BEFORE any filesystem probe (zero WSL wakeup).
 pub fn discover_ollama_models_root() -> Option<(PathBuf, String)> {
     if let Some((p, src)) = read_windows_env_var_with_registry_fallback("OLLAMA_MODELS") {
-        if p.is_dir() {
+        if !is_wsl_unc_lexical(&p.to_string_lossy()) && p.is_dir() {
             return Some((p, format!("OLLAMA_MODELS ({src})")));
         }
     }
     if let Some(home) = env_non_empty("USERPROFILE") {
         let def = home.join(".ollama").join("models");
-        if def.is_dir() {
+        if !is_wsl_unc_lexical(&def.to_string_lossy()) && def.is_dir() {
             return Some((def, "default (~/.ollama/models)".to_string()));
         }
     }
     None
 }
 
+/// Strictly require an exact 64-character lowercase/uppercase SHA-256 hex digest (`sha256:<64hex>` or `sha256-<64hex>`).
 fn normalize_oci_digest_to_blob_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     let hex = trimmed
         .strip_prefix("sha256:")
         .or_else(|| trimmed.strip_prefix("sha256-"))?;
-    if hex.len() < 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(format!("sha256-{hex}"))
 }
 
+/// Strictly match an Ollama regular blob filename: `^sha256-[0-9a-f]{64}$`.
+fn is_strict_ollama_blob_name(lower: &str) -> bool {
+    lower
+        .strip_prefix("sha256-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Strictly match an Ollama partial download filename:
+/// `^sha256-[0-9a-f]{64}-partial(-[0-9]+)?$` and return the base digest key `sha256-<64hex>`.
+fn parse_strict_ollama_partial_digest(lower: &str) -> Option<&str> {
+    let rest = lower.strip_prefix("sha256-")?;
+    if rest.len() < 64 + "-partial".len() {
+        return None;
+    }
+    let hex = rest.get(..64)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let suffix = rest.get(64..)?;
+    if suffix == "-partial" {
+        return Some(&lower[..7 + 64]);
+    }
+    if let Some(shard) = suffix.strip_prefix("-partial-") {
+        if !shard.is_empty() && shard.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(&lower[..7 + 64]);
+        }
+    }
+    None
+}
+
+/// Strict Fail-Closed Ollama manifest digest extractor:
+/// - Validates `schemaVersion == 2`
+/// - Rejects wrong types for `config` / `layers` (never silently skips malformed fields!)
+/// - Rejects nested OCI index `manifests[]` (fail-closed until recursive sub-manifest blob resolution is proven)
+/// - Requires exact 64-hex SHA-256 digests on every referenced config & layer.
 fn extract_manifest_digests(val: &serde_json::Value) -> Option<Vec<String>> {
     let obj = val.as_object()?;
+
+    // Schema version MUST be 2 (unknown future schema -> fail closed).
+    let schema_ver = obj.get("schemaVersion").and_then(|v| v.as_u64())?;
+    if schema_ver != 2 {
+        return None;
+    }
+
+    // Nested OCI manifest lists / image indices require recursive blob manifest parsing -> fail closed!
+    if obj.contains_key("manifests") {
+        return None;
+    }
+
     let mut digests = Vec::new();
 
-    if let Some(cfg_digest) = obj
-        .get("config")
-        .and_then(|c| c.get("digest"))
-        .and_then(|d| d.as_str())
-    {
-        if let Some(norm) = normalize_oci_digest_to_blob_name(cfg_digest) {
-            digests.push(norm);
-        } else {
-            return None; // Invalid digest format -> fail closed
-        }
+    if let Some(cfg) = obj.get("config") {
+        let cfg_obj = cfg.as_object()?;
+        let cfg_digest = cfg_obj.get("digest").and_then(|d| d.as_str())?;
+        let norm = normalize_oci_digest_to_blob_name(cfg_digest)?;
+        digests.push(norm);
     }
 
-    if let Some(layers) = obj.get("layers").and_then(|l| l.as_array()) {
+    if let Some(layers_val) = obj.get("layers") {
+        let layers = layers_val.as_array()?;
         for layer in layers {
-            let Some(d) = layer.get("digest").and_then(|x| x.as_str()) else {
-                return None; // Malformed layer entry -> fail closed
-            };
-            let norm = normalize_oci_digest_to_blob_name(d)?;
-            digests.push(norm);
-        }
-    }
-
-    // Also handle OCI Image Index (`manifests: [{ digest: ... }]`) if ever present.
-    if let Some(sub_manifests) = obj.get("manifests").and_then(|m| m.as_array()) {
-        for m in sub_manifests {
-            let Some(d) = m.get("digest").and_then(|x| x.as_str()) else {
-                return None;
-            };
+            let layer_obj = layer.as_object()?;
+            let d = layer_obj.get("digest").and_then(|x| x.as_str())?;
             let norm = normalize_oci_digest_to_blob_name(d)?;
             digests.push(norm);
         }
@@ -512,6 +553,7 @@ pub fn scan_ollama_root(
     let root_owned = norm_fs_path(root);
     let root = root_owned.as_path();
     let manifests_dir = root.join("manifests");
+    let manifests_v2_dir = root.join("manifests-v2");
     let blobs_dir = root.join("blobs");
 
     let mut dag_complete = true;
@@ -520,16 +562,31 @@ pub fn scan_ollama_root(
     let mut parsed_manifests: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
     let mut blob_refcount: HashMap<String, usize> = HashMap::new();
 
-    // Step 1: Traverse `manifests/` recursively with cloud/reparse gates.
+    // Fail-Closed check for newer Ollama `manifests-v2` layout (AIS-P0-7):
+    // If `manifests-v2` exists (or its state is not definitively Missing), refuse orphan classification!
+    let v2_probe = probe_location(&manifests_v2_dir, false);
+    if v2_probe.state != LocationState::Missing {
+        dag_complete = false;
+        warnings.push(BilingualWarning::new(
+            "ollama_manifests_v2_fail_closed",
+            "Detected Ollama manifests-v2 storage layout; automatic orphan blob detection is disabled (Fail-Closed) to protect active v2 models.",
+            "检测到 Ollama manifests-v2 存储布局，已触发 Fail-Closed 保护并禁止自动标记孤儿 blob，防止误伤活跃 v2 模型。",
+        ));
+    }
+
+    // Step 1: Traverse `manifests/` recursively with cloud/reparse gates + bounded entry/size budget.
+    const MAX_MANIFEST_FILES: usize = 8_192;
+    const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+    let mut manifest_entries_seen = 0usize;
     let manifests_probe = probe_location(&manifests_dir, false);
     if manifests_probe.state == LocationState::Present
         && manifests_probe.is_dir
         && !manifests_probe.is_cloud_placeholder
         && !manifests_probe.is_reparse_point
     {
-        let mut stack = vec![manifests_dir.clone()];
-        while let Some(dir) = stack.pop() {
-            if cancel.is_cancelled() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(manifests_dir.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if cancel.is_cancelled() || depth > 12 || manifest_entries_seen >= MAX_MANIFEST_FILES {
                 dag_complete = false;
                 break;
             }
@@ -539,6 +596,11 @@ pub fn scan_ollama_root(
                 continue;
             };
             for ch in children {
+                manifest_entries_seen += 1;
+                if manifest_entries_seen > MAX_MANIFEST_FILES {
+                    dag_complete = false;
+                    break;
+                }
                 let child_path = dir.join(&ch.name);
                 if ch.is_cloud_placeholder || ch.is_reparse_point {
                     dag_complete = false;
@@ -546,7 +608,12 @@ pub fn scan_ollama_root(
                     continue;
                 }
                 if ch.is_dir {
-                    stack.push(child_path);
+                    stack.push((child_path, depth + 1));
+                    continue;
+                }
+                if ch.logical_size > MAX_MANIFEST_BYTES {
+                    dag_complete = false;
+                    corrupt_manifests.push(child_path.to_string_lossy().into_owned());
                     continue;
                 }
                 match std::fs::read(&child_path) {
@@ -601,67 +668,99 @@ pub fn scan_ollama_root(
         ));
     }
 
-    // Step 2: Inspect `blobs/` entries.
+    // Step 2: Inspect `blobs/` entries with strict 64-hex matching + digest-grouped partial lock check.
     let mut blob_sizes: HashMap<String, (PathBuf, u64)> = HashMap::new();
-    let mut partial_blobs: Vec<OllamaBlobInfo> = Vec::new();
+    let mut raw_partials: Vec<(String, OllamaBlobInfo)> = Vec::new();
+    let mut locked_partial_digests: HashSet<String> = HashSet::new();
     let mut orphan_blobs: Vec<OllamaBlobInfo> = Vec::new();
     let mut total_bytes = 0u64;
     let mut partial_bytes = 0u64;
     let mut orphan_bytes = 0u64;
 
-    if let Some(entries) = fast_list_children(&blobs_dir) {
-        for ent in entries {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if ent.is_dir || ent.is_reparse_point || ent.is_cloud_placeholder {
-                continue;
-            }
-            let full_path = blobs_dir.join(&ent.name);
-            let bytes = ent.allocated_size.max(ent.logical_size);
-            total_bytes = total_bytes.saturating_add(bytes);
-            let lower = ent.name.to_ascii_lowercase();
-
-            if lower.contains("-partial") {
-                let locked = is_file_currently_locked(&full_path);
-                let tier = if locked { "advisory" } else { "safe" };
-                if !locked {
-                    partial_bytes = partial_bytes.saturating_add(bytes);
-                } else {
-                    warnings.push(BilingualWarning::new(
-                        "ollama_partial_locked",
-                        format!("Partial blob '{}' is currently locked by an active pull and excluded from cleanup.", ent.name),
-                        format!("分片文件「{}」正被活跃下载占用，已自动跳过清理。", ent.name),
-                    ));
+    let blobs_probe = probe_location(&blobs_dir, false);
+    if blobs_probe.state == LocationState::Present
+        && blobs_probe.is_dir
+        && !blobs_probe.is_reparse_point
+        && !blobs_probe.is_cloud_placeholder
+    {
+        if let Some(entries) = fast_list_children(&blobs_dir) {
+            for ent in entries {
+                if cancel.is_cancelled() {
+                    break;
                 }
-                partial_blobs.push(OllamaBlobInfo {
-                    name: ent.name,
-                    path: full_path.to_string_lossy().into_owned(),
-                    bytes,
-                    is_locked: locked,
-                    tier: tier.to_string(),
-                });
-                continue;
-            }
+                if ent.is_dir || ent.is_reparse_point || ent.is_cloud_placeholder {
+                    continue;
+                }
+                let full_path = blobs_dir.join(&ent.name);
+                let bytes = if ent.allocated_size > 0 {
+                    ent.allocated_size
+                } else {
+                    ent.logical_size
+                };
+                total_bytes = total_bytes.saturating_add(bytes);
+                let lower = ent.name.to_ascii_lowercase();
 
-            if lower.starts_with("sha256-") {
-                blob_sizes.insert(lower.clone(), (full_path.clone(), bytes));
-                // FAIL-CLOSED: NEVER mark orphan blobs unless `dag_complete == true`!
-                if dag_complete && !blob_refcount.contains_key(&lower) {
+                if let Some(digest_key) = parse_strict_ollama_partial_digest(&lower) {
                     let locked = is_file_currently_locked(&full_path);
-                    if !locked {
-                        orphan_bytes = orphan_bytes.saturating_add(bytes);
+                    if locked {
+                        locked_partial_digests.insert(digest_key.to_string());
                     }
-                    orphan_blobs.push(OllamaBlobInfo {
-                        name: ent.name,
-                        path: full_path.to_string_lossy().into_owned(),
-                        bytes,
-                        is_locked: locked,
-                        tier: if locked { "advisory" } else { "safe" }.to_string(),
-                    });
+                    raw_partials.push((
+                        digest_key.to_string(),
+                        OllamaBlobInfo {
+                            name: ent.name,
+                            path: full_path.to_string_lossy().into_owned(),
+                            bytes,
+                            is_locked: locked,
+                            tier: if locked { "advisory" } else { "safe" }.to_string(),
+                        },
+                    ));
+                    continue;
+                }
+
+                if is_strict_ollama_blob_name(&lower) {
+                    blob_sizes.insert(lower.clone(), (full_path.clone(), bytes));
+                    // FAIL-CLOSED: NEVER mark orphan blobs unless `dag_complete == true`!
+                    if dag_complete && !blob_refcount.contains_key(&lower) {
+                        let locked = is_file_currently_locked(&full_path);
+                        if !locked {
+                            orphan_bytes = orphan_bytes.saturating_add(bytes);
+                        }
+                        orphan_blobs.push(OllamaBlobInfo {
+                            name: ent.name,
+                            path: full_path.to_string_lossy().into_owned(),
+                            bytes,
+                            is_locked: locked,
+                            tier: if locked { "advisory" } else { "safe" }.to_string(),
+                        });
+                    }
                 }
             }
         }
+    }
+
+    // Group-level partial lock protection (AIS-P0-12): if ANY shard for a digest is locked by
+    // an active pull, protect ALL shards of that digest from cleanup!
+    let mut partial_blobs: Vec<OllamaBlobInfo> = Vec::with_capacity(raw_partials.len());
+    for (digest_key, mut info) in raw_partials {
+        if locked_partial_digests.contains(&digest_key) {
+            info.is_locked = true;
+            info.tier = "advisory".to_string();
+            warnings.push(BilingualWarning::new(
+                "ollama_partial_locked",
+                format!(
+                    "Partial blob '{}' belongs to an actively locked download group and is excluded from cleanup.",
+                    info.name
+                ),
+                format!(
+                    "分片文件「{}」所属下载组正被活跃下载占用，已自动跳过清理。",
+                    info.name
+                ),
+            ));
+        } else {
+            partial_bytes = partial_bytes.saturating_add(info.bytes);
+        }
+        partial_blobs.push(info);
     }
 
     // Step 3: Per-model exclusive vs shared layer distribution (Review / Read-Only).
@@ -936,71 +1035,93 @@ pub fn scan_huggingface(
                 // Map blobs by Win32 FileIdentity and by file size for fast 2x physical copy detection.
                 let mut blob_ids: HashSet<FileIdentity> = HashSet::new();
                 let mut blobs_by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+                let mut blob_hdr_cache: HashMap<PathBuf, Option<[u8; 64]>> = HashMap::new();
 
-                if let Ok(blob_entries) = enumerate_dir(&blobs_dir) {
-                    for bent in blob_entries {
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        if bent.is_dir || bent.is_cloud_placeholder || bent.is_reparse_point {
-                            continue;
-                        }
-                        let bname = bent.name.to_string_lossy();
-                        let bpath = blobs_dir.join(&bent.name);
+                // Verify `blobs` itself is a local non-reparse directory BEFORE enumerating (AIS-P0-13)!
+                let blobs_probe = probe_location(&blobs_dir, false);
+                if blobs_probe.state == LocationState::Present
+                    && blobs_probe.is_dir
+                    && !blobs_probe.is_reparse_point
+                    && !blobs_probe.is_cloud_placeholder
+                {
+                    if let Ok(blob_entries) = enumerate_dir(&blobs_dir) {
+                        for bent in blob_entries {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if bent.is_dir || bent.is_cloud_placeholder || bent.is_reparse_point {
+                                continue;
+                            }
+                            let bname = bent.name.to_string_lossy();
+                            let bpath = blobs_dir.join(&bent.name);
 
-                        if bname.to_ascii_lowercase().ends_with(".incomplete") {
-                            let bsize = bent.file_size;
-                            repo_total = repo_total.saturating_add(bsize);
-                            let locked = is_file_currently_locked(&bpath);
-                            if !locked {
-                                repo_incomplete = repo_incomplete.saturating_add(bsize);
-                                incomplete_bytes = incomplete_bytes.saturating_add(bsize);
+                            if bname.to_ascii_lowercase().ends_with(".incomplete") {
+                                let bsize = bent.file_size;
+                                repo_total = repo_total.saturating_add(bsize);
+                                let locked = is_file_currently_locked(&bpath);
+                                if !locked {
+                                    repo_incomplete = repo_incomplete.saturating_add(bsize);
+                                    incomplete_bytes = incomplete_bytes.saturating_add(bsize);
+                                }
+                                incomplete_files.push(HfIncompleteFile {
+                                    path: bpath.to_string_lossy().into_owned(),
+                                    bytes: bsize,
+                                    is_locked: locked,
+                                });
+                                continue;
                             }
-                            incomplete_files.push(HfIncompleteFile {
-                                path: bpath.to_string_lossy().into_owned(),
-                                bytes: bsize,
-                                is_locked: locked,
-                            });
-                            continue;
-                        }
 
-                        if let Some(st) =
-                            stat_file_for_sizing(&bpath, bent.attrs, bent.reparse_tag)
-                        {
-                            let bsize = st.physical_bytes.max(st.end_of_file);
-                            repo_total = repo_total.saturating_add(bsize);
-                            if let Some(fid) = st.identity {
-                                blob_ids.insert(fid);
+                            if let Some(st) =
+                                stat_file_for_sizing(&bpath, bent.attrs, bent.reparse_tag)
+                            {
+                                let bsize = if st.physical_bytes > 0 {
+                                    st.physical_bytes
+                                } else {
+                                    st.end_of_file
+                                };
+                                repo_total = repo_total.saturating_add(bsize);
+                                if let Some(fid) = st.identity {
+                                    blob_ids.insert(fid);
+                                }
+                                if st.end_of_file > 0 {
+                                    blobs_by_size
+                                        .entry(st.end_of_file)
+                                        .or_default()
+                                        .push(bpath);
+                                }
+                            } else {
+                                repo_total = repo_total.saturating_add(bent.file_size);
                             }
-                            if st.end_of_file > 0 {
-                                blobs_by_size
-                                    .entry(st.end_of_file)
-                                    .or_default()
-                                    .push(bpath);
-                            }
-                        } else {
-                            repo_total = repo_total.saturating_add(bent.file_size);
                         }
                     }
                 }
 
                 // Walk `snapshots/` to detect symlink health vs Windows 2x physical copy degradation.
-                // Also track `(rel_file_name, size, header)` across multiple snapshots in case HF copied
-                // directly across revisions without populating `blobs/`.
+                // Verify `snapshots` itself is a local non-reparse directory BEFORE enumerating (AIS-P0-13)!
                 let mut seen_snapshot_ids: HashSet<FileIdentity> = HashSet::new();
-                let mut seen_snapshot_fingerprints: HashSet<(String, u64, Option<[u8; 64]>)> =
+                let mut seen_snapshot_fingerprints: HashSet<(String, u64, [u8; 64])> =
                     HashSet::new();
 
-                if snapshots_dir.is_dir() {
-                    let mut stack = vec![snapshots_dir.clone()];
-                    while let Some(dir) = stack.pop() {
-                        if cancel.is_cancelled() {
+                let snapshots_probe = probe_location(&snapshots_dir, false);
+                if snapshots_probe.state == LocationState::Present
+                    && snapshots_probe.is_dir
+                    && !snapshots_probe.is_reparse_point
+                    && !snapshots_probe.is_cloud_placeholder
+                {
+                    let mut stack: Vec<(PathBuf, usize)> = vec![(snapshots_dir.clone(), 0)];
+                    let mut snap_entries_seen = 0usize;
+                    while let Some((dir, depth)) = stack.pop() {
+                        if cancel.is_cancelled() || depth > 16 || snap_entries_seen >= AUX_SCAN_MAX_ENTRIES {
                             break;
                         }
                         let Ok(ents) = enumerate_dir(&dir) else {
                             continue;
                         };
                         for ent in ents {
+                            snap_entries_seen += 1;
+                            if snap_entries_seen > AUX_SCAN_MAX_ENTRIES {
+                                break;
+                            }
                             if ent.is_cloud_placeholder {
                                 continue;
                             }
@@ -1012,14 +1133,18 @@ pub fn scan_huggingface(
                                 continue;
                             }
                             if ent.is_dir {
-                                stack.push(p);
+                                stack.push((p, depth + 1));
                                 continue;
                             }
 
                             if let Some(st) =
                                 stat_file_for_sizing(&p, ent.attrs, ent.reparse_tag)
                             {
-                                let phys = st.physical_bytes.max(st.end_of_file);
+                                let phys = if st.physical_bytes > 0 {
+                                    st.physical_bytes
+                                } else {
+                                    st.end_of_file
+                                };
                                 // Hardlink sharing identity with a blob or earlier snapshot -> 0 extra space!
                                 if let Some(fid) = st.identity {
                                     if blob_ids.contains(&fid) || !seen_snapshot_ids.insert(fid) {
@@ -1028,32 +1153,33 @@ pub fn scan_huggingface(
                                 }
                                 repo_total = repo_total.saturating_add(phys);
 
-                                // Detect Windows Developer Mode OFF degradation:
-                                // Non-symlink regular file with `NumberOfLinks == 1` and distinct Win32 FileId
-                                // matching an existing blob (same size + header sample) OR duplicating an
-                                // earlier snapshot revision of the same filename & content!
+                                // Detect Windows Developer Mode OFF degradation with cached header reads
+                                // and strict non-None header requirement (AIS-P1-18).
                                 if st.number_of_links <= 1 && st.end_of_file > 0 {
-                                    let snap_hdr = read_header_sample(&p);
-                                    let matches_blob = blobs_by_size
-                                        .get(&st.end_of_file)
-                                        .is_some_and(|cands| {
-                                            cands.iter().any(|bp| {
-                                                let bhdr = read_header_sample(bp);
-                                                bhdr.is_some() && bhdr == snap_hdr
-                                            })
-                                        });
+                                    if let Some(snap_hdr) = read_header_sample(&p) {
+                                        let matches_blob = blobs_by_size
+                                            .get(&st.end_of_file)
+                                            .is_some_and(|cands| {
+                                                cands.iter().any(|bp| {
+                                                    let bhdr = *blob_hdr_cache
+                                                        .entry(bp.clone())
+                                                        .or_insert_with(|| read_header_sample(bp));
+                                                    bhdr == Some(snap_hdr)
+                                                })
+                                            });
 
-                                    let fp_key = (
-                                        ent.name.to_string_lossy().to_ascii_lowercase(),
-                                        st.end_of_file,
-                                        snap_hdr,
-                                    );
-                                    let matches_other_snapshot =
-                                        !seen_snapshot_fingerprints.insert(fp_key);
+                                        let fp_key = (
+                                            ent.name.to_string_lossy().to_ascii_lowercase(),
+                                            st.end_of_file,
+                                            snap_hdr,
+                                        );
+                                        let matches_other_snapshot =
+                                            !seen_snapshot_fingerprints.insert(fp_key);
 
-                                    if matches_blob || matches_other_snapshot {
-                                        repo_bloat = repo_bloat.saturating_add(phys);
-                                        degraded_copy_files += 1;
+                                        if matches_blob || matches_other_snapshot {
+                                            repo_bloat = repo_bloat.saturating_add(phys);
+                                            degraded_copy_files += 1;
+                                        }
                                     }
                                 }
                             }
@@ -1986,7 +2112,7 @@ pub fn inspect_state_vscdb_readonly(
 
         let tables: HashSet<String> = {
             let mut stmt = conn.prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.flatten().collect()
@@ -1995,12 +2121,15 @@ pub fn inspect_state_vscdb_readonly(
         // Guard huge 50GB+ DB scans with a bounded interrupt watchdog using rusqlite's built-in InterruptHandle.
         let interrupt_handle = conn.get_interrupt_handle();
         let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_c = std::sync::Arc::clone(&done_flag);
+        let timed_out_c = std::sync::Arc::clone(&timed_out_flag);
         let cancel_c = cancel.clone();
         let watchdog = std::thread::spawn(move || {
             let deadline = Instant::now() + KV_SCAN_BUDGET;
             while !done_c.load(std::sync::atomic::Ordering::Relaxed) {
                 if cancel_c.is_cancelled() || Instant::now() >= deadline {
+                    timed_out_c.store(true, std::sync::atomic::Ordering::Relaxed);
                     interrupt_handle.interrupt();
                     break;
                 }
@@ -2039,6 +2168,10 @@ pub fn inspect_state_vscdb_readonly(
         }
 
         for (tbl, sql) in kv_queries {
+            if timed_out_flag.load(std::sync::atomic::Ordering::Relaxed) || cancel.is_cancelled() {
+                kv_stats_partial = true;
+                break;
+            }
             match conn.prepare(sql) {
                 Ok(mut stmt) => match stmt.query_map([], |r| {
                     Ok(VscdbKvPrefixStat {
@@ -2238,7 +2371,12 @@ mod restart_manager {
         static APIS: OnceLock<Option<RmApis>> = OnceLock::new();
         APIS.get_or_init(|| unsafe {
             let dll_w = to_wide_nul("rstrtmgr.dll");
-            let hmod = LoadLibraryW(PCWSTR(dll_w.as_ptr())).ok()?;
+            let hmod = LoadLibraryExW(
+                PCWSTR(dll_w.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .ok()?;
             let start = GetProcAddress(hmod, PCSTR(b"RmStartSession\0".as_ptr()))?;
             let register = GetProcAddress(hmod, PCSTR(b"RmRegisterResources\0".as_ptr()))?;
             let get_list = GetProcAddress(hmod, PCSTR(b"RmGetList\0".as_ptr()))?;
@@ -2314,36 +2452,37 @@ mod restart_manager {
         let mut needed = 0u32;
         let mut count = 0u32;
         let mut reboot_reasons = 0u32;
-        let list_rc = unsafe {
-            (apis.get_list)(
-                session_handle,
-                &mut needed,
-                &mut count,
-                std::ptr::null_mut(),
-                &mut reboot_reasons,
-            )
-        };
-        if list_rc == 0 && needed == 0 {
-            return Ok(Vec::new());
-        }
-        if list_rc != ERROR_MORE_DATA.0 && list_rc != 0 {
+        let mut infos: Vec<RmProcessInfo> = Vec::new();
+        let mut succeeded = false;
+        for _attempt in 0..4 {
+            let ptr = if infos.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                infos.as_mut_ptr()
+            };
+            count = infos.len() as u32;
+            let list_rc = unsafe {
+                (apis.get_list)(
+                    session_handle,
+                    &mut needed,
+                    &mut count,
+                    ptr,
+                    &mut reboot_reasons,
+                )
+            };
+            if list_rc == 0 {
+                succeeded = true;
+                break;
+            }
+            if list_rc == ERROR_MORE_DATA.0 {
+                let next_cap = (needed as usize).saturating_add(8).min(4096);
+                infos = vec![RmProcessInfo::default(); next_cap];
+                continue;
+            }
             return Err(format!("RmGetList failed with error {list_rc}"));
         }
-
-        let cap = (needed as usize).saturating_add(4);
-        let mut infos = vec![RmProcessInfo::default(); cap];
-        count = cap as u32;
-        let list_rc2 = unsafe {
-            (apis.get_list)(
-                session_handle,
-                &mut needed,
-                &mut count,
-                infos.as_mut_ptr(),
-                &mut reboot_reasons,
-            )
-        };
-        if list_rc2 != 0 && list_rc2 != ERROR_MORE_DATA.0 {
-            return Err(format!("RmGetList(2) failed with error {list_rc2}"));
+        if !succeeded {
+            return Err("RmGetList exceeded ERROR_MORE_DATA retries".to_string());
         }
 
         let mut holders = Vec::new();
@@ -2365,7 +2504,7 @@ mod restart_manager {
 }
 
 #[cfg(windows)]
-fn running_ide_processes_matching(db_path: &Path) -> Vec<String> {
+fn running_ide_processes_matching(db_path: &Path) -> std::result::Result<Vec<String>, String> {
     let norm = norm_cache_path_key(&db_path.to_string_lossy());
     let target_exe: Option<&str> = if norm.contains(r"\cursor\user\") {
         Some("cursor.exe")
@@ -2379,13 +2518,13 @@ fn running_ide_processes_matching(db_path: &Path) -> Vec<String> {
         None
     };
     let Some(expected_exe) = target_exe else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let mut matches = Vec::new();
     let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
         Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE => h,
-        _ => return matches,
+        _ => return Err("CreateToolhelp32Snapshot failed (fail-closed)".to_string()),
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
@@ -2410,20 +2549,22 @@ fn running_ide_processes_matching(db_path: &Path) -> Vec<String> {
     unsafe {
         let _ = CloseHandle(snap);
     }
-    matches
+    Ok(matches)
 }
 
 #[cfg(not(windows))]
-fn running_ide_processes_matching(_db_path: &Path) -> Vec<String> {
-    Vec::new()
+fn running_ide_processes_matching(_db_path: &Path) -> std::result::Result<Vec<String>, String> {
+    Ok(Vec::new())
 }
 
-/// Gate 2 combined check: Restart Manager + IDE process check (if inside IDE User dir) + Win32 exclusive open probe.
+/// Gate 2 combined check (Fail-Closed): Restart Manager + IDE process check + Win32 exclusive open probe
+/// across `state.vscdb`, `-wal`, `-shm`, and `-journal`.
 fn check_vscdb_zero_locks(db_path: &Path) -> Vec<String> {
     let mut files_to_check = vec![db_path.to_path_buf()];
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sc = append_os_suffix(db_path, suffix);
-        if sc.exists() {
+        let sp = probe_location(&sc, false);
+        if sp.state != LocationState::Missing {
             files_to_check.push(sc);
         }
     }
@@ -2432,16 +2573,22 @@ fn check_vscdb_zero_locks(db_path: &Path) -> Vec<String> {
 
     #[cfg(windows)]
     {
-        if let Ok(rm_holders) = restart_manager::find_locking_processes(&files_to_check) {
-            blockers.extend(rm_holders);
+        match restart_manager::find_locking_processes(&files_to_check) {
+            Ok(rm_holders) => blockers.extend(rm_holders),
+            Err(e) => blockers.push(format!("RestartManager check inconclusive: {e}")),
         }
     }
 
-    // Check matching IDE process only when db_path lives under a known IDE User directory.
-    for p in running_ide_processes_matching(db_path) {
-        if !blockers.contains(&p) {
-            blockers.push(p);
+    // Check matching IDE process only when db_path lives under a known IDE User directory (fail-closed!).
+    match running_ide_processes_matching(db_path) {
+        Ok(procs) => {
+            for p in procs {
+                if !blockers.contains(&p) {
+                    blockers.push(p);
+                }
+            }
         }
+        Err(e) => blockers.push(format!("IDE process check inconclusive: {e}")),
     }
 
     // Defense-in-depth exclusive RW handle probe (catches any in-process or non-RM open handle!).
@@ -2512,21 +2659,103 @@ fn get_available_disk_bytes(_dir: &Path) -> Result<u64> {
     Ok(u64::MAX)
 }
 
-fn drive_prefix_upper(path: &Path) -> Option<String> {
-    let s = path.to_string_lossy().replace('/', "\\");
-    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let bytes = clean.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        Some(clean[..2].to_ascii_uppercase())
-    } else {
-        None
+#[cfg(windows)]
+fn resolve_volume_mount_root(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let wide = to_wide_nul(clean);
+    let mut out = vec![0u16; 512];
+    if unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut out) }.is_ok() {
+        let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+        let s = String::from_utf16_lossy(&out[..len]).to_ascii_lowercase();
+        if !s.is_empty() {
+            return Some(s);
+        }
     }
+    None
+}
+
+#[cfg(not(windows))]
+fn resolve_volume_mount_root(_path: &Path) -> Option<String> {
+    None
+}
+
+fn sha256_file_digest(path: &Path) -> Result<[u8; 32]> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn copy_and_sync_exclusive(src: &Path, dst: &Path) -> Result<[u8; 32]> {
+    use std::io::Write;
+    let mut reader = File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let copy_res: std::io::Result<()> = (|| {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        writer.sync_all()?;
+        Ok(())
+    })();
+    drop(writer);
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(dst);
+        return Err(AtlasError::Io(e));
+    }
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(windows)]
+fn replace_file_same_volume_atomic(
+    replaced: &Path,
+    replacement: &Path,
+    backup: &Path,
+) -> Result<()> {
+    let w_replaced = to_win32_wide_path(replaced);
+    let w_replacement = to_win32_wide_path(replacement);
+    let w_backup = to_win32_wide_path(backup);
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(w_replaced.as_ptr()),
+            PCWSTR(w_replacement.as_ptr()),
+            PCWSTR(w_backup.as_ptr()),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            None,
+            None,
+        )
+    }
+    .map_err(|e| {
+        AtlasError::Platform(format!(
+            "ReplaceFileW failed ({} <- {}, backup {}): {e}",
+            replaced.display(),
+            replacement.display(),
+            backup.display()
+        ))
+    })
 }
 
 fn collect_user_table_row_counts(conn: &Connection) -> Result<HashMap<String, u64>> {
     let tables: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -2552,33 +2781,103 @@ fn verify_sqlite_integrity_ok(db_path: &Path) -> Result<bool> {
     Ok(rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok"))
 }
 
-/// Move or copy-then-delete a file across potentially different volumes safely.
-fn move_file_cross_volume_safe(src: &Path, dst: &Path) -> Result<()> {
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
+/// Core Gate 1 path validator for `state.vscdb` compaction (enforced at kernel boundary, not only UI/CLI).
+fn validate_vscdb_target_path(db_path: &Path) -> Result<()> {
+    let raw = db_path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(AtlasError::InvalidArgument(
+            "state.vscdb 路径为空或包含非法 NUL 字节".to_string(),
+        ));
     }
-    std::fs::copy(src, dst)?;
-    // Ensure copied file length matches before unlinking source.
-    let src_len = std::fs::metadata(src)?.len();
-    let dst_len = std::fs::metadata(dst)?.len();
-    if src_len != dst_len {
-        let _ = std::fs::remove_file(dst);
-        return Err(AtlasError::Platform(format!(
-            "cross-volume copy size mismatch ({src_len} != {dst_len})"
+    if is_wsl_unc_lexical(&raw) {
+        return Err(AtlasError::InvalidArgument(
+            "拒绝压缩 WSL UNC 路径上的数据库（零唤醒红线）".to_string(),
+        ));
+    }
+    if db_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AtlasError::InvalidArgument(
+            "拒绝包含父目录穿越 (`..`) 的数据库路径".to_string(),
+        ));
+    }
+    let fname = db_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !fname.eq_ignore_ascii_case("state.vscdb") {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拒绝：仅允许压缩名为 state.vscdb 的数据库文件（收到：{fname}）"
         )));
     }
-    std::fs::remove_file(src)?;
+    // Reject ADS colons after drive letter
+    let clean = raw.replace('/', "\\");
+    let body = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    if body.len() > 2 && body[2..].contains(':') {
+        return Err(AtlasError::InvalidArgument(
+            "拒绝包含 NTFS 备用数据流 (ADS) 冒号的数据库路径".to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// Re-verify live Ollama manifest DAG before deleting any `ai-ollama-*` blob file (AIS-P0-11).
+pub fn reverify_ollama_cleanup_file(path: &Path) -> Result<()> {
+    let norm_target = norm_fs_path(path);
+    let blobs_dir = norm_target
+        .parent()
+        .ok_or_else(|| AtlasError::InvalidArgument("missing blobs parent dir".to_string()))?;
+    if !blobs_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("blobs"))
+    {
+        return Err(AtlasError::InvalidArgument(
+            "target is not inside an Ollama blobs directory".to_string(),
+        ));
+    }
+    let root = blobs_dir
+        .parent()
+        .ok_or_else(|| AtlasError::InvalidArgument("missing Ollama models root".to_string()))?;
+    let audit = scan_ollama_root(root, "reverify", &CancellationToken::new());
+    let target_key = norm_cache_path_key(&norm_target.to_string_lossy());
+    let is_safe_partial = audit.partial_blobs.iter().any(|b| {
+        !b.is_locked
+            && b.tier == "safe"
+            && norm_cache_path_key(&b.path) == target_key
+    });
+    if is_safe_partial {
+        return Ok(());
+    }
+    if !audit.dag_complete {
+        return Err(AtlasError::InvalidArgument(
+            "Ollama DAG incomplete (fail-closed)".to_string(),
+        ));
+    }
+    let is_safe_orphan = audit.orphan_blobs.iter().any(|b| {
+        !b.is_locked
+            && b.tier == "safe"
+            && norm_cache_path_key(&b.path) == target_key
+    });
+    if is_safe_orphan {
+        Ok(())
+    } else {
+        Err(AtlasError::InvalidArgument(
+            "blob is now referenced by an active manifest or locked".to_string(),
+        ))
+    }
 }
 
 /// Lossless 4-gate `VACUUM INTO` compaction for Cursor / VS Code `state.vscdb`.
 ///
 /// **STRICT GUARANTEES**:
 /// - NEVER executes `DELETE` on any user table row (zero row loss, verified by exact per-table `COUNT(*)` parity).
-/// - Gate 1: Cloud placeholder check on DB + sidecars + optional temp staging dir.
-/// - Gate 2: Win32 Restart Manager (`rstrtmgr.dll`) + exclusive handle probe proving 0 locks (NEVER kills IDE).
-/// - Gate 3: Free disk space on staging drive >= `1.35 * db_size` (supports `optional_temp_dir` on `D:\` to solve C:-full deadlock).
-/// - Gate 4: `rusqlite::backup` verified snapshot + `VACUUM INTO` + `PRAGMA integrity_check` + atomic swap with rollback.
+/// - Gate 1: Core `state.vscdb` filename/path boundary, single-hardlink, non-reparse & cloud placeholder checks.
+/// - Gate 2: Fail-closed Win32 Restart Manager (`rstrtmgr.dll`) + IDE process + exclusive handle probe (NEVER kills IDE).
+/// - Gate 3: Real volume free-space check on BOTH staging volume and target volume.
+/// - Gate 4: Bounded stepped `rusqlite::backup` + `VACUUM INTO` + `PRAGMA integrity_check` + exact row parity +
+///   SHA-256 verified target-volume staging + crash-safe `ReplaceFileW` swap with verified rollback.
 pub fn compact_state_vscdb_safe(
     db_path: &Path,
     optional_temp_dir: Option<&Path>,
@@ -2592,6 +2891,7 @@ pub fn compact_state_vscdb_with_options(
     optional_temp_dir: Option<&Path>,
     options: &VscdbCompactOptions,
 ) -> Result<VscdbCompactOutcome> {
+    validate_vscdb_target_path(db_path)?;
     let db_owned = norm_fs_path(db_path);
     let db_path = db_owned.as_path();
     let temp_owned = optional_temp_dir.map(norm_fs_path);
@@ -2606,7 +2906,7 @@ pub fn compact_state_vscdb_with_options(
         available_free_bytes: 0,
     };
 
-    // Gate 1: Cloud placeholder & local non-reparse file gate on DB + sidecars + staging dir.
+    // Gate 1: Cloud placeholder, local non-reparse, single-link checks on DB + sidecars + staging dir.
     ensure_sqlite_and_sidecars_not_cloud_offline(db_path)?;
     let main_probe = probe_location(db_path, false);
     if main_probe.is_reparse_point || main_probe.is_symlink_or_junction || main_probe.is_dir {
@@ -2615,25 +2915,56 @@ pub fn compact_state_vscdb_with_options(
             db_path.display()
         )));
     }
+    if let Ok(Some(std_info)) = read_file_standard_info(db_path) {
+        if std_info.number_of_links != 1 {
+            return Err(AtlasError::InvalidArgument(format!(
+                "refusing to compact multi-hardlink state.vscdb (links={})",
+                std_info.number_of_links
+            )));
+        }
+    }
     let db_dir = db_path
         .parent()
         .ok_or_else(|| AtlasError::InvalidArgument("db_path has no parent directory".to_string()))?;
 
     let staging_dir: PathBuf = match optional_temp_dir {
         Some(custom) => {
-            if !custom.exists() {
-                std::fs::create_dir_all(custom)?;
-            }
-            let sp = probe_location(custom, false);
-            if sp.state != LocationState::Present
-                || !sp.is_dir
-                || sp.is_cloud_placeholder
-                || sp.is_reparse_point
+            let custom_raw = custom.to_string_lossy();
+            if is_wsl_unc_lexical(&custom_raw)
+                || custom_raw.starts_with(r"\\")
+                || custom
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
             {
                 return Err(AtlasError::InvalidArgument(format!(
                     "unsafe or non-local temp staging dir: {}",
                     custom.display()
                 )));
+            }
+            // Validate existing parent / dir BEFORE creating anything (AIS-P0-6).
+            if custom.exists() {
+                let sp = probe_location(custom, false);
+                if sp.state != LocationState::Present
+                    || !sp.is_dir
+                    || sp.is_cloud_placeholder
+                    || sp.is_reparse_point
+                {
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "unsafe or non-local temp staging dir: {}",
+                        custom.display()
+                    )));
+                }
+            } else {
+                if let Some(anc) = custom.ancestors().find(|a| a.exists()) {
+                    let ap = probe_location(anc, false);
+                    if ap.is_reparse_point || ap.is_cloud_placeholder || !ap.is_dir {
+                        return Err(AtlasError::InvalidArgument(format!(
+                            "unsafe temp staging dir ancestor: {}",
+                            anc.display()
+                        )));
+                    }
+                }
+                std::fs::create_dir_all(custom)?;
             }
             custom.to_path_buf()
         }
@@ -2643,11 +2974,17 @@ pub fn compact_state_vscdb_with_options(
 
     let wal_path = append_os_suffix(db_path, "-wal");
     let shm_path = append_os_suffix(db_path, "-shm");
+    let journal_path = append_os_suffix(db_path, "-journal");
+    if probe_location(&journal_path, false).state != LocationState::Missing {
+        return Err(AtlasError::Platform(
+            "Gate 2 blocked: hot rollback journal (-journal) detected; open and close the editor cleanly before compacting.".to_string(),
+        ));
+    }
     let before_bytes = file_size_if_present(db_path)
         .saturating_add(file_size_if_present(&wal_path))
         .saturating_add(file_size_if_present(&shm_path));
 
-    // Gate 2: Win32 Restart Manager (`rstrtmgr.dll`) + exclusive handle probe (0 process locks, NEVER kill!).
+    // Gate 2: Fail-closed Restart Manager + IDE process + exclusive handle probe (NEVER kills IDE!).
     let blockers = check_vscdb_zero_locks(db_path);
     if !blockers.is_empty() {
         gates.blocking_processes = blockers.clone();
@@ -2659,20 +2996,18 @@ pub fn compact_state_vscdb_with_options(
     }
     gates.lock_free_ok = true;
 
-    // Gate 3: Free disk space on staging volume >= 1.35 * db_size (+ optional headroom).
+    // Gate 3: Free disk space on staging volume (and target volume when cross-volume!).
     let mult = options
         .required_space_multiplier
         .max(DEFAULT_COMPACT_SPACE_MULTIPLIER);
-    let required_bytes = ((before_bytes as f64) * mult)
-        .ceil()
-        .max(0.0) as u64;
+    let required_bytes = ((before_bytes as f64) * mult).ceil().max(0.0) as u64;
     let required_bytes = required_bytes.saturating_add(options.min_extra_free_bytes);
     let available_bytes = get_available_disk_bytes(&staging_dir)?;
     gates.required_free_bytes = required_bytes;
     gates.available_free_bytes = available_bytes;
     if available_bytes < required_bytes {
         return Err(AtlasError::Platform(format!(
-            "Gate 3 blocked: insufficient free space on staging volume ({}) — need {} (1.35x DB), available {}. Pass an alternate temp dir on another drive (e.g. D:\\) to break C:-full deadlock. / 门禁 3 拦截：目标盘剩余空间不足（需要 {}，当前可用 {}），可指定 D 盘临时目录中转。",
+            "Gate 3 blocked: insufficient free space on staging volume ({}) — need {}, available {}. Pass an alternate temp dir on another drive (e.g. D:\\) to break C:-full deadlock. / 门禁 3 拦截：目标盘剩余空间不足（需要 {}，当前可用 {}），可指定 D 盘临时目录中转。",
             staging_dir.display(),
             fmt_bytes_human(required_bytes),
             fmt_bytes_human(available_bytes),
@@ -2680,64 +3015,127 @@ pub fn compact_state_vscdb_with_options(
             fmt_bytes_human(available_bytes),
         )));
     }
+
+    let same_volume = match (
+        resolve_volume_mount_root(&staging_dir),
+        resolve_volume_mount_root(db_dir),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
     gates.disk_space_ok = true;
 
-    // Gate 4: `rusqlite::backup` verified snapshot + `VACUUM INTO` + `PRAGMA integrity_check`
-    //         + exact table row-count parity + atomic replacement with rollback safety.
-    let tag = uuid::Uuid::new_v4().simple().to_string();
-    let short_tag = &tag[..8];
+    // Gate 4: Exclusive full-UUID staging workspace + bounded `rusqlite::backup` + `VACUUM INTO`
+    //         + `PRAGMA integrity_check` + exact table row-count parity + SHA-256 verified
+    //         target-volume staging + crash-safe `ReplaceFileW` swap.
+    let full_uuid = uuid::Uuid::new_v4().simple().to_string();
     let file_name = db_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "state.vscdb".to_string());
 
-    let backup_path = staging_dir.join(format!("{file_name}.atlas-backup-{short_tag}.bak"));
-    let compact_tmp_path = staging_dir.join(format!("{file_name}.atlas-compact-{short_tag}.tmp"));
+    let work_dir = staging_dir.join(format!(".atlas-vscdb-work-{full_uuid}"));
+    std::fs::create_dir(&work_dir)?;
+    let backup_path = work_dir.join(format!("{file_name}.backup.sqlite"));
+    let compact_tmp_path = work_dir.join(format!("{file_name}.compact.sqlite"));
 
-    // Helper closure ensures temp files are cleaned on any failure before swap.
-    let cleanup_temps = || {
+    let cleanup_work_dir = || {
         let _ = std::fs::remove_file(&backup_path);
         let _ = std::fs::remove_file(&compact_tmp_path);
+        let _ = std::fs::remove_dir(&work_dir);
     };
 
-    let (src_table_counts, backup_verified) = (|| -> Result<(HashMap<String, u64>, bool)> {
-        let src_conn = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        src_conn.busy_timeout(Duration::from_millis(3000))?;
+    // Snapshot pre-compaction source metadata for TOCTOU detection (AIS-P0-1).
+    let pre_src_meta = std::fs::metadata(db_path).inspect_err(|_| cleanup_work_dir())?;
+    let pre_src_len = pre_src_meta.len();
+    let pre_src_mtime = pre_src_meta.modified().ok();
 
-        // 4a. Take verified snapshot via `rusqlite::backup::Backup`.
-        {
-            let mut dst_backup = Connection::open(&backup_path)?;
-            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_backup)?;
-            backup.run_to_completion(256, Duration::from_millis(2), None)?;
-        }
-        let backup_ok = verify_sqlite_integrity_ok(&backup_path)?;
-        if !backup_ok {
-            return Err(AtlasError::Platform(
-                "Gate 4 blocked: rusqlite::backup snapshot failed PRAGMA integrity_check"
-                    .to_string(),
-            ));
-        }
+    let (src_table_counts, backup_verified, pre_data_version) =
+        (|| -> Result<(HashMap<String, u64>, bool, i64)> {
+            let src_conn = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            src_conn.busy_timeout(Duration::from_millis(3000))?;
 
-        // 4b. Snapshot exact per-table row counts BEFORE VACUUM INTO (proving zero DELETE / zero row loss).
-        let before_counts = collect_user_table_row_counts(&src_conn)?;
+            // Checkpoint any pending WAL frames cleanly into main DB before snapshot!
+            let _ = src_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            });
 
-        // 4c. Lossless `VACUUM INTO` (writes freshly compacted DB without mutating source DB!).
-        let compact_str = compact_tmp_path.to_string_lossy().into_owned();
-        src_conn.execute("VACUUM INTO ?1", [&compact_str])?;
+            // 4a. Bounded stepped backup via `rusqlite::backup::Backup` (60s finite deadline, AIS-P1-7).
+            {
+                let mut dst_backup = Connection::open_with_flags(
+                    &backup_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_CREATE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_backup)?;
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut no_progress_steps = 0usize;
+                let mut last_remaining = i32::MAX;
+                loop {
+                    match backup.step(256)? {
+                        rusqlite::backup::StepResult::Done => break,
+                        rusqlite::backup::StepResult::More => {
+                            let rem = backup.progress().remaining;
+                            if rem >= last_remaining {
+                                no_progress_steps += 1;
+                            } else {
+                                no_progress_steps = 0;
+                                last_remaining = rem;
+                            }
+                        }
+                        rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                            no_progress_steps += 1;
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => {
+                            no_progress_steps += 1;
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    if Instant::now() >= deadline || no_progress_steps > 200 {
+                        return Err(AtlasError::Platform(
+                            "Gate 4 blocked: sqlite backup exceeded bounded time/progress budget"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            let backup_ok = verify_sqlite_integrity_ok(&backup_path)?;
+            if !backup_ok {
+                return Err(AtlasError::Platform(
+                    "Gate 4 blocked: rusqlite::backup snapshot failed PRAGMA integrity_check"
+                        .to_string(),
+                ));
+            }
 
-        // Close `src_conn` explicitly by returning.
-        Ok((before_counts, backup_ok))
-    })()
-    .inspect_err(|_| cleanup_temps())?;
+            let data_ver: i64 = src_conn
+                .query_row("PRAGMA data_version;", [], |r| r.get(0))
+                .unwrap_or(0);
 
-    // 4d. Verify compacted output with full `PRAGMA integrity_check` + exact table/row parity!
-    let (compact_integrity_ok, verified_total_rows) = (|| -> Result<(bool, u64)> {
+            // 4b. Snapshot exact per-table row counts BEFORE VACUUM INTO.
+            let before_counts = collect_user_table_row_counts(&src_conn)?;
+
+            // 4c. Lossless `VACUUM INTO` (writes freshly compacted DB without mutating source DB!).
+            let compact_str = compact_tmp_path.to_string_lossy().into_owned();
+            src_conn.execute("VACUUM INTO ?1", [&compact_str])?;
+
+            Ok((before_counts, backup_ok, data_ver))
+        })()
+        .inspect_err(|_| cleanup_work_dir())?;
+
+    // 4d. Verify compacted output with full `PRAGMA integrity_check` + exact table/row parity + SHA-256!
+    let (compact_integrity_ok, verified_total_rows, compact_sha256) = (|| -> Result<(bool, u64, [u8; 32])> {
         let ok = verify_sqlite_integrity_ok(&compact_tmp_path)?;
         if !ok {
-            return Ok((false, 0));
+            return Ok((false, 0, [0u8; 32]));
         }
         let verify_conn = Connection::open_with_flags(
             &compact_tmp_path,
@@ -2750,122 +3148,205 @@ pub fn compact_state_vscdb_with_options(
             )));
         }
         let total_rows: u64 = after_counts.values().copied().sum();
-        Ok((true, total_rows))
+        drop(verify_conn);
+        let hash = sha256_file_digest(&compact_tmp_path)?;
+        Ok((true, total_rows, hash))
     })()
-    .inspect_err(|_| cleanup_temps())?;
+    .inspect_err(|_| cleanup_work_dir())?;
 
     if !compact_integrity_ok {
-        cleanup_temps();
+        cleanup_work_dir();
         return Err(AtlasError::Platform(
             "Gate 4 blocked: compacted database failed PRAGMA integrity_check".to_string(),
         ));
     }
 
-    // 4e. Atomic replacement with automatic rollback on any I/O error!
-    let ts = now_unix_s();
-    let same_volume = drive_prefix_upper(&staging_dir) == drive_prefix_upper(db_dir);
-    let rollback_dir = if same_volume {
-        db_dir.to_path_buf()
-    } else {
-        staging_dir.clone()
-    };
-    let rollback_path = {
-        let base = rollback_dir.join(format!("{file_name}.atlas-rollback"));
-        if !base.exists() {
-            base
-        } else {
-            rollback_dir.join(format!("{file_name}.atlas-rollback-{ts}-{short_tag}"))
+    // 4e. Stage verified compacted file into `db_dir` BEFORE touching live `state.vscdb` (ZERO missing-DB window!).
+    let compact_size = file_size_if_present(&compact_tmp_path);
+    if !same_volume {
+        let target_avail = get_available_disk_bytes(db_dir).inspect_err(|_| cleanup_work_dir())?;
+        let needed_target = compact_size.saturating_add(compact_size / 4).saturating_add(4 * 1024 * 1024);
+        if target_avail < needed_target {
+            cleanup_work_dir();
+            return Err(AtlasError::Platform(format!(
+                "Gate 3 blocked: insufficient free space on target volume ({}) for staged replacement (need {}, available {}).",
+                db_dir.display(),
+                fmt_bytes_human(needed_target),
+                fmt_bytes_human(target_avail),
+            )));
         }
-    };
+    }
+
+    let incoming_path = db_dir.join(format!("{file_name}.atlas-incoming-{full_uuid}.tmp"));
+    let incoming_hash = copy_and_sync_exclusive(&compact_tmp_path, &incoming_path)
+        .inspect_err(|_| cleanup_work_dir())?;
+    if incoming_hash != compact_sha256 {
+        let _ = std::fs::remove_file(&incoming_path);
+        cleanup_work_dir();
+        return Err(AtlasError::Platform(
+            "Gate 4 blocked: staged replacement SHA-256 mismatch".to_string(),
+        ));
+    }
+    if !verify_sqlite_integrity_ok(&incoming_path).unwrap_or(false) {
+        let _ = std::fs::remove_file(&incoming_path);
+        cleanup_work_dir();
+        return Err(AtlasError::Platform(
+            "Gate 4 blocked: target-volume staged replacement failed integrity_check".to_string(),
+        ));
+    }
+
+    // 4f. Anti-TOCTOU pre-commit re-check: verify zero locks AND source DB was NOT modified during VACUUM!
+    let pre_commit_blockers = check_vscdb_zero_locks(db_path);
+    if !pre_commit_blockers.is_empty() {
+        let _ = std::fs::remove_file(&incoming_path);
+        cleanup_work_dir();
+        return Err(AtlasError::Platform(format!(
+            "Gate 2 pre-commit blocked: lock acquired during compaction [{}]; source DB untouched.",
+            pre_commit_blockers.join(", ")
+        )));
+    }
+    if let Ok(cur_meta) = std::fs::metadata(db_path) {
+        let cur_len = cur_meta.len();
+        let cur_mtime = cur_meta.modified().ok();
+        // Also compare live row counts if length or timestamp changed unexpectedly after checkpoint.
+        if cur_len != pre_src_len || cur_mtime != pre_src_mtime {
+            // Note: wal_checkpoint(TRUNCATE) may have legitimately changed `state.vscdb` mtime/len
+            // when a non-empty WAL was checkpointed; verify data_version/row-counts didn't drift!
+            let drifted = (|| -> bool {
+                let Ok(c) = Connection::open_with_flags(
+                    db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else {
+                    return true;
+                };
+                let cur_ver: i64 = c
+                    .query_row("PRAGMA data_version;", [], |r| r.get(0))
+                    .unwrap_or(-1);
+                let Ok(cur_counts) = collect_user_table_row_counts(&c) else {
+                    return true;
+                };
+                cur_counts != src_table_counts || (pre_data_version != 0 && cur_ver < 0)
+            })();
+            if drifted {
+                let _ = std::fs::remove_file(&incoming_path);
+                cleanup_work_dir();
+                return Err(AtlasError::Platform(
+                    "Gate 2 TOCTOU blocked: source state.vscdb changed during compaction; aborted safely without overwriting.".to_string(),
+                ));
+            }
+        }
+    }
+
+    // 4g. Crash-safe same-volume atomic swap via `ReplaceFileW` into unique full-UUID rollback path!
+    // `state.vscdb` stays continuously present on disk with ZERO missing-file window.
+    let ts = now_unix_s();
+    let rollback_path = db_dir.join(format!("{file_name}.atlas-rollback-{ts}-{full_uuid}"));
     let rollback_wal = append_os_suffix(&rollback_path, "-wal");
     let rollback_shm = append_os_suffix(&rollback_path, "-shm");
 
-    let had_wal = wal_path.exists();
-    let had_shm = shm_path.exists();
-
-    let restore_original = || {
-        let _ = std::fs::remove_file(db_path);
-        if rollback_path.exists() {
-            let _ = move_file_cross_volume_safe(&rollback_path, db_path);
+    // Stash any leftover WAL/SHM sidecars cleanly before atomic swap (WAL was already truncated above).
+    let mut moved_wal = false;
+    let mut moved_shm = false;
+    if probe_location(&wal_path, false).state == LocationState::Present {
+        if let Err(e) = std::fs::rename(&wal_path, &rollback_wal) {
+            let _ = std::fs::remove_file(&incoming_path);
+            cleanup_work_dir();
+            return Err(AtlasError::Io(e));
         }
-        if had_wal && rollback_wal.exists() {
-            let _ = move_file_cross_volume_safe(&rollback_wal, &wal_path);
-        }
-        if had_shm && rollback_shm.exists() {
-            let _ = move_file_cross_volume_safe(&rollback_shm, &shm_path);
-        }
-    };
-
-    // Move original DB and its WAL/SHM sidecars safely to rollback path BEFORE placing compacted DB
-    // (critical: prevents stale `-wal` replay onto the newly compacted DB!).
-    if let Err(e) = move_file_cross_volume_safe(db_path, &rollback_path) {
-        cleanup_temps();
-        return Err(e);
+        moved_wal = true;
     }
-    if had_wal {
-        if let Err(e) = move_file_cross_volume_safe(&wal_path, &rollback_wal) {
-            restore_original();
-            cleanup_temps();
-            return Err(e);
+    if probe_location(&shm_path, false).state == LocationState::Present {
+        if let Err(e) = std::fs::rename(&shm_path, &rollback_shm) {
+            if moved_wal {
+                let _ = std::fs::rename(&rollback_wal, &wal_path);
+            }
+            let _ = std::fs::remove_file(&incoming_path);
+            cleanup_work_dir();
+            return Err(AtlasError::Io(e));
         }
-    }
-    if had_shm {
-        if let Err(e) = move_file_cross_volume_safe(&shm_path, &rollback_shm) {
-            restore_original();
-            cleanup_temps();
-            return Err(e);
-        }
+        moved_shm = true;
     }
 
-    // Place verified compacted DB into `db_path`.
-    let place_res = if same_volume {
-        std::fs::rename(&compact_tmp_path, db_path).map_err(AtlasError::Io)
-    } else {
-        // Cross-volume: stage onto target volume as `.incoming` then atomic same-volume rename!
-        let incoming = db_dir.join(format!("{file_name}.atlas-incoming-{short_tag}.tmp"));
-        match std::fs::copy(&compact_tmp_path, &incoming) {
-            Ok(_) => match verify_sqlite_integrity_ok(&incoming) {
-                Ok(true) => {
-                    let ren = std::fs::rename(&incoming, db_path).map_err(AtlasError::Io);
-                    if ren.is_ok() {
-                        let _ = std::fs::remove_file(&compact_tmp_path);
-                    } else {
-                        let _ = std::fs::remove_file(&incoming);
-                    }
-                    ren
-                }
-                _ => {
-                    let _ = std::fs::remove_file(&incoming);
-                    Err(AtlasError::Platform(
-                        "cross-volume incoming copy failed integrity verification".to_string(),
-                    ))
-                }
-            },
-            Err(e) => Err(AtlasError::Io(e)),
+    // Result-returning rollback helper: NEVER unconditionally deletes `db_path` and preserves verified backup!
+    let restore_original_checked = |rollback_src: &Path| -> Result<()> {
+        if rollback_src.exists() {
+            let fail_backup = db_dir.join(format!("{file_name}.atlas-failed-{full_uuid}"));
+            #[cfg(windows)]
+            replace_file_same_volume_atomic(db_path, rollback_src, &fail_backup)?;
+            #[cfg(not(windows))]
+            std::fs::rename(rollback_src, db_path)?;
+            let _ = std::fs::remove_file(&fail_backup);
         }
-    };
-
-    if let Err(e) = place_res {
-        restore_original();
-        cleanup_temps();
-        return Err(e);
-    }
-
-    // Final post-swap integrity verification on live `db_path`!
-    match verify_sqlite_integrity_ok(db_path) {
-        Ok(true) => {}
-        _ => {
-            restore_original();
-            cleanup_temps();
+        if moved_wal && rollback_wal.exists() {
+            std::fs::rename(&rollback_wal, &wal_path)?;
+        }
+        if moved_shm && rollback_shm.exists() {
+            std::fs::rename(&rollback_shm, &shm_path)?;
+        }
+        if !verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
             return Err(AtlasError::Platform(
-                "post-swap integrity_check failed; original database has been restored automatically"
-                    .to_string(),
+                "restored database failed post-rollback integrity_check".to_string(),
             ));
         }
+        Ok(())
+    };
+
+    #[cfg(windows)]
+    let swap_res = replace_file_same_volume_atomic(db_path, &incoming_path, &rollback_path);
+    #[cfg(not(windows))]
+    let swap_res: Result<()> = (|| {
+        std::fs::rename(db_path, &rollback_path)?;
+        std::fs::rename(&incoming_path, db_path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = swap_res {
+        // Original `db_path` is untouched on ReplaceFileW failure; restore sidecars and preserve backup on any error!
+        if moved_wal && rollback_wal.exists() {
+            let _ = std::fs::rename(&rollback_wal, &wal_path);
+        }
+        if moved_shm && rollback_shm.exists() {
+            let _ = std::fs::rename(&rollback_shm, &shm_path);
+        }
+        let _ = std::fs::remove_file(&incoming_path);
+        cleanup_work_dir();
+        return Err(e);
     }
 
-    // Swap succeeded & verified: remove temporary pre-swap backup copy (rollback preserves original).
-    let _ = std::fs::remove_file(&backup_path);
+    // Final post-swap integrity + row-count parity verification on live `db_path`!
+    let post_swap_ok = (|| -> Result<bool> {
+        if !verify_sqlite_integrity_ok(db_path)? {
+            return Ok(false);
+        }
+        let c = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(collect_user_table_row_counts(&c)? == src_table_counts)
+    })()
+    .unwrap_or(false);
+
+    if !post_swap_ok {
+        match restore_original_checked(&rollback_path) {
+            Ok(()) => {
+                cleanup_work_dir();
+                return Err(AtlasError::Platform(
+                    "post-swap verification failed; original state.vscdb was cleanly restored and verified intact".to_string(),
+                ));
+            }
+            Err(restore_err) => {
+                // DO NOT delete `backup_path` or `rollback_path` when rollback fails!
+                return Err(AtlasError::Platform(format!(
+                    "post-swap verification failed AND rollback failed ({restore_err}); verified backup preserved at {} and rollback at {}",
+                    backup_path.display(),
+                    rollback_path.display()
+                )));
+            }
+        }
+    }
+
+    // Swap succeeded & verified: clean temporary work directory (rollback preserves original DB).
+    cleanup_work_dir();
     gates.backup_and_verify_ok = true;
 
     let (original_disposition, final_rollback_path) = if options.move_rollback_to_recycle_bin {
@@ -2896,7 +3377,7 @@ pub fn compact_state_vscdb_with_options(
     let verified_table_count = src_table_counts.len();
 
     let message_en = format!(
-        "Lossless VACUUM INTO succeeded: {} -> {} (reclaimed {}, {} tables / {} rows 100% verified intact).",
+        "Lossless VACUUM INTO succeeded: {} -> {} (DB shrunk by {}, {} tables / {} rows verified intact; rollback preserved).",
         fmt_bytes_human(before_bytes),
         fmt_bytes_human(after_bytes),
         fmt_bytes_human(freed_bytes),
@@ -2904,7 +3385,7 @@ pub fn compact_state_vscdb_with_options(
         verified_total_rows
     );
     let message_zh = format!(
-        "无损 VACUUM INTO 压缩成功：{} → {}（释放 {}，已校验 {} 张表共 {} 行数据 100% 完整无损）。",
+        "无损 VACUUM INTO 压缩成功：{} → {}（主库缩减 {}，已校验 {} 张表共 {} 行完整无损，并已保留回滚备份）。",
         fmt_bytes_human(before_bytes),
         fmt_bytes_human(after_bytes),
         fmt_bytes_human(freed_bytes),
@@ -2958,37 +3439,46 @@ pub struct WslVhdxAudit {
 }
 
 /// Generate copy-ready Windows Home (`diskpart`) and Pro (`Optimize-VHD`) safe compaction scripts.
-/// **HARD RED-LINE**: NEVER emits `--allow-unsafe` or `--set-sparse`.
+/// **HARD RED-LINE**:
+/// - NEVER emits `--allow-unsafe` or `--set-sparse`.
+/// - Uses non-expanding PowerShell single-quoted literals (`'...'` and `@' ... '@`) AND strips
+///   control characters/newlines/double-quotes from paths so PowerShell NEVER expands `$()` or backticks!
 pub fn build_vhdx_compact_scripts(vhdx_path: &Path, is_docker: bool) -> (String, String) {
     let raw = vhdx_path.to_string_lossy().replace('/', "\\");
     let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let safe_path: String = clean
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect();
+    let ps_single_quoted = safe_path.replace('\'', "''");
     let docker_tip = if is_docker {
-        "# Optional first step: docker system prune -a --volumes (free unused Docker layers inside VM)\n"
+        "# Optional first step (review carefully before running): docker system prune -a\n"
     } else {
         "# Optional first step inside WSL: sudo fstrim -av (mark unused ext4 blocks)\n"
     };
 
+    // Single-quoted `@' ... '@` here-string is strictly verbatim in PowerShell (ZERO `$()` / backtick expansion!).
     let home_script = format!(
         "# Windows Home / Pro (Run in Administrator PowerShell)\n\
          {docker_tip}\
          wsl --shutdown\n\
-         @\"\n\
-         select vdisk file=\"{clean}\"\n\
+         @'\n\
+         select vdisk file=\"{safe_path}\"\n\
          attach vdisk readonly\n\
          compact vdisk\n\
          detach vdisk\n\
-         \"@ | diskpart"
+         '@ | diskpart"
     );
 
+    // Single-quoted literal string `'...'` is strictly verbatim in PowerShell (ZERO `$()` / backtick expansion!).
     let pro_script = format!(
         "# Windows Pro / Enterprise with Hyper-V (Run in Administrator PowerShell)\n\
          {docker_tip}\
          wsl --shutdown\n\
-         Optimize-VHD -Path \"{clean}\" -Mode Full"
+         $vhdxPath = '{ps_single_quoted}'\n\
+         Optimize-VHD -Path $vhdxPath -Mode Full"
     );
 
-    debug_assert!(!home_script.contains("--allow-unsafe"));
-    debug_assert!(!pro_script.contains("--allow-unsafe"));
     (home_script, pro_script)
 }
 
@@ -3045,7 +3535,11 @@ fn inspect_single_vhdx(
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect::<String>();
     let kind = if is_docker { "docker_vhdx" } else { "wsl_vhdx" };
-    let host_bytes = allocated_bytes.max(logical_bytes);
+    let host_bytes = if allocated_bytes > 0 {
+        allocated_bytes
+    } else {
+        logical_bytes
+    };
 
     Some(WslVhdxAudit {
         id: format!("ai_storage:{kind}:{slug}"),

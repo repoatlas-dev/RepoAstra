@@ -3,7 +3,7 @@ use crate::git::probe::push_safe_readonly_git_flags;
 use crate::git::scheduler::{GitJobRequest, GitOpKey, GitScheduler};
 use crate::maintenance::whitelist::{
     canonicalize_security_path, collect_security_path_candidates, is_hard_protected_path,
-    is_path_whitelisted, lexical_normalize_windows_key,
+    lexical_normalize_windows_key, try_is_path_whitelisted,
 };
 use crate::model::LocationState;
 use crate::platform::windows::recycle::delete_path_guarded;
@@ -458,7 +458,22 @@ pub async fn execute_action_items(
             continue;
         }
 
-        let item_pid = item.project_id.as_deref().or(project_id);
+        if let (Some(outer_pid), Some(inner_pid)) = (project_id, item.project_id.as_deref()) {
+            if outer_pid != inner_pid {
+                outcomes.push(ActionItemOutcome {
+                    id: item.id.clone(),
+                    action_type: item.action_type.clone(),
+                    title: item.title.clone(),
+                    ok: false,
+                    message: "安全拦截：操作条目所属项目与当前选定项目不一致，已拒绝执行".to_string(),
+                    freed_bytes: 0,
+                    url: None,
+                    retry_permanent_eligible: false,
+                });
+                continue;
+            }
+        }
+        let item_pid = project_id.or(item.project_id.as_deref());
         let item_root = resolve_root(item_pid, &mut root_cache);
 
         let res = match item.action_type.as_str() {
@@ -497,8 +512,10 @@ pub async fn execute_action_items(
             "delete_conversations" => {
                 exec_delete_conversations(
                     db_path,
+                    item_pid,
                     &item.conversation_ids,
                     options.permanent_delete,
+                    cancel,
                 )
                 .await
             }
@@ -606,7 +623,7 @@ async fn exec_clean_cache(
             target.display()
         )));
     }
-    if is_path_whitelisted(db_path, &target) {
+    if try_is_path_whitelisted(db_path, &target)? {
         return Err(AtlasError::InvalidArgument(format!(
             "该目录已加入白名单，已跳过清理：{}",
             target.display()
@@ -676,7 +693,7 @@ async fn exec_clean_ephemeral_clone(
             target.display()
         )));
     }
-    if is_path_whitelisted(db_path, &target) {
+    if try_is_path_whitelisted(db_path, &target)? {
         return Err(AtlasError::InvalidArgument(format!(
             "该副本目录已加入白名单，已跳过清理：{}",
             target.display()
@@ -690,9 +707,63 @@ async fn exec_clean_ephemeral_clone(
         )));
     }
 
-    // If it's a registered linked worktree and we have the parent repo, try clean `git worktree remove` first (NO `--force`!)
+    // For Git worktrees: verify worktree cleanliness FIRST and NEVER fall through to raw deletion
+    // when Git refuses (dirty/untracked/locked/timeout)!
+    // - Recycle Bin mode (`permanent == false`): verifies clean status via Git, moves the directory
+    //   through the guarded Recycle Bin gate, then runs `git worktree prune`.
+    // - Permanent mode (`permanent == true`): requires `git worktree remove` (NO `--force`!) to
+    //   succeed; if Git rejects, abort immediately without deleting files.
     if eph == Some("worktree") {
-        if let (Some(sched), Some(root)) = (scheduler, project_root) {
+        let (sched, root) = match (scheduler, project_root) {
+            (Some(s), Some(r)) => (s, r),
+            _ => {
+                return Err(AtlasError::InvalidArgument(
+                    "无法核验 Git worktree 归属关系（缺少父仓库或 Git 调度器），已拒绝清理"
+                        .to_string(),
+                ));
+            }
+        };
+
+        // 1. Verify worktree has zero uncommitted/untracked changes before removing.
+        let mut st_args = Vec::new();
+        push_safe_readonly_git_flags(&mut st_args);
+        st_args.extend([
+            "-C".to_string(),
+            target_s.clone(),
+            "status".to_string(),
+            "--porcelain".to_string(),
+        ]);
+        let st_req = GitJobRequest::simple(
+            GitOpKey {
+                common_id: target_s.clone(),
+                op: format!("worktree_status:{target_s}"),
+                args: st_args.clone(),
+            },
+            st_args,
+            CrossProcessQuota::volume_key_for_path(&target),
+            QuotaPriority::Foreground,
+            QuotaWeight::Light,
+            Duration::from_secs(10),
+            cancel.clone(),
+        );
+        let st_out = sched.execute(st_req).await.map_err(|e| {
+            AtlasError::Git(format!(
+                "无法确认 Git worktree 工作区是否干净，已拒绝删除（{e}）"
+            ))
+        })?;
+        if st_out.exit_code != 0 {
+            return Err(AtlasError::Git(format!(
+                "无法读取 Git worktree 状态，已拒绝删除：{}",
+                String::from_utf8_lossy(&st_out.stderr).trim()
+            )));
+        }
+        if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
+            return Err(AtlasError::InvalidArgument(format!(
+                "安全拦截：Git worktree 存在未提交修改或未跟踪文件，已拒绝清理：{target_s}"
+            )));
+        }
+
+        if permanent {
             let mut args = Vec::new();
             push_safe_readonly_git_flags(&mut args);
             args.extend([
@@ -715,11 +786,18 @@ async fn exec_clean_ephemeral_clone(
                 Duration::from_secs(15),
                 cancel.clone(),
             );
-            if let Ok(out) = sched.execute(req).await {
-                if out.exit_code == 0 {
-                    return Ok((format!("已移除 Git worktree：{target_s}"), est_bytes, None));
-                }
+            let out = sched.execute(req).await.map_err(|e| {
+                AtlasError::Git(format!(
+                    "git worktree remove 执行失败或超时，已中止（绝不降级为强制目录删除）：{e}"
+                ))
+            })?;
+            if out.exit_code == 0 {
+                return Ok((format!("已安全移除 Git worktree：{target_s}"), est_bytes, None));
             }
+            return Err(AtlasError::Git(format!(
+                "Git 拒绝移除该 worktree（可能已被锁定或存在未提交改动），已中止且未删除文件：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
         }
     }
 
@@ -778,41 +856,58 @@ async fn exec_delete_branch(
             "refusing to delete non-local branch ref: {refname}"
         )));
     }
+    let short_name = refname.trim_start_matches("refs/heads/").to_ascii_lowercase();
+    if matches!(
+        short_name.as_str(),
+        "main" | "master" | "develop" | "dev" | "release" | "production" | "prod" | "trunk" | "head"
+    ) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拒绝：不能删除受保护主干分支 {refname}"
+        )));
+    }
     let oid = branch_oid
         .ok_or_else(|| AtlasError::InvalidArgument("missing expected branch_oid for CAS delete".to_string()))?;
 
-    // Guard: refuse to delete currently checked out HEAD branch
-    let mut head_args = Vec::new();
-    push_safe_readonly_git_flags(&mut head_args);
-    head_args.extend([
+    // Guard 1: fail-closed HEAD & multi-worktree occupancy check before deleting ref
+    let mut wt_args = Vec::new();
+    push_safe_readonly_git_flags(&mut wt_args);
+    wt_args.extend([
         "-C".to_string(),
         root.to_string_lossy().into_owned(),
-        "symbolic-ref".to_string(),
-        "-q".to_string(),
-        "HEAD".to_string(),
+        "worktree".to_string(),
+        "list".to_string(),
+        "--porcelain".to_string(),
     ]);
-    let head_req = GitJobRequest::simple(
+    let wt_req = GitJobRequest::simple(
         GitOpKey {
             common_id: root.to_string_lossy().into_owned(),
-            op: "check_head_before_delete".to_string(),
-            args: head_args.clone(),
+            op: "check_worktrees_before_branch_delete".to_string(),
+            args: wt_args.clone(),
         },
-        head_args,
+        wt_args,
         CrossProcessQuota::volume_key_for_path(root),
         QuotaPriority::Foreground,
         QuotaWeight::Light,
         Duration::from_secs(6),
         cancel.clone(),
     );
-    if let Ok(out) = sched.execute(head_req).await {
-        if out.exit_code == 0 {
-            let head_ref = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if head_ref == refname {
-                return Err(AtlasError::InvalidArgument(format!(
-                    "不能删除当前正在检出的 HEAD 分支：{refname}"
-                )));
-            }
-        }
+    let wt_out = sched.execute(wt_req).await.map_err(|e| {
+        AtlasError::Git(format!("无法校验 HEAD 与 worktree 分支占用状态，已拒绝删除：{e}"))
+    })?;
+    if wt_out.exit_code != 0 {
+        return Err(AtlasError::Git(format!(
+            "无法读取 worktree 列表，已拒绝删除分支：{}",
+            String::from_utf8_lossy(&wt_out.stderr).trim()
+        )));
+    }
+    let expected_branch_line = format!("branch {refname}");
+    if String::from_utf8_lossy(&wt_out.stdout)
+        .lines()
+        .any(|line| line.trim() == expected_branch_line)
+    {
+        return Err(AtlasError::InvalidArgument(format!(
+            "不能删除当前正在主仓库或关联 worktree 中检出的分支：{refname}"
+        )));
     }
 
     // Atomic CAS delete: `git update-ref -d <refname> <expected_oid>`
@@ -860,30 +955,86 @@ fn atomic_write_json_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .unwrap_or_default(),
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&tmp, bytes)?;
-    if std::fs::rename(&tmp, path).is_err() {
-        // Fallback when target exists on Windows: overwrite via write then remove tmp
-        let res = std::fs::write(path, bytes);
-        let _ = std::fs::remove_file(&tmp);
-        return res;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+        let src_w: Vec<u16> = tmp.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let mv = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if mv.is_ok() {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// Real Deep-Clean deletion for Antigravity / Codex conversations (NO redundant backup files!).
-/// Deletes local brain/conversation/worktree files (via Recycle Bin or permanent delete) and
-/// removes the corresponding index entries while protecting active conversations.
+/// Re-resolves conversation targets against trusted local workspace discovery when `project_id`
+/// is provided (discarding untrusted model-supplied `workspace_path` and blocking cross-project
+/// or active conversations).
 async fn exec_delete_conversations(
     db_path: &Path,
+    project_id: Option<&str>,
     convs: &[ConversationRef],
     permanent: bool,
+    cancel: &CancellationToken,
 ) -> Result<(String, u64, Option<String>)> {
     if convs.is_empty() {
         return Err(AtlasError::InvalidArgument("未提供待清理的对话 ID".to_string()));
     }
     let convs_owned = convs.to_vec();
     let db_owned = db_path.to_path_buf();
+    let project_id_owned = project_id.map(str::to_string);
+    let cancel_c = cancel.clone();
     tokio::task::spawn_blocking(move || -> Result<(String, u64, Option<String>)> {
+        // Re-resolve trusted conversation metadata from local snapshot when scoped to a project
+        // so AI proposals cannot spoof `workspace_path`, cross-project IDs, or active sessions.
+        let trusted_map: Option<HashMap<(String, String), (Option<String>, bool)>> =
+            if let Some(pid) = &project_id_owned {
+                let snap = build_workspace_snapshot(&db_owned, None, &cancel_c)?;
+                let proj = snap.projects.into_iter().find(|p| p.project.id == *pid);
+                let Some(proj) = proj else {
+                    return Err(AtlasError::NotFound(format!(
+                        "无法核验目标项目（id={pid}）的本地会话归属，已拒绝清理"
+                    )));
+                };
+                let mut map = HashMap::new();
+                for c in proj.top_conversations {
+                    map.insert((c.source, c.id), (c.workspace_path, c.is_active_recent));
+                }
+                Some(map)
+            } else {
+                None
+            };
+
         let mut deleted_count = 0usize;
         let mut notes: Vec<String> = Vec::new();
 
@@ -901,9 +1052,34 @@ async fn exec_delete_conversations(
                 notes.push(format!("跳过非法会话 ID: {}", c.id));
                 continue;
             }
+            if c.source != "agy" && c.source != "codex" {
+                notes.push(format!("跳过不支持的会话来源: {}", c.source));
+                continue;
+            }
+
+            // Re-bind workspace_path and active check strictly to locally verified metadata!
+            let verified_workspace_path: Option<String> = if let Some(ref map) = trusted_map {
+                match map.get(&(c.source.clone(), c.id.clone())) {
+                    None => {
+                        notes.push(format!("安全拦截：会话 {} 不属于当前项目或不存在", c.id));
+                        continue;
+                    }
+                    Some((_, true)) => {
+                        notes.push(format!("已跳过活跃中的会话: {}", c.id));
+                        continue;
+                    }
+                    Some((wp, false)) => wp.clone(),
+                }
+            } else {
+                // Without project_id scoping, never blindly trust caller-supplied workspace_path.
+                None
+            };
+
+            let mut item_ok = false;
 
             if c.source == "agy" {
                 if let Some(ar) = &agy_root {
+                    let mut had_fs_err = false;
                     // 1. Delete local brain/<id>, conversations/<id>.pb, worktrees/<id>
                     for target in [
                         ar.join("brain").join(&c.id),
@@ -911,89 +1087,147 @@ async fn exec_delete_conversations(
                         ar.join("worktrees").join(&c.id),
                     ] {
                         if probe_location(&target, false).state == LocationState::Present {
-                            if let Err(e) = delete_path_guarded(Some(&db_owned), &target, permanent)
-                            {
-                                notes.push(format!("文件删除警告 ({}): {e}", target.display()));
+                            match delete_path_guarded(Some(&db_owned), &target, permanent) {
+                                Ok(()) => item_ok = true,
+                                Err(e) => {
+                                    had_fs_err = true;
+                                    notes.push(format!("文件删除警告 ({}): {e}", target.display()));
+                                }
                             }
                         }
                     }
                     // 2. Delete index rows in conversation_summaries.db
                     let db_p = ar.join("conversation_summaries.db");
                     if probe_location(&db_p, false).state == LocationState::Present {
-                        if let Ok(conn) = Connection::open(&db_p) {
-                            let _ = conn.busy_timeout(Duration::from_millis(3000));
-                            let _ = conn.execute(
-                                "DELETE FROM conversation_summaries WHERE conversation_id = ?1 OR parent_conversation_id = ?1",
-                                params![&c.id],
-                            );
-                        } else {
-                            notes.push("conversation_summaries.db 被占用，文件已删但索引行待下次刷新".to_string());
+                        match Connection::open(&db_p) {
+                            Ok(conn) => {
+                                let _ = conn.busy_timeout(Duration::from_millis(3000));
+                                match conn.execute(
+                                    "DELETE FROM conversation_summaries WHERE conversation_id = ?1 OR parent_conversation_id = ?1",
+                                    params![&c.id],
+                                ) {
+                                    Ok(n) if n > 0 => item_ok = true,
+                                    Ok(_) => {}
+                                    Err(e) => notes.push(format!("conversation_summaries.db 索引删除失败: {e}")),
+                                }
+                            }
+                            Err(_) => {
+                                notes.push("conversation_summaries.db 被占用，索引行未删除".to_string());
+                            }
                         }
                     }
-                    deleted_count += 1;
+                    if item_ok && !had_fs_err {
+                        deleted_count += 1;
+                    }
                 }
             } else if c.source == "codex" {
                 if let Some(cr) = &codex_root {
+                    let mut had_err = false;
                     // 1. Delete thread row (+ rollout jsonl if present) from state_5.sqlite
                     let db_p = cr.join("state_5.sqlite");
                     if probe_location(&db_p, false).state == LocationState::Present {
-                        if let Ok(conn) = Connection::open(&db_p) {
-                            let _ = conn.busy_timeout(Duration::from_millis(3000));
-                            // Try deleting rollout file if column exists
-                            if let Ok(rollout) = conn.query_row(
-                                "SELECT rollout_path FROM threads WHERE id = ?1",
-                                params![&c.id],
-                                |r| r.get::<_, Option<String>>(0),
-                            ) {
-                                if let Some(rp) = rollout {
-                                    let p = PathBuf::from(rp);
-                                    if probe_location(&p, false).state == LocationState::Present {
-                                        let _ = delete_path_guarded(Some(&db_owned), &p, permanent);
+                        match Connection::open(&db_p) {
+                            Ok(conn) => {
+                                let _ = conn.busy_timeout(Duration::from_millis(3000));
+                                if let Ok(rollout) = conn.query_row(
+                                    "SELECT rollout_path FROM threads WHERE id = ?1",
+                                    params![&c.id],
+                                    |r| r.get::<_, Option<String>>(0),
+                                ) {
+                                    if let Some(rp) = rollout {
+                                        let p = PathBuf::from(rp);
+                                        if probe_location(&p, false).state == LocationState::Present {
+                                            if let Err(e) = delete_path_guarded(Some(&db_owned), &p, permanent) {
+                                                had_err = true;
+                                                notes.push(format!("rollout 删除失败: {e}"));
+                                            } else {
+                                                item_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                match conn.execute("DELETE FROM threads WHERE id = ?1", params![&c.id]) {
+                                    Ok(n) if n > 0 => item_ok = true,
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        had_err = true;
+                                        notes.push(format!("state_5.sqlite 删除失败: {e}"));
                                     }
                                 }
                             }
-                            let _ = conn.execute("DELETE FROM threads WHERE id = ?1", params![&c.id]);
+                            Err(e) => {
+                                had_err = true;
+                                notes.push(format!("state_5.sqlite 打开失败: {e}"));
+                            }
                         }
                     }
                     // 2. Clean thread references in `.codex-global-state.json` atomically
                     let gs_p = cr.join(".codex-global-state.json");
                     if let Ok(bytes) = std::fs::read(&gs_p) {
                         if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            let mut changed = false;
                             if let Some(obj) = val.as_object_mut() {
                                 if let Some(assigns) = obj
                                     .get_mut("thread-project-assignments")
                                     .and_then(|v| v.as_object_mut())
                                 {
-                                    assigns.remove(&c.id);
+                                    if assigns.remove(&c.id).is_some() {
+                                        changed = true;
+                                    }
                                 }
                                 if let Some(arr) = obj
                                     .get_mut("projectless-thread-ids")
                                     .and_then(|v| v.as_array_mut())
                                 {
+                                    let before = arr.len();
                                     arr.retain(|x| x.as_str() != Some(c.id.as_str()));
+                                    if arr.len() != before {
+                                        changed = true;
+                                    }
                                 }
                             }
-                            if let Ok(new_bytes) = serde_json::to_vec_pretty(&val) {
-                                let _ = atomic_write_json_file(&gs_p, &new_bytes);
+                            if changed {
+                                if let Ok(new_bytes) = serde_json::to_vec_pretty(&val) {
+                                    if let Err(e) = atomic_write_json_file(&gs_p, &new_bytes) {
+                                        had_err = true;
+                                        notes.push(format!(".codex-global-state.json 写入失败: {e}"));
+                                    } else {
+                                        item_ok = true;
+                                    }
+                                }
                             }
                         }
                     }
-                    // 3. If it had an isolated `Documents\Codex\YYYY-MM-DD\<slug>` folder, delete that folder too
-                    if let Some(wp) = &c.workspace_path {
+                    // 3. Only delete verified isolated `Documents\Codex\YYYY-MM-DD\<slug>` folder!
+                    if let Some(wp) = &verified_workspace_path {
                         if classify_ephemeral_path(wp) == Some("codex_chat_dir") {
                             let p = PathBuf::from(wp);
                             if probe_location(&p, false).state == LocationState::Present {
-                                let _ = delete_path_guarded(Some(&db_owned), &p, permanent);
+                                if let Err(e) = delete_path_guarded(Some(&db_owned), &p, permanent) {
+                                    had_err = true;
+                                    notes.push(format!("Codex 会话目录删除失败: {e}"));
+                                } else {
+                                    item_ok = true;
+                                }
                             }
                         }
                     }
-                    deleted_count += 1;
+                    if item_ok && !had_err {
+                        deleted_count += 1;
+                    }
                 }
             }
         }
 
+        if deleted_count == 0 && !notes.is_empty() {
+            return Err(AtlasError::InvalidArgument(format!(
+                "未清理任何对话（{}）",
+                notes.join("；")
+            )));
+        }
+
         let summary = if notes.is_empty() {
-            format!("已彻底清理 {deleted_count} 条对话记录及本地产物")
+            format!("已清理 {deleted_count} 条对话记录及本地产物")
         } else {
             format!("已清理 {deleted_count} 条对话（提示：{}）", notes.join("；"))
         };
@@ -1067,36 +1301,54 @@ pub async fn gh_upload_project(
             }
         }
 
-        // 3. Check sensitive files unless explicitly allowed
+        // 3. Recursively scan ALL subdirectories (not just root!) for unignored sensitive files.
         if !allow_sensitive {
+            let mut sensitive_candidates = collect_recursive_sensitive_files(&dir, 8, 50_000);
             let gh_st = crate::workspace::check_gh_status(Some(&dir), None, &cancel_c);
-            if !gh_st.sensitive_files.is_empty() {
+            for f in gh_st.sensitive_files {
+                if !sensitive_candidates.contains(&f) {
+                    sensitive_candidates.push(f);
+                }
+            }
+            if !sensitive_candidates.is_empty() {
                 let mut check_args = vec!["check-ignore".to_string()];
-                check_args.extend(gh_st.sensitive_files.clone());
+                check_args.extend(sensitive_candidates.clone());
                 let check_out = run_user_cmd(
                     &git_exe,
                     &check_args,
                     Some(&dir),
                     Duration::from_secs(8),
                     &cancel_c,
-                );
-                let ignored_set: std::collections::HashSet<String> = check_out
-                    .map(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .map(|l| l.trim().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let exposed: Vec<String> = gh_st
-                    .sensitive_files
+                )
+                .map_err(|e| {
+                    AtlasError::Git(format!(
+                        "无法执行 git check-ignore 校验敏感文件，已按安全原则中止上传：{e}"
+                    ))
+                })?;
+                // git check-ignore returns 0 if any path is ignored, 1 if none are ignored, 128 on error.
+                if check_out.exit_code != 0 && check_out.exit_code != 1 {
+                    return Err(AtlasError::Git(format!(
+                        "git check-ignore 执行异常（exit={}），已按安全原则中止上传",
+                        check_out.exit_code
+                    )));
+                }
+                let ignored_set: std::collections::HashSet<String> =
+                    String::from_utf8_lossy(&check_out.stdout)
+                        .lines()
+                        .map(|l| l.trim().replace('\\', "/"))
+                        .collect();
+                let exposed: Vec<String> = sensitive_candidates
                     .into_iter()
-                    .filter(|f| !ignored_set.contains(f))
+                    .filter(|f| !ignored_set.contains(&f.replace('\\', "/")))
                     .collect();
                 if !exposed.is_empty() {
-                    return Err(AtlasError::InvalidArgument(format!(
-                        "安全拦截：检测到未被 .gitignore 忽略的敏感文件（{}），请先加入 .gitignore 后再上传。",
+                    let preview = if exposed.len() > 8 {
+                        format!("{} 等 {} 项", exposed[..8].join(", "), exposed.len())
+                    } else {
                         exposed.join(", ")
+                    };
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "安全拦截：检测到未被 .gitignore 忽略的敏感文件（{preview}），请先加入 .gitignore 后再上传。"
                     )));
                 }
             }
@@ -1111,13 +1363,19 @@ pub async fn gh_upload_project(
             &cancel_c,
         )?;
         if rev_out.exit_code != 0 {
-            let _ = run_user_cmd(
+            let add_out = run_user_cmd(
                 &git_exe,
                 &["add".to_string(), "-A".to_string()],
                 Some(&dir),
                 Duration::from_secs(30),
                 &cancel_c,
             )?;
+            if add_out.exit_code != 0 {
+                return Err(AtlasError::Git(format!(
+                    "git add -A 失败，已中止提交与推送：{}",
+                    redact_git_text(&String::from_utf8_lossy(&add_out.stderr))
+                )));
+            }
             let commit_out = run_user_cmd(
                 &git_exe,
                 &[
@@ -1132,7 +1390,7 @@ pub async fn gh_upload_project(
             if commit_out.exit_code != 0 {
                 return Err(AtlasError::Git(format!(
                     "自动初始化提交失败：{}",
-                    String::from_utf8_lossy(&commit_out.stderr).trim()
+                    redact_git_text(&String::from_utf8_lossy(&commit_out.stderr))
                 )));
             }
         }
@@ -1147,7 +1405,19 @@ pub async fn gh_upload_project(
         )?;
 
         if remote_out.exit_code == 0 {
-            let origin_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+            let raw_origin_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+            let safe_origin_url = sanitize_git_remote_url(&raw_origin_url);
+            // Guard against silent mismatch: if caller explicitly requested a specific repo name
+            // that does NOT match the existing `origin` repository slug, refuse silent push!
+            if let Some(req_name) = custom_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let expected_slug = sanitize_gh_repo_name(req_name).to_ascii_lowercase();
+                let existing_slug = extract_remote_repo_slug(&safe_origin_url);
+                if !existing_slug.is_empty() && existing_slug != expected_slug {
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "安全拦截：当前仓库已配置远端 origin（{safe_origin_url}），与本次确认的新建目标名称「{req_name}」不一致，已拒绝静默推送。"
+                    )));
+                }
+            }
             let push_out = run_user_cmd(
                 &git_exe,
                 &[
@@ -1160,20 +1430,24 @@ pub async fn gh_upload_project(
                 Duration::from_secs(60),
                 &cancel_c,
             )?;
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&push_out.stdout),
-                String::from_utf8_lossy(&push_out.stderr)
-            )
-            .trim()
-            .to_string();
+            let combined = redact_git_text(
+                format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&push_out.stdout),
+                    String::from_utf8_lossy(&push_out.stderr)
+                )
+                .trim(),
+            );
             if push_out.exit_code != 0 {
                 return Err(AtlasError::Git(format!("git push 失败：{combined}")));
             }
+            let public_https_url = safe_origin_url
+                .starts_with("https://")
+                .then(|| safe_origin_url.clone());
             return Ok(GhUploadResult {
                 ok: true,
-                repo_url: Some(origin_url.clone()),
-                message: format!("已推送到远端仓库：{origin_url}"),
+                repo_url: public_https_url,
+                message: format!("已推送到远端仓库：{safe_origin_url}"),
                 command_output: combined,
             });
         }
@@ -1205,7 +1479,7 @@ pub async fn gh_upload_project(
         )?;
         let stdout_s = String::from_utf8_lossy(&create_out.stdout).trim().to_string();
         let stderr_s = String::from_utf8_lossy(&create_out.stderr).trim().to_string();
-        let combined = format!("{stdout_s}\n{stderr_s}").trim().to_string();
+        let combined = redact_git_text(format!("{stdout_s}\n{stderr_s}").trim());
         if create_out.exit_code != 0 {
             return Err(AtlasError::Platform(format!(
                 "gh repo create 失败：{combined}"
@@ -1214,7 +1488,7 @@ pub async fn gh_upload_project(
         let repo_url = combined
             .split_whitespace()
             .find(|w| w.starts_with("https://github.com/"))
-            .map(|s| s.trim_end_matches('.').to_string());
+            .map(|s| sanitize_git_remote_url(s.trim_end_matches('.')));
         Ok(GhUploadResult {
             ok: true,
             repo_url: repo_url.clone(),
@@ -1228,6 +1502,113 @@ pub async fn gh_upload_project(
     })
     .await
     .map_err(|e| AtlasError::Platform(format!("gh upload task panicked: {e}")))?
+}
+
+fn is_sensitive_filename(name_lower: &str) -> bool {
+    name_lower == ".env"
+        || (name_lower.starts_with(".env.")
+            && !matches!(
+                name_lower,
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            ))
+        || name_lower.ends_with(".pem")
+        || name_lower.ends_with(".key")
+        || name_lower.ends_with(".p12")
+        || name_lower.ends_with(".pfx")
+        || matches!(
+            name_lower,
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | ".git-credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "service-account.json"
+                | "auth.json"
+        )
+}
+
+fn collect_recursive_sensitive_files(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > max_depth || visited >= max_entries {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > max_entries {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            let path = entry.path();
+            if ft.is_dir() {
+                if matches!(
+                    lower.as_str(),
+                    ".git" | "node_modules" | "target" | ".venv" | "venv" | ".next" | "dist" | "build"
+                ) {
+                    continue;
+                }
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() && is_sensitive_filename(&lower) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    found.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn sanitize_git_remote_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn extract_remote_repo_slug(safe_url: &str) -> String {
+    let tail = safe_url
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("");
+    tail.strip_suffix(".git")
+        .unwrap_or(tail)
+        .to_ascii_lowercase()
+}
+
+fn redact_git_text(raw: &str) -> String {
+    crate::maintenance::process_guard::redact_cmdline_secrets(raw)
 }
 
 fn sanitize_gh_repo_name(raw: &str) -> String {
@@ -1342,7 +1723,7 @@ pub fn validate_safe_project_delete_target(target: &Path) -> Result<()> {
 /// bidirectional user Whitelist protection (exact, descendant, and ancestor penetration).
 pub fn validate_safe_project_delete_target_with_db(db_path: &Path, target: &Path) -> Result<()> {
     validate_safe_project_delete_target(target)?;
-    if is_path_whitelisted(db_path, target) {
+    if try_is_path_whitelisted(db_path, target)? {
         return Err(AtlasError::InvalidArgument(format!(
             "白名单保护拒绝删除（含祖先目录穿透防护）：{}",
             target.display()
@@ -1464,9 +1845,10 @@ pub async fn delete_project_workspace(
             });
         }
         if !refs.is_empty() {
-            let count = refs.len();
-            match exec_delete_conversations(db_path, &refs, permanent).await {
-                Ok(_) => deleted_conversations = count,
+            match exec_delete_conversations(db_path, Some(project_id), &refs, permanent, cancel)
+                .await
+            {
+                Ok(_) => deleted_conversations = refs.len(),
                 Err(e) => warnings.push(format!("关联对话清理失败：{e}")),
             }
         }
@@ -1482,9 +1864,16 @@ pub async fn delete_project_workspace(
         .await;
     }
 
-    // 5. Remove project (+ deleted clone rows) from Atlas SQLite atomically via DbWriter
-    ids_to_remove_from_db.push(project_id.to_string());
-    let (removed_rows, db_revision) = writer.delete_projects(ids_to_remove_from_db).await?;
+    // 5. Remove project (+ deleted clone rows) from Atlas SQLite atomically via DbWriter.
+    // Only remove the main project row when the user explicitly opted to delete the main directory!
+    if options.delete_directory {
+        ids_to_remove_from_db.push(project_id.to_string());
+    }
+    let (removed_rows, db_revision) = if ids_to_remove_from_db.is_empty() {
+        (0, 0)
+    } else {
+        writer.delete_projects(ids_to_remove_from_db).await?
+    };
     let removed_from_db = removed_rows > 0;
     invalidate_project_warmup(db_path, project_id);
     for clone in &summary.attached_clones {

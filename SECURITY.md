@@ -74,9 +74,9 @@ While we work toward automated CI code signing (SignPath Foundation / Microsoft 
 Confirm via Sigstore/OIDC transparency logs that the artifact was produced unmodified by this repository's official GitHub Actions workflow:
 
 ```powershell
-gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra
-gh attestation verify RepoAstra.exe --repo repoastra/RepoAstra
-gh attestation verify astra.exe --repo repoastra/RepoAstra
+gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra --signer-workflow repoastra/RepoAstra/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+gh attestation verify RepoAstra.exe --repo repoastra/RepoAstra --signer-workflow repoastra/RepoAstra/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
+gh attestation verify astra.exe --repo repoastra/RepoAstra --signer-workflow repoastra/RepoAstra/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
 ```
 
 #### 2. Verify SHA-256 Checksums
@@ -98,7 +98,7 @@ winget install RepoAstra.RepoAstra
 ```
 
 #### 4. Build Directly From Source (Zero Binary Trust Required)
-Requires Windows 10/11 (x64), Rust 1.85+ (`edition = 2024`), Node.js 22+, and `pnpm`:
+Requires Windows 10/11 (x64), Rust 1.88+ (`edition = 2024` + `let` chains), Node.js 22+, and `pnpm`:
 
 ```powershell
 git clone https://github.com/repoastra/RepoAstra.git
@@ -106,8 +106,8 @@ cd RepoAstra
 pnpm install --frozen-lockfile
 pnpm --dir apps/desktop-ui exec tsc --noEmit
 pnpm --dir apps/desktop-ui run build
-cargo test --workspace
-cargo build --release -p atlas-desktop -p atlas-cli
+cargo test --workspace --locked
+cargo build --release --locked -p atlas-desktop -p atlas-cli
 ```
 
 Compiled binaries are emitted to `target\release\`.

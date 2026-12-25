@@ -11,7 +11,7 @@
 
 use crate::error::{AtlasError, Result};
 use crate::platform::{
-    ProcessSpec, delete_path_controlled, empty_recycle_bin, fast_list_children,
+    ProcessSpec, delete_path_guarded, empty_recycle_bin, fast_list_children,
     query_recycle_bin_stats, run_process_in_job,
 };
 use serde::{Deserialize, Serialize};
@@ -466,6 +466,15 @@ pub fn get_optimize_overview() -> OptimizeOverview {
 }
 
 pub fn run_optimize_task(task_id: &str, cancel: &CancellationToken) -> OptimizeRunResult {
+    run_optimize_task_guarded(None, task_id, cancel)
+}
+
+/// Run an Optimize task while enforcing the user Whitelist DB (when provided) and Recycle Bin default.
+pub fn run_optimize_task_guarded(
+    atlas_db_path: Option<&Path>,
+    task_id: &str,
+    cancel: &CancellationToken,
+) -> OptimizeRunResult {
     match task_id {
         "flush_dns" => {
             let exe = PathBuf::from(r"C:\Windows\System32\ipconfig.exe");
@@ -508,7 +517,8 @@ pub fn run_optimize_task(task_id: &str, cancel: &CancellationToken) -> OptimizeR
             let mut freed = 0u64;
             for f in files {
                 let sz = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-                if delete_path_controlled(&f, true).is_ok() {
+                // Route through Recycle Bin + user Whitelist guard (never hardcoded permanent=true!)
+                if delete_path_guarded(atlas_db_path, &f, false).is_ok() {
                     removed += 1;
                     freed = freed.saturating_add(sz);
                 } else {
@@ -519,9 +529,9 @@ pub fn run_optimize_task(task_id: &str, cancel: &CancellationToken) -> OptimizeR
                 task_id: task_id.to_string(),
                 ok: true,
                 message: if skipped > 0 {
-                    format!("已清理 {removed} 个缓存库（{skipped} 个正在被桌面占用已自动跳过）")
+                    format!("已将 {removed} 个缓存库移入回收站（{skipped} 个正在被占用或受白名单保护已跳过）")
                 } else {
-                    format!("已清理 {removed} 个图标/缩略图缓存库")
+                    format!("已将 {removed} 个图标/缩略图缓存库移入回收站")
                 },
                 freed_bytes: freed,
             }
@@ -554,15 +564,22 @@ pub fn run_optimize_task(task_id: &str, cancel: &CancellationToken) -> OptimizeR
                 };
             }
             let mut ok_n = 0usize;
+            let mut skipped_n = 0usize;
             for p in &broken {
-                if delete_path_controlled(Path::new(p), false).is_ok() {
+                if delete_path_guarded(atlas_db_path, Path::new(p), false).is_ok() {
                     ok_n += 1;
+                } else {
+                    skipped_n += 1;
                 }
             }
             OptimizeRunResult {
                 task_id: task_id.to_string(),
-                ok: true,
-                message: format!("已将 {ok_n} 个失效快捷方式移入回收站"),
+                ok: ok_n > 0 || skipped_n == 0,
+                message: if skipped_n > 0 {
+                    format!("已将 {ok_n} 个失效快捷方式移入回收站（跳过 {skipped_n} 个受保护项）")
+                } else {
+                    format!("已将 {ok_n} 个失效快捷方式移入回收站")
+                },
                 freed_bytes: 0,
             }
         }

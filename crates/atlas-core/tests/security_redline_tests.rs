@@ -874,3 +874,110 @@ fn t26_current_exe_ancestor_protected_even_via_dot_dot_traversal() {
     assert!(is_current_exe_inside(&disguised));
     assert!(is_hard_protected_path(&disguised).is_some());
 }
+
+#[test]
+fn t27_audit_r1_utf8_cjk_path_atomic_dir_preflight_ads_and_mixed_batch_guards() {
+    use atlas_core::maintenance::deep_clean::{DeepCleanItem, execute_deep_clean_items};
+    use atlas_core::maintenance::whitelist::lexical_normalize_windows_key;
+    use atlas_core::platform::delete_path_guarded;
+    use atlas_core::CancellationToken;
+
+    // 1. SEC-P1-1: Chinese path where byte index 8 lands inside multibyte UTF-8 char MUST NOT panic!
+    let cjk = lexical_normalize_windows_key(r"C:\中文\cache");
+    assert_eq!(cjk, r"c:\中文\cache");
+    let _ = is_hard_protected_path(Path::new(r"C:\中文\cache"));
+
+    // 2. SEC-P1-2 & SEC-P1-3: ADS, drive-relative, device namespace, and WSL UNC MUST be rejected!
+    assert!(delete_path_guarded(None, Path::new(r"C:\Temp\file.txt:stream"), false).is_err());
+    assert!(delete_path_guarded(None, Path::new(r"C:relative\dir"), false).is_err());
+    assert!(delete_path_guarded(None, Path::new(r"\\.\PhysicalDrive0"), false).is_err());
+    assert!(delete_path_guarded(None, Path::new(r"\\wsl$\Ubuntu\home\dev"), false).is_err());
+
+    // 3. SEC-P0-1: Directory containing nested AGENTS.md or .vhdx MUST be rejected ATOMICALLY
+    //    with ZERO sibling files deleted in BOTH Recycle Bin and Permanent Delete modes!
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("cache_with_secret");
+    std::fs::create_dir_all(target.join("sub")).unwrap();
+    let sibling = target.join("disposable.tmp");
+    let protected = target.join("sub").join("AGENTS.md");
+    std::fs::write(&sibling, b"keep-me-intact").unwrap();
+    std::fs::write(&protected, b"# rules").unwrap();
+
+    assert!(delete_path_guarded(None, &target, false).is_err());
+    assert!(sibling.exists(), "Recycle Bin preflight rejection MUST leave sibling files untouched");
+    assert!(protected.exists());
+
+    assert!(delete_path_guarded(None, &target, true).is_err());
+    assert!(sibling.exists(), "Permanent preflight rejection MUST leave sibling files untouched");
+    assert!(protected.exists());
+
+    // 4. SEC-P0-6 & IPC-P1-2: Mixed `empty_recycle_bin` batch AND unknown `action_kind` MUST fail closed!
+    let fake_db = dir.path().join("atlas.sqlite");
+    let mixed = vec![
+        DeepCleanItem {
+            id: "a".into(),
+            category: "system_junk".into(),
+            group: "g".into(),
+            title: "tmp".into(),
+            path: sibling.to_string_lossy().into_owned(),
+            bytes: 16,
+            file_count: 1,
+            capped: false,
+            tier: "safe".into(),
+            default_checked: true,
+            action_kind: "delete_path".into(),
+            reason: "test".into(),
+            risk_note: None,
+            last_modified_s: 0,
+            stale_days: 0,
+            is_stale_highlight: false,
+            whitelisted: false,
+        },
+        DeepCleanItem {
+            id: "rb".into(),
+            category: "system_junk".into(),
+            group: "g".into(),
+            title: "rb".into(),
+            path: String::new(),
+            bytes: 100,
+            file_count: 1,
+            capped: false,
+            tier: "review".into(),
+            default_checked: false,
+            action_kind: "empty_recycle_bin".into(),
+            reason: "test".into(),
+            risk_note: None,
+            last_modified_s: 0,
+            stale_days: 0,
+            is_stale_highlight: false,
+            whitelisted: false,
+        },
+    ];
+    let out = execute_deep_clean_items(&fake_db, &mixed, false, &CancellationToken::new());
+    assert!(out.iter().all(|o| !o.ok), "mixed empty_recycle_bin batch MUST be rejected");
+    assert!(sibling.exists(), "file must remain untouched after mixed batch rejection");
+
+    let unknown = vec![DeepCleanItem {
+        id: "u".into(),
+        category: "system_junk".into(),
+        group: "g".into(),
+        title: "u".into(),
+        path: sibling.to_string_lossy().into_owned(),
+        bytes: 16,
+        file_count: 1,
+        capped: false,
+        tier: "safe".into(),
+        default_checked: true,
+        action_kind: "mystery_future_kind".into(),
+        reason: "test".into(),
+        risk_note: None,
+        last_modified_s: 0,
+        stale_days: 0,
+        is_stale_highlight: false,
+        whitelisted: false,
+    }];
+    let out_u = execute_deep_clean_items(&fake_db, &unknown, false, &CancellationToken::new());
+    assert!(!out_u[0].ok, "unknown action_kind MUST fail closed");
+    assert!(sibling.exists());
+    atlas_core::warmup_cache::close_cache_conn(&fake_db);
+}

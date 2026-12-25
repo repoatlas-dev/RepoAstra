@@ -9,11 +9,12 @@
 
 use crate::error::{AtlasError, Result};
 use crate::maintenance::whitelist::{
-    is_hard_protected_path, is_path_whitelisted, is_whitelisted_in_slice, list_whitelist,
+    is_hard_protected_path, is_whitelisted_in_slice, list_whitelist,
 };
+use crate::model::LocationState;
 use crate::platform::path::to_win32_wide_path;
 use crate::platform::{
-    adaptive_worker_count, delete_path_controlled, fast_list_children,
+    adaptive_worker_count, delete_path_guarded, fast_list_children, probe_location,
     stream_dir_wide_nt_fast_child,
 };
 use crate::state::db::now_unix_s;
@@ -29,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -41,7 +42,9 @@ use windows::Win32::System::Ioctl::{
     FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_GET_RETRIEVAL_POINTERS, NTFS_VOLUME_DATA_BUFFER,
     RETRIEVAL_POINTERS_BUFFER, STARTING_VCN_INPUT_BUFFER,
 };
-use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::PCWSTR;
@@ -1577,34 +1580,79 @@ pub fn run_elevated_mft_scan(
         )
     })?;
 
-    if !sei.hProcess.is_invalid() && sei.hProcess != HANDLE::default() {
-        const MFT_ELEVATED_TIMEOUT_MS: u32 = 45_000;
+    if sei.hProcess.is_invalid() || sei.hProcess == HANDLE::default() {
+        let _ = std::fs::remove_file(&out_file);
+        return Err(AtlasError::Platform(
+            "无法获取 MFT 提权扫描进程句柄，已中止读取临时结果。".to_string(),
+        ));
+    }
+
+    {
+        // Parent timeout (48s) strictly exceeds child helper scan budget (40s) so JSON write+flush completes cleanly.
+        const MFT_ELEVATED_TIMEOUT_MS: u32 = 48_000;
         let ph = RawHandle(sei.hProcess);
         let wait_res = unsafe { WaitForSingleObject(ph.0, MFT_ELEVATED_TIMEOUT_MS) };
         if wait_res == WAIT_TIMEOUT {
-            unsafe {
-                let _ = TerminateProcess(ph.0, 124);
+            let term_ok = unsafe { TerminateProcess(ph.0, 124).is_ok() };
+            if term_ok {
+                let _ = unsafe { WaitForSingleObject(ph.0, 3_000) };
             }
             let _ = std::fs::remove_file(&out_file);
-            return Err(AtlasError::Platform(
-                "MFT 极速扫描超时（超过 45 秒），已安全终止并可改用免提权扫描模式。".to_string(),
-            ));
+            return Err(AtlasError::Platform(if term_ok {
+                "MFT 极速扫描超时（超过 48 秒），已终止提权子进程，可改用免提权扫描模式。".to_string()
+            } else {
+                "MFT 极速扫描超时（超过 48 秒），终止提权子进程返回异常，已中止读取结果。".to_string()
+            }));
         }
-        if wait_res == WAIT_FAILED {
+        if wait_res != WAIT_OBJECT_0 || wait_res == WAIT_FAILED {
             let _ = std::fs::remove_file(&out_file);
             return Err(AtlasError::Platform(
                 "等待 MFT 极速扫描进程失败，请重试或改用免提权扫描模式。".to_string(),
             ));
         }
+
+        let mut exit_code = 1u32;
+        if unsafe { GetExitCodeProcess(ph.0, &mut exit_code) }.is_err() || exit_code != 0 {
+            let _ = std::fs::remove_file(&out_file);
+            return Err(AtlasError::Platform(format!(
+                "MFT 极速扫描子进程异常退出（exit={exit_code}），可能不是 NTFS 卷或权限/安全检查未通过。"
+            )));
+        }
     }
 
-    let raw = std::fs::read_to_string(&out_file).map_err(|_| {
-        AtlasError::Platform("MFT 极速扫描未能生成结果（可能不是 NTFS 卷或权限被拒）".to_string())
-    })?;
+    // Verify output file is a regular non-reparse, non-cloud file before reading, and ALWAYS clean up.
+    let out_probe = probe_location(&out_file, false);
+    if out_probe.state != LocationState::Present
+        || out_probe.is_dir
+        || out_probe.is_reparse_point
+        || out_probe.is_cloud_placeholder
+    {
+        let _ = std::fs::remove_file(&out_file);
+        return Err(AtlasError::Platform(
+            "MFT 极速扫描输出文件校验失败（缺失或为重解析点/非普通文件）".to_string(),
+        ));
+    }
+
+    let read_res = std::fs::read_to_string(&out_file);
     let _ = std::fs::remove_file(&out_file);
+    let raw = read_res.map_err(|_| {
+        AtlasError::Platform("MFT 极速扫描未能读取结果文件（可能已被清理或权限被拒）".to_string())
+    })?;
 
     let mut tree: CachedAnalyzeTree = serde_json::from_str(&raw)
         .map_err(|e| AtlasError::Platform(format!("解析 MFT 扫描结果失败：{e}")))?;
+    let expected_prefix = format!("{}:\\", drive_letter.to_ascii_lowercase());
+    if !tree
+        .root_key
+        .to_ascii_lowercase()
+        .starts_with(&expected_prefix)
+    {
+        return Err(AtlasError::Platform(format!(
+            "MFT 扫描结果盘符不匹配（预期 {}:\\，实际 {}）",
+            drive_letter.to_ascii_uppercase(),
+            tree.root_key
+        )));
+    }
     tree.rebuild_index();
 
     let desired_key = target_path
@@ -1649,17 +1697,7 @@ pub fn delete_analyze_target(
     permanent: bool,
 ) -> Result<String> {
     let p = Path::new(path);
-    if let Some(reason) = is_hard_protected_path(p) {
-        return Err(AtlasError::InvalidArgument(format!(
-            "红线保护拒绝删除（{reason}）：{path}"
-        )));
-    }
-    if is_path_whitelisted(atlas_db_path, p) {
-        return Err(AtlasError::InvalidArgument(format!(
-            "该路径已加入白名单，跳过删除：{path}"
-        )));
-    }
-    delete_path_controlled(p, permanent)?;
+    delete_path_guarded(Some(atlas_db_path), p, permanent)?;
     invalidate_mem_trees_containing(path);
     Ok(if permanent {
         format!("已永久删除：{path}")

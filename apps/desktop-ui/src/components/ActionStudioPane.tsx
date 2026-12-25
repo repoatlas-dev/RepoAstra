@@ -1,4 +1,4 @@
-﻿import { forwardRef, useMemo, useRef, useState } from "react";
+﻿import { forwardRef, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -219,10 +219,14 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
       else next.add(id);
       setSafeTouched(true);
       setCheckedSafeIds(next);
+      setConfirmPending(null);
+      setOneTimePermanent(false);
     };
 
     const toggleAllSafe = () => {
       setSafeTouched(true);
+      setConfirmPending(null);
+      setOneTimePermanent(false);
       if (activeSafeSet.size === safeItems.length) {
         setCheckedSafeIds(new Set());
       } else {
@@ -231,6 +235,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
     };
 
     const toggleReview = (id: string) => {
+      setConfirmPending(null);
+      setOneTimePermanent(false);
       setCheckedReviewIds((prev) => {
         const next = new Set(prev);
         if (next.has(id)) next.delete(id);
@@ -238,6 +244,16 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
         return next;
       });
     };
+
+    const effectiveActionsSig = useMemo(
+      () => effectiveActions.map((a) => `${a.id}:${a.target_path ?? ""}:${a.branch_ref ?? ""}`).join("|"),
+      [effectiveActions],
+    );
+
+    useEffect(() => {
+      setConfirmPending(null);
+      setOneTimePermanent(false);
+    }, [mode, effectiveActionsSig]);
 
     const safeSelectedItems = safeItems.filter((s) => activeSafeSet.has(s.id));
     const safeSelectedBytes = safeSelectedItems.reduce(
@@ -331,76 +347,105 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
         <div className="atlas-scroll flex-1 overflow-y-auto px-4 py-4">
           {/* Inline confirmation banner with non-sticky one-time permanent delete */}
           {confirmPending ? (
-            <div
-              role="alert"
-              className="mb-5 space-y-2.5 p-3.5 text-[12px]"
-              style={{
-                backgroundColor: "var(--danger-bg)",
-                border: "1px solid var(--danger-text)",
-              }}
-            >
-              <div
-                className="font-semibold"
-                style={{ color: "var(--danger-text)" }}
-              >
-                {t("studio.confirmTitle", {
-                  verb: deleteVerb,
-                  count: confirmPending.items.length,
-                })}
-              </div>
-              <p className="text-[12px]" style={{ color: "var(--ink)" }}>
-                {confirmPending.label} {t("studio.noExtraBackup")}
-              </p>
-              <label
-                className="flex cursor-pointer items-start gap-2 text-[11.5px]"
-                style={{
-                  color: oneTimePermanent ? "var(--danger-text)" : "var(--ink)",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={oneTimePermanent}
-                  onChange={(e) => setOneTimePermanent(e.target.checked)}
-                  className="mt-0.5 shrink-0"
-                />
-                <span>{t("common.permanentOneTime")}</span>
-              </label>
-              <div className="flex justify-end gap-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmPending(null);
-                    setOneTimePermanent(false);
-                  }}
-                  className="h-7 px-2.5 text-[12px]"
+            (() => {
+              const hasNonRecyclable = confirmPending.items.some(
+                (it) =>
+                  it.action_type === "delete_branch" ||
+                  it.action_type === "delete_conversations",
+              );
+              const hasRecyclableFs = confirmPending.items.some(
+                (it) =>
+                  it.action_type === "clean_cache_dir" ||
+                  it.action_type === "clean_ephemeral_clone",
+              );
+              const effectiveVerb = hasRecyclableFs
+                ? deleteVerb
+                : t("studio.verbPermanent");
+              return (
+                <div
+                  role="alert"
+                  className="mb-5 space-y-2.5 p-3.5 text-[12px]"
                   style={{
-                    border: "1px solid var(--hairline-strong)",
-                    color: "var(--ink)",
+                    backgroundColor: "var(--danger-bg)",
+                    border: "1px solid var(--danger-text)",
                   }}
                 >
-                  {t("common.cancel")}
-                </button>
-                <button
-                  type="button"
-                  disabled={executing}
-                  onClick={() => {
-                    const todo = confirmPending.items;
-                    const perm = oneTimePermanent;
-                    const map = new Map<string, ActionItem>();
-                    for (const it of todo) map.set(it.id, it);
-                    attemptedItemsRef.current = map;
-                    setConfirmPending(null);
-                    setOneTimePermanent(false);
-                    setCheckedReviewIds(new Set());
-                    onExecuteItems(todo, perm);
-                  }}
-                  className="h-7 px-3 text-[12px] font-medium text-white"
-                  style={{ backgroundColor: "var(--danger-solid)" }}
-                >
-                  {t("studio.confirmBtn", { verb: deleteVerb })}
-                </button>
-              </div>
-            </div>
+                  <div
+                    className="font-semibold"
+                    style={{ color: "var(--danger-text)" }}
+                  >
+                    {t("studio.confirmTitle", {
+                      verb: effectiveVerb,
+                      count: confirmPending.items.length,
+                    })}
+                  </div>
+                  <p className="text-[12px]" style={{ color: "var(--ink)" }}>
+                    {confirmPending.label} {t("studio.noExtraBackup")}
+                  </p>
+                  {hasNonRecyclable ? (
+                    <p
+                      className="text-[11.5px]"
+                      style={{ color: "var(--danger-text)" }}
+                    >
+                      {t("studio.confirmNonRecyclableNote")}
+                    </p>
+                  ) : null}
+                  {hasRecyclableFs ? (
+                    <label
+                      className="flex cursor-pointer items-start gap-2 text-[11.5px]"
+                      style={{
+                        color: oneTimePermanent
+                          ? "var(--danger-text)"
+                          : "var(--ink)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={oneTimePermanent}
+                        onChange={(e) => setOneTimePermanent(e.target.checked)}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <span>{t("common.permanentOneTime")}</span>
+                    </label>
+                  ) : null}
+                  <div className="flex justify-end gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmPending(null);
+                        setOneTimePermanent(false);
+                      }}
+                      className="h-7 px-2.5 text-[12px]"
+                      style={{
+                        border: "1px solid var(--hairline-strong)",
+                        color: "var(--ink)",
+                      }}
+                    >
+                      {t("common.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={executing}
+                      onClick={() => {
+                        const todo = confirmPending.items;
+                        const perm = hasRecyclableFs ? oneTimePermanent : false;
+                        const map = new Map<string, ActionItem>();
+                        for (const it of todo) map.set(it.id, it);
+                        attemptedItemsRef.current = map;
+                        setConfirmPending(null);
+                        setOneTimePermanent(false);
+                        setCheckedReviewIds(new Set());
+                        onExecuteItems(todo, perm);
+                      }}
+                      className="h-7 px-3 text-[12px] font-medium text-white"
+                      style={{ backgroundColor: "var(--danger-solid)" }}
+                    >
+                      {t("studio.confirmBtn", { verb: effectiveVerb })}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()
           ) : null}
 
           {/* Execution Receipts + Share Receipt Button */}

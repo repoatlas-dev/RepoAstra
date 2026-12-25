@@ -31,6 +31,7 @@ pub use self::windows::quota::{
 };
 #[cfg(windows)]
 pub use self::windows::recycle::{
-    delete_path_controlled, empty_recycle_bin, is_current_exe_inside, is_dangerous_root_path,
-    move_batch_to_recycle_bin, move_to_recycle_bin, query_recycle_bin_stats,
+    delete_path_controlled, delete_path_guarded, empty_recycle_bin, is_current_exe_inside,
+    is_dangerous_root_path, move_batch_to_recycle_bin, move_to_recycle_bin,
+    query_recycle_bin_stats, validate_delete_gate,
 };

@@ -16,7 +16,7 @@ Use this skill whenever the user wants to:
 
 ## Core Safety Guarantees
 
-- **Strictly dry-run by default**: `astra zombies`, `astra ai-storage`, `astra receipt`, `astra clean`, `astra analyze`, `astra status`, `astra apps`, `astra optimize`, and `astra whitelist list` NEVER delete files, compact databases, or terminate processes unless explicit opt-in flags (`--apply`, `--compact-vscdb`, `--run`) are passed **after explicit human confirmation**.
+- **Strictly dry-run on user targets by default**: `astra zombies`, `astra ai-storage`, `astra receipt`, `astra clean`, `astra analyze`, `astra status`, `astra apps`, `astra optimize`, and `astra whitelist list` NEVER delete user files, compact databases, or terminate processes unless explicit opt-in flags (`--apply`, `--compact-vscdb`, `--run`) are passed **after explicit human confirmation** (note: `clean`/`analyze` may update RepoAstra's internal local cache database).
 - **Zero silent auto-killing**: `astra zombies` classifies candidates into `L1 (ConfirmedZombie)`, `L2 (NeedsReview)`, and `L3 (ObserveOnly)`. Agents MUST present the redacted candidate list first and NEVER pass `--apply` without user approval. Termination enforces a Triple-Verification Kill Gate (`PID` + `GetProcessTimes` creation timestamp + hard immunity for OS core processes, active IDE hosts, and the caller's own ancestor chain). Command lines are automatically scrubbed of secrets (`sk-`, `ghp_`, `Bearer`, `--token`, `--api-key`, `KEY=`).
 - **Zero row deletion on `state.vscdb`**: `astra ai-storage` NEVER runs `DELETE` on user tables in Cursor/VS Code `state.vscdb`. Opt-in compaction runs freelist-only `VACUUM INTO` behind 4 mandatory gates: cloud-placeholder check, 0-lock verification (never force-kills an open IDE), `>= 1.35x` free disk space (supports `--temp-dir` on another drive such as `D:\Temp` when `C:\` is nearly full), and backup snapshot + `PRAGMA integrity_check`.
 - **Bidirectional hardcoded red-lines + user Whitelist**: Enforced at the single deletion gate in `atlas-core` (canonicalized paths against `..` and 8.3 short names, ancestor-directory traversal protection, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `.claude/settings.json`, `CLAUDE.md`, `.codex/config.toml`, `.gemini/config`, `AGENTS.md`, `SKILL.md`, `state.vscdb`, `*.vhdx`/`*.vhd`, LM Studio `backends/`, OS roots, running binary directory, NTFS junction non-traversal, cloud placeholder skip, and user-whitelisted paths).
@@ -85,7 +85,7 @@ astra --json apps --search "cursor" --leftovers
 
 # Safe Windows maintenance tasks & StartupApproved items audit (dry-run list)
 astra --json optimize
-# Run a specific reversible maintenance task (flush_dns | rebuild_icon_thumb_cache | empty_recycle_bin | clean_broken_shortcuts)
+# Run a specific task (reversible: flush_dns | rebuild_icon_thumb_cache | clean_broken_shortcuts; irreversible, requires explicit confirmation: empty_recycle_bin)
 astra --json optimize --run flush_dns
 
 # Whitelist management

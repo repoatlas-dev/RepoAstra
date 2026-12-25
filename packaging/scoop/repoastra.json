@@ -15,10 +15,6 @@
     "bin": [
         "RepoAstra.exe",
         "astra.exe",
-        [
-            "astra.exe",
-            "repoastra"
-        ],
         "atlas.exe"
     ],
     "shortcuts": [

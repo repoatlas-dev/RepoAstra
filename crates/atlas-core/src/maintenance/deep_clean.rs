@@ -16,13 +16,13 @@ use crate::maintenance::whitelist::{
     hardcoded_protected_zones_summary, is_hard_protected_path, is_whitelisted_in_slice,
 };
 use crate::platform::{
-    adaptive_worker_count, delete_path_controlled, empty_recycle_bin, fast_dir_stats_with_workers,
+    adaptive_worker_count, delete_path_guarded, empty_recycle_bin, fast_dir_stats_with_workers,
     fast_list_children, move_batch_to_recycle_bin, query_recycle_bin_stats,
 };
 use crate::state::db::now_unix_s;
 use crate::warmup_cache::{
     WhitelistEntry, list_whitelist_entries, load_maintenance_cache_json,
-    save_maintenance_cache_json,
+    save_maintenance_cache_json, try_list_whitelist_entries,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1074,10 +1074,11 @@ pub fn scan_deep_clean(atlas_db_path: &Path, cancel: &CancellationToken) -> Deep
 /// Delete children inside a cache directory (e.g. `%TEMP%`, Browser `Cache_Data`), gracefully
 /// skipping locked/in-use children and strictly honoring hardcoded red-lines + whitelist.
 fn clean_dir_contents_safe(
+    atlas_db_path: &Path,
     dir: &Path,
     permanent: bool,
     whitelist: &[WhitelistEntry],
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, u64)> {
     if let Some(reason) = is_hard_protected_path(dir) {
         return Err(AtlasError::InvalidArgument(format!(
             "安全拒绝（{reason}）：{}",
@@ -1092,9 +1093,12 @@ fn clean_dir_contents_safe(
     }
 
     let Some(children) = fast_list_children(dir) else {
-        return Ok((0, 0));
+        return Err(AtlasError::Platform(format!(
+            "无法完整枚举目录内容，已中止清理：{}",
+            dir.display()
+        )));
     };
-    let mut targets: Vec<PathBuf> = Vec::with_capacity(children.len());
+    let mut targets: Vec<(PathBuf, u64)> = Vec::with_capacity(children.len());
     let mut skipped_protected = 0usize;
     for ch in children {
         if ch.is_reparse_point || ch.is_cloud_placeholder {
@@ -1108,22 +1112,32 @@ fn clean_dir_contents_safe(
             skipped_protected += 1;
             continue;
         }
-        targets.push(p);
+        let est = if ch.allocated_size > 0 {
+            ch.allocated_size
+        } else {
+            ch.logical_size
+        };
+        targets.push((p, est));
     }
 
     if targets.is_empty() {
-        return Ok((0, skipped_protected));
+        return Ok((0, skipped_protected, 0));
     }
 
     let mut ok_count = 0usize;
     let mut locked_count = skipped_protected;
+    let mut freed_bytes = 0u64;
 
     if !permanent {
-        let batch_res = move_batch_to_recycle_bin(&targets);
+        let target_paths: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
+        let batch_res = move_batch_to_recycle_bin(&target_paths);
         let mut recycle_aborted = false;
-        for r in batch_res {
+        for (idx, r) in batch_res.into_iter().enumerate() {
             match r {
-                Ok(()) => ok_count += 1,
+                Ok(()) => {
+                    ok_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(targets[idx].1);
+                }
                 Err(e) => {
                     if e.to_string().contains("回收站中止") {
                         recycle_aborted = true;
@@ -1139,25 +1153,68 @@ fn clean_dir_contents_safe(
             ));
         }
     } else {
-        for p in &targets {
-            match delete_path_controlled(p, true) {
-                Ok(()) => ok_count += 1,
+        for (p, est) in &targets {
+            match delete_path_guarded(Some(atlas_db_path), p, true) {
+                Ok(()) => {
+                    ok_count += 1;
+                    freed_bytes = freed_bytes.saturating_add(*est);
+                }
                 Err(_) => locked_count += 1,
             }
         }
     }
 
-    Ok((ok_count, locked_count))
+    Ok((ok_count, locked_count, freed_bytes))
 }
 
-/// Execute user-selected `DeepCleanItem`s with full red-line + whitelist enforcement.
+/// Execute user-selected `DeepCleanItem`s with full red-line + fail-closed whitelist enforcement.
 pub fn execute_deep_clean_items(
     atlas_db_path: &Path,
     items: &[DeepCleanItem],
     permanent: bool,
     cancel: &CancellationToken,
 ) -> Vec<DeepCleanOutcome> {
-    let whitelist = list_whitelist_entries(atlas_db_path);
+    let whitelist = match try_list_whitelist_entries(atlas_db_path) {
+        Ok(w) => w,
+        Err(e) => {
+            return items
+                .iter()
+                .map(|it| DeepCleanOutcome {
+                    id: it.id.clone(),
+                    title: it.title.clone(),
+                    ok: false,
+                    message: format!("白名单数据库读取失败，已按安全原则拒绝全部清理（fail-closed）：{e}"),
+                    freed_bytes: 0,
+                    retry_permanent_eligible: false,
+                })
+                .collect();
+        }
+    };
+
+    // Guard against mixed Recycle Bin batch: NEVER empty the Recycle Bin in the same batch as
+    // normal delete items (otherwise freshly recycled items get permanently destroyed!).
+    let has_empty_rb = items.iter().any(|it| it.action_kind == "empty_recycle_bin");
+    let has_normal_delete = items.iter().any(|it| {
+        matches!(
+            it.action_kind.as_str(),
+            "delete_dir_contents" | "delete_path" | "delete_file" | "delete_dir"
+        )
+    });
+    if has_empty_rb && has_normal_delete {
+        return items
+            .iter()
+            .map(|it| DeepCleanOutcome {
+                id: it.id.clone(),
+                title: it.title.clone(),
+                ok: false,
+                message: "安全拦截：禁止将「清空回收站」与普通删除项混合提交（避免刚移入回收站的文件被立即永久清空），请单独执行清空回收站。"
+                    .to_string(),
+                freed_bytes: 0,
+                retry_permanent_eligible: false,
+            })
+            .collect();
+    }
+
     let mut outcomes = Vec::with_capacity(items.len());
 
     for it in items {
@@ -1186,13 +1243,14 @@ pub fn execute_deep_clean_items(
         }
 
         if it.action_kind == "empty_recycle_bin" {
+            let (actual_rb_bytes, _) = query_recycle_bin_stats();
             match empty_recycle_bin() {
                 Ok(()) => outcomes.push(DeepCleanOutcome {
                     id: it.id.clone(),
                     title: it.title.clone(),
                     ok: true,
                     message: "已清空 Windows 回收站".to_string(),
-                    freed_bytes: it.bytes,
+                    freed_bytes: actual_rb_bytes,
                     retry_permanent_eligible: false,
                 }),
                 Err(e) => outcomes.push(DeepCleanOutcome {
@@ -1204,6 +1262,22 @@ pub fn execute_deep_clean_items(
                     retry_permanent_eligible: false,
                 }),
             }
+            continue;
+        }
+
+        // Strict allowlist of executable delete action_kinds — unknown action_kind fails closed!
+        if !matches!(
+            it.action_kind.as_str(),
+            "delete_dir_contents" | "delete_path" | "delete_file" | "delete_dir"
+        ) {
+            outcomes.push(DeepCleanOutcome {
+                id: it.id.clone(),
+                title: it.title.clone(),
+                ok: false,
+                message: format!("安全拦截：不支持的清理操作类型 action_kind={}", it.action_kind),
+                freed_bytes: 0,
+                retry_permanent_eligible: false,
+            });
             continue;
         }
 
@@ -1232,31 +1306,59 @@ pub fn execute_deep_clean_items(
         }
 
         let res = if it.action_kind == "delete_dir_contents" {
-            clean_dir_contents_safe(&target, permanent, &whitelist).map(|(ok_n, skip_n)| {
-                let verb = if permanent { "永久清理" } else { "移入回收站" };
-                if skip_n > 0 {
-                    format!("已{verb} {ok_n} 项（跳过 {skip_n} 个占用中或受保护文件）")
-                } else {
-                    format!("已{verb} {ok_n} 项")
-                }
-            })
+            clean_dir_contents_safe(atlas_db_path, &target, permanent, &whitelist).map(
+                |(ok_n, skip_n, actual_freed)| {
+                    let verb = if permanent { "永久清理" } else { "移入回收站" };
+                    let msg = if skip_n > 0 {
+                        format!("已{verb} {ok_n} 项（跳过 {skip_n} 个占用中或受保护文件）")
+                    } else {
+                        format!("已{verb} {ok_n} 项")
+                    };
+                    let reported = if skip_n == 0 && ok_n > 0 {
+                        actual_freed.max(it.bytes)
+                    } else {
+                        actual_freed.min(it.bytes)
+                    };
+                    (msg, reported, ok_n > 0 || skip_n == 0)
+                },
+            )
         } else {
-            delete_path_controlled(&target, permanent).map(|()| {
-                if permanent {
+            // Re-verify Ollama orphan blobs against a live manifest DAG before deleting (AIS-P0-11)!
+            if it.id.starts_with("ai-ollama-") && it.action_kind == "delete_file" {
+                if let Err(reason) =
+                    crate::maintenance::ai_storage::reverify_ollama_cleanup_file(&target)
+                {
+                    outcomes.push(DeepCleanOutcome {
+                        id: it.id.clone(),
+                        title: it.title.clone(),
+                        ok: false,
+                        message: format!("安全复核拦截（Ollama 模型清单已变更或无法证明孤儿）：{reason}"),
+                        freed_bytes: 0,
+                        retry_permanent_eligible: false,
+                    });
+                    continue;
+                }
+            }
+            let pre_bytes = std::fs::metadata(&target)
+                .map(|m| if m.is_file() { m.len() } else { it.bytes })
+                .unwrap_or(it.bytes);
+            delete_path_guarded(Some(atlas_db_path), &target, permanent).map(|()| {
+                let msg = if permanent {
                     "已永久删除".to_string()
                 } else {
                     "已移入 Windows 回收站".to_string()
-                }
+                };
+                (msg, pre_bytes, true)
             })
         };
 
         match res {
-            Ok(msg) => outcomes.push(DeepCleanOutcome {
+            Ok((msg, freed_bytes, did_work)) => outcomes.push(DeepCleanOutcome {
                 id: it.id.clone(),
                 title: it.title.clone(),
-                ok: true,
+                ok: did_work,
                 message: msg,
-                freed_bytes: it.bytes,
+                freed_bytes: if did_work { freed_bytes } else { 0 },
                 retry_permanent_eligible: false,
             }),
             Err(e) => {

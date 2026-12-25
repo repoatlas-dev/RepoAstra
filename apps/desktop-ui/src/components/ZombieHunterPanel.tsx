@@ -52,22 +52,19 @@ export function ZombieHunterPanel({
 }: ZombieHunterPanelProps) {
   const { locale, isZh, t } = useI18n();
   const [tierTab, setTierTab] = useState<"L1" | "L2" | "L3">("L1");
-  const [checkedPids, setCheckedPids] = useState<Set<number>>(() => new Set());
-  const [expandedPids, setExpandedPids] = useState<Set<number>>(
+  // Identity-bound selection keys (`${pid}:${creation_ft}`), ALWAYS empty on fresh scan!
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(
     () => new Set(),
   );
   const [confirmPending, setConfirmPending] = useState(false);
 
-  // Sync default-checked L1 items whenever a fresh snapshot arrives (L2 & L3 NEVER auto-checked!)
+  const itemKey = (it: ZombieProcessItem): string =>
+    `${it.pid}:${String(it.creation_ft)}`;
+
+  // Always reset selection to empty when a fresh snapshot arrives (ZERO hidden auto-selected L1 items!)
   useEffect(() => {
-    if (!snapshot) return;
-    setCheckedPids(
-      new Set(
-        snapshot.items
-          .filter((it) => normalizeZombieTier(it.tier) === "L1")
-          .map((it) => it.pid),
-      ),
-    );
+    setCheckedKeys(new Set());
     setConfirmPending(false);
   }, [snapshot]);
 
@@ -82,33 +79,66 @@ export function ZombieHunterPanel({
 
   const visibleItems = partitioned[tierTab];
 
+  const killableL1Items = useMemo(
+    () => partitioned.L1.filter((i) => i.killable !== false),
+    [partitioned.L1],
+  );
+
   const selectedItems = useMemo(() => {
     return (snapshot?.items ?? []).filter(
       (i) =>
-        normalizeZombieTier(i.tier) !== "L3" && checkedPids.has(i.pid),
+        normalizeZombieTier(i.tier) !== "L3" &&
+        i.killable !== false &&
+        checkedKeys.has(itemKey(i)),
     );
-  }, [snapshot, checkedPids]);
+  }, [snapshot, checkedKeys]);
+
+  const selectedSig = useMemo(
+    () => selectedItems.map((i) => itemKey(i)).join("|"),
+    [selectedItems],
+  );
+
+  useEffect(() => {
+    setConfirmPending(false);
+  }, [selectedSig]);
 
   const selectedBytes = selectedItems.reduce(
     (sum, i) => sum + (i.tree_rss_bytes || i.rss_bytes),
     0,
   );
 
-  const togglePid = (pid: number) => {
+  const allL1Selected =
+    killableL1Items.length > 0 &&
+    killableL1Items.every((it) => checkedKeys.has(itemKey(it)));
+
+  const toggleSelectAllL1 = () => {
     setConfirmPending(false);
-    setCheckedPids((prev) => {
+    setCheckedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(pid)) next.delete(pid);
-      else next.add(pid);
+      if (allL1Selected) {
+        for (const it of killableL1Items) next.delete(itemKey(it));
+      } else {
+        for (const it of killableL1Items) next.add(itemKey(it));
+      }
       return next;
     });
   };
 
-  const toggleExpand = (pid: number) => {
-    setExpandedPids((prev) => {
+  const toggleItemKey = (key: string) => {
+    setConfirmPending(false);
+    setCheckedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(pid)) next.delete(pid);
-      else next.add(pid);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleExpand = (key: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
@@ -120,6 +150,7 @@ export function ZombieHunterPanel({
       expected_creation_ft: it.creation_ft,
       expected_exe_name: it.exe_name,
       kill_tree: true,
+      expected_descendant_pids: it.descendant_pids,
     }));
     setConfirmPending(false);
     onKillTargets(targets);
@@ -293,26 +324,48 @@ export function ZombieHunterPanel({
               </div>
             </div>
 
-            {selectedItems.length > 0 && !confirmPending ? (
-              <button
-                type="button"
-                disabled={killing}
-                onClick={() => setConfirmPending(true)}
-                className="atlas-btn-primary flex h-7 shrink-0 items-center gap-1.5 px-3 text-[11.5px] font-medium tabular-nums"
-              >
-                {killing ? (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Skull className="h-3 w-3" aria-hidden="true" />
-                )}
-                <span>
-                  {t("zombie.terminateBtn", {
-                    count: selectedItems.length,
-                    size: formatBytes(selectedBytes),
-                  })}
-                </span>
-              </button>
-            ) : null}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {killableL1Items.length > 0 ? (
+                <button
+                  type="button"
+                  disabled={killing}
+                  onClick={toggleSelectAllL1}
+                  className="flex h-7 items-center px-2.5 text-[11.5px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+                  style={{
+                    border: "1px solid var(--hairline-strong)",
+                    color: "var(--ink)",
+                  }}
+                >
+                  {allL1Selected
+                    ? t("zombie.clearSelection")
+                    : t("zombie.selectAllL1")}
+                </button>
+              ) : null}
+
+              {selectedItems.length > 0 && !confirmPending ? (
+                <button
+                  type="button"
+                  disabled={killing}
+                  onClick={() => setConfirmPending(true)}
+                  className="atlas-btn-primary flex h-7 shrink-0 items-center gap-1.5 px-3 text-[11.5px] font-medium tabular-nums"
+                >
+                  {killing ? (
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Skull className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>
+                    {t("zombie.terminateBtn", {
+                      count: selectedItems.length,
+                      size: formatBytes(selectedBytes),
+                    })}
+                  </span>
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {/* Explicit Human Confirmation Bar (Zero Silent Auto-Kill!) */}
@@ -331,12 +384,25 @@ export function ZombieHunterPanel({
                   style={{ color: "var(--danger-text)" }}
                   aria-hidden="true"
                 />
-                <span style={{ color: "var(--ink)" }}>
-                  {t("zombie.confirmBanner", {
-                    count: selectedItems.length,
-                    size: formatBytes(selectedBytes),
-                  })}
-                </span>
+                <div style={{ color: "var(--ink)" }}>
+                  <div>
+                    {t("zombie.confirmBanner", {
+                      count: selectedItems.length,
+                      size: formatBytes(selectedBytes),
+                    })}
+                  </div>
+                  <div
+                    className="font-mono-code mt-1 text-[11px]"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    {selectedItems
+                      .map(
+                        (s) =>
+                          `[${normalizeZombieTier(s.tier)}] ${s.mcp_server_name || s.exe_name} (PID ${s.pid})`,
+                      )
+                      .join(" · ")}
+                  </div>
+                </div>
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <button
@@ -386,18 +452,44 @@ export function ZombieHunterPanel({
                   label: t("zombie.tab.l3", { count: partitioned.L3.length }),
                 },
               ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={tierTab === tab.id}
-                onClick={() => setTierTab(tab.id)}
-                className="atlas-tab"
-              >
-                {tab.label}
-              </button>
-            ))}
+            ).map((tab) => {
+              const tabOrder: readonly ("L1" | "L2" | "L3")[] = [
+                "L1",
+                "L2",
+                "L3",
+              ];
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tierTab === tab.id}
+                  tabIndex={tierTab === tab.id ? 0 : -1}
+                  onClick={() => setTierTab(tab.id)}
+                  onKeyDown={(e) => {
+                    const idx = tabOrder.indexOf(tab.id);
+                    if (e.key === "ArrowRight") {
+                      e.preventDefault();
+                      setTierTab(tabOrder[(idx + 1) % tabOrder.length]);
+                    } else if (e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      setTierTab(
+                        tabOrder[(idx - 1 + tabOrder.length) % tabOrder.length],
+                      );
+                    } else if (e.key === "Home") {
+                      e.preventDefault();
+                      setTierTab("L1");
+                    } else if (e.key === "End") {
+                      e.preventDefault();
+                      setTierTab("L3");
+                    }
+                  }}
+                  className="atlas-tab"
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
 
           {/* Flat 1px Process Rows */}
@@ -411,10 +503,11 @@ export function ZombieHunterPanel({
           ) : (
             <div>
               {visibleItems.map((item) => {
+                const key = itemKey(item);
                 const normTier = normalizeZombieTier(item.tier);
                 const disabled = normTier === "L3" || item.killable === false;
-                const checked = !disabled && checkedPids.has(item.pid);
-                const expanded = expandedPids.has(item.pid);
+                const checked = !disabled && checkedKeys.has(key);
+                const expanded = expandedKeys.has(key);
                 const reasonText = isZh
                   ? item.reason_zh || item.reason_en
                   : item.reason_en || item.reason_zh;
@@ -429,7 +522,7 @@ export function ZombieHunterPanel({
 
                 return (
                   <div
-                    key={`${item.pid}:${item.creation_ft}`}
+                    key={key}
                     className="group px-2 py-2.5 transition-colors hover:bg-[var(--hover)]"
                     style={{ borderBottom: "1px solid var(--hairline)" }}
                   >
@@ -438,7 +531,7 @@ export function ZombieHunterPanel({
                         type="checkbox"
                         disabled={disabled}
                         checked={checked}
-                        onChange={() => togglePid(item.pid)}
+                        onChange={() => toggleItemKey(key)}
                         aria-label={`${displayTitle} (PID ${item.pid})`}
                         className="atlas-row-checkbox mt-0.5 shrink-0"
                       />
@@ -536,7 +629,7 @@ export function ZombieHunterPanel({
                           </span>
                           <button
                             type="button"
-                            onClick={() => toggleExpand(item.pid)}
+                            onClick={() => toggleExpand(key)}
                             className="inline-flex items-center gap-0.5 hover:underline"
                             style={{ color: "var(--accent-text)" }}
                           >

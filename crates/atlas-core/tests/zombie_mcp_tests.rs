@@ -240,12 +240,13 @@ fn established_tcp_vetoes_l1_while_listen_only_allows_l1_and_reports_reclaimable
     assert_eq!(active_sse.reason_code, "observe_active_tcp");
 
     let stuck_listen = snap.items.iter().find(|i| i.pid == 5002).unwrap();
-    assert_eq!(stuck_listen.tier, ZombieTier::ConfirmedZombie);
+    // Safety demotion (ZMB-P0-5): listening MCP server with 0 ESTABLISHED TCP is demoted to L2 NeedsReview
+    // (never auto-killed by `--apply`, requires manual review) while still exposing its listening port!
+    assert_eq!(stuck_listen.tier, ZombieTier::NeedsReview);
     assert!(!stuck_listen.has_established_tcp);
     assert_eq!(stuck_listen.listening_ports, vec![9222]);
-    assert!(stuck_listen.default_selected);
+    assert!(!stuck_listen.default_selected);
     assert!(stuck_listen.killable);
-    assert_eq!(snap.reclaimable_ports, vec![9222]);
 }
 
 #[test]
@@ -323,14 +324,14 @@ fn strict_l1_l2_l3_boundaries_and_reload_window_duplicate_and_tree_consolidation
             r"C:\Users\Dev\.gemini\antigravity\language_server_windows_x64.exe",
             "language_server_windows_x64.exe --headless",
         ),
-        // Exact 300s broken Tier-A -> L1 ConfirmedZombie!
+        // Exact 300s broken Tier-A (non-serve stdio MCP) -> L1 ConfirmedZombie!
         mk_proc(
             7002,
             99902,
             t_300s,
             "opencode.exe",
             r"C:\Tools\opencode.exe",
-            "opencode.exe serve",
+            "opencode.exe --stdio",
         ),
         // Active I/O -> L3 ObserveOnly
         active_io_mcp,
@@ -719,6 +720,7 @@ fn live_win32_tree_kill_terminates_verified_parent_and_child_and_protects_caller
             expected_creation_ft: 123456,
             expected_exe_name: None,
             kill_tree: true,
+            expected_descendant_pids: None,
         }]);
         assert!(!res[0].killed);
         assert_eq!(res[0].reason_code, "refused_self_ancestor");
@@ -772,16 +774,26 @@ fn live_win32_tree_kill_terminates_verified_parent_and_child_and_protects_caller
     }
     assert!(found_child, "expected ping.exe child under cmd.exe");
 
+    struct TestOwnedHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for TestOwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
     let parent_ct = {
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid) }
-            .expect("open cmd.exe");
+        let h = TestOwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid) }
+                .expect("open cmd.exe"),
+        );
         let mut c = FILETIME::default();
         let mut e = FILETIME::default();
         let mut k = FILETIME::default();
         let mut u = FILETIME::default();
         unsafe {
-            GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).expect("GetProcessTimes");
-            let _ = CloseHandle(h);
+            GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).expect("GetProcessTimes");
         }
         ((c.dwHighDateTime as u64) << 32) | (c.dwLowDateTime as u64)
     };
@@ -791,6 +803,7 @@ fn live_win32_tree_kill_terminates_verified_parent_and_child_and_protects_caller
         expected_creation_ft: parent_ct,
         expected_exe_name: Some("cmd.exe".to_string()),
         kill_tree: true,
+        expected_descendant_pids: None,
     }]);
     assert!(res[0].killed, "outcome={:?}", res[0]);
     assert!(
@@ -863,18 +876,21 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
             expected_creation_ft: 12345,
             expected_exe_name: None,
             kill_tree: true,
+            expected_descendant_pids: None,
         },
         ZombieKillTarget {
             pid: std::process::id(),
             expected_creation_ft: 12345,
             expected_exe_name: None,
             kill_tree: true,
+            expected_descendant_pids: None,
         },
         ZombieKillTarget {
             pid: 999_999,
             expected_creation_ft: 0,
             expected_exe_name: None,
             kill_tree: true,
+            expected_descendant_pids: None,
         },
     ]);
     assert_eq!(refused.len(), 3);
@@ -896,21 +912,30 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
 
     let child_pid = child.id();
 
-    // Read child's actual Win32 FILETIME creation timestamp
+    // Read child's actual Win32 FILETIME creation timestamp via RAII handle guard (ZMB-P0-9)
     let actual_ct = {
-        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
         use windows::Win32::System::Threading::{
             GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child_pid) }
-            .expect("open child process");
+        struct Guard(HANDLE);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let h = Guard(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child_pid) }
+                .expect("open child process"),
+        );
         let mut c = FILETIME::default();
         let mut e = FILETIME::default();
         let mut k = FILETIME::default();
         let mut u = FILETIME::default();
         unsafe {
-            GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).expect("GetProcessTimes");
-            let _ = CloseHandle(h);
+            GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).expect("GetProcessTimes");
         }
         ((c.dwHighDateTime as u64) << 32) | (c.dwLowDateTime as u64)
     };
@@ -922,6 +947,7 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
         expected_creation_ft: actual_ct + 1,
         expected_exe_name: Some("ping.exe".to_string()),
         kill_tree: true,
+        expected_descendant_pids: None,
     }]);
     assert!(!wrong_ct_res[0].killed);
     assert_eq!(wrong_ct_res[0].reason_code, "pid_recycled_toctou");
@@ -936,6 +962,7 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
         expected_creation_ft: actual_ct,
         expected_exe_name: Some("definitely_not_ping.exe".to_string()),
         kill_tree: true,
+        expected_descendant_pids: None,
     }]);
     assert!(!wrong_exe_res[0].killed);
     assert_eq!(wrong_exe_res[0].reason_code, "exe_mismatch_toctou");
@@ -950,6 +977,7 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
         expected_creation_ft: actual_ct,
         expected_exe_name: Some("PING.EXE".to_string()),
         kill_tree: true,
+        expected_descendant_pids: None,
     }]);
     assert!(ok_res[0].killed, "outcome={:?}", ok_res[0]);
     assert_eq!(ok_res[0].reason_code, "terminated_verified_tree");
@@ -960,4 +988,54 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
     // Confirm child actually exited cleanly (reap handle)
     let status = child.wait().expect("reap terminated child");
     assert!(!status.success());
+}
+
+#[test]
+fn audit_r1_zombie_utf8_path_non_panic_weak_token_and_redaction_hardening() {
+    let now_ft = 100_000 * FILETIME_TICKS_PER_SEC;
+    let t_old = now_ft - 900 * FILETIME_TICKS_PER_SEC;
+
+    // 1. ZMB-P0-7: Non-ASCII project path prefix collision MUST NOT panic on UTF-8 char boundary!
+    let procs = vec![mk_proc(
+        8101,
+        99999,
+        t_old,
+        "node.exe",
+        r"C:\node\node.exe",
+        "node.exe 项目2/server.js --port 3000",
+    )];
+    let known = vec![PathBuf::from("项目")];
+    let cfgs = parse_mcp_json_str(
+        r#"{"mcpServers":{"demo":{"command":"node","args":["--port","3000","--token","SuperSecretValue123"]}}}"#,
+        "cursor",
+        None,
+    );
+    // ZMB-P1-12: stateful array redaction MUST scrub "SuperSecretValue123"!
+    for c in &cfgs {
+        assert!(c.args.iter().all(|a| !a.contains("SuperSecretValue123")));
+        assert!(c.match_tokens.iter().all(|t| t != "3000" && !t.contains("SuperSecretValue123")));
+    }
+    let snap = classify_process_snapshot(
+        &procs,
+        now_ft,
+        55555,
+        &HashSet::new(),
+        &HashMap::new(),
+        &cfgs,
+        &known,
+        1_766_665_432,
+        1,
+    );
+    // ZMB-P0-4: ordinary `node.exe ... --port 3000` MUST NOT be promoted to L1!
+    assert_eq!(snap.confirmed_count, 0);
+
+    // 2. ZMB-P1-10 & ZMB-P1-11: quoted `--token=VAL`, escaped quote, query param, single-token URL
+    let red = redact_cmdline_secrets(
+        r#"node mcp.js "--token=QUOTED_VAL" --api-token --DASH_VAL -e DATABASE_URL=pg://u:p@h https://ghp_onlyuser@github.com/r?access_token=QTOK99"#,
+    );
+    assert!(!red.contains("QUOTED_VAL"), "red={red}");
+    assert!(!red.contains("DASH_VAL"), "red={red}");
+    assert!(!red.contains("pg://u:p@h"), "red={red}");
+    assert!(!red.contains("ghp_onlyuser"), "red={red}");
+    assert!(!red.contains("QTOK99"), "red={red}");
 }

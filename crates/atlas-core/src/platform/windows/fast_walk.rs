@@ -326,7 +326,10 @@ where
         if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
             break;
         }
-        if status != STATUS_SUCCESS || iosb.information == 0 {
+        if status != STATUS_SUCCESS {
+            return false;
+        }
+        if iosb.information == 0 {
             break;
         }
 
@@ -497,7 +500,10 @@ where
         if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
             break;
         }
-        if status != STATUS_SUCCESS || iosb.information == 0 {
+        if status != STATUS_SUCCESS {
+            return false;
+        }
+        if iosb.information == 0 {
             break;
         }
 

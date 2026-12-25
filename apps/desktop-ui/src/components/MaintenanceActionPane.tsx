@@ -58,10 +58,17 @@ export const MaintenanceActionPane = forwardRef<
   // Non-sticky one-time permanent delete — always resets to false!
   const [oneTimePermanent, setOneTimePermanent] = useState(false);
 
+  const selectedSig = selectedItems
+    .map((it) => `${it.id}:${it.path}:${it.action_kind}`)
+    .join("|");
+  const isEmptyRecycleBinOnly =
+    selectedItems.length > 0 &&
+    selectedItems.every((it) => it.action_kind === "empty_recycle_bin");
+
   useEffect(() => {
     setConfirmPending(false);
     setOneTimePermanent(false);
-  }, [selectedItems.length]);
+  }, [selectedSig]);
 
   const totalBytes = selectedItems.reduce((acc, it) => acc + it.bytes, 0);
   const hasCapped = selectedItems.some((it) => it.capped);
@@ -297,20 +304,29 @@ export const MaintenanceActionPane = forwardRef<
                 size: formatBytesCapped(totalBytes, hasCapped),
               })}
             </div>
-            <label
-              className="flex cursor-pointer items-start gap-2 text-[11.5px]"
-              style={{
-                color: oneTimePermanent ? "var(--danger-text)" : "var(--muted)",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={oneTimePermanent}
-                onChange={(e) => setOneTimePermanent(e.target.checked)}
-                className="mt-0.5 shrink-0"
-              />
-              <span>{t("common.permanentOneTime")}</span>
-            </label>
+            {!isEmptyRecycleBinOnly ? (
+              <label
+                className="flex cursor-pointer items-start gap-2 text-[11.5px]"
+                style={{
+                  color: oneTimePermanent ? "var(--danger-text)" : "var(--muted)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={oneTimePermanent}
+                  onChange={(e) => setOneTimePermanent(e.target.checked)}
+                  className="mt-0.5 shrink-0"
+                />
+                <span>{t("common.permanentOneTime")}</span>
+              </label>
+            ) : (
+              <div
+                className="text-[11px]"
+                style={{ color: "var(--danger-text)" }}
+              >
+                {t("clean.emptyRecycleBinExclusive")}
+              </div>
+            )}
             <div className="flex gap-2">
               <button
                 type="button"

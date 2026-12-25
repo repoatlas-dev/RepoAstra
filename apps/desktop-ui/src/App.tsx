@@ -107,6 +107,7 @@ import type {
   ZombieProcessItem,
   ZombieScanSnapshot,
 } from "./types/atlas";
+import { maskFileSystemPath } from "./utils/privacyMask";
 import { useColorScheme } from "./utils/theme";
 
 const DEFAULT_LEFT = 244;
@@ -142,7 +143,13 @@ export function App() {
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteTarget, setDeleteTarget] =
     useState<WorkspaceProjectSummary | null>(null);
+  const [deleteTargetDetail, setDeleteTargetDetail] =
+    useState<ProjectWorkspaceDetail | null>(null);
+  const deleteDetailReqSeqRef = useRef(0);
   const [lastOutcomes, setLastOutcomes] = useState<ActionItemOutcome[]>([]);
+
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
 
   const [chatsByKey, setChatsByKey] = useState<Record<string, UiChatTurn[]>>(
     {},
@@ -201,6 +208,10 @@ export function App() {
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [sessionReclaimedBytes, setSessionReclaimedBytes] = useState(0);
   const [sessionZombiesKilled, setSessionZombiesKilled] = useState(0);
+  const [sessionCategoryBytes, setSessionCategoryBytes] = useState<
+    Record<string, number>
+  >({});
+  const deepCleanInitRef = useRef(false);
 
   // Shared Right Advisor Drawer
   const [advisorOpen, setAdvisorOpen] = useState(false);
@@ -248,11 +259,15 @@ export function App() {
   const [appLeftovers, setAppLeftovers] = useState<AppLeftoverItem[]>([]);
   const [leftoversScanning, setLeftoversScanning] = useState(false);
   const [leftoversCleaning, setLeftoversCleaning] = useState(false);
+  const leftoversReqSeqRef = useRef(0);
+  const selectedAppIdRef = useRef<string | null>(null);
+  selectedAppIdRef.current = selectedApp?.id ?? null;
 
   // P3 System Optimize state
   const [optimizeOverview, setOptimizeOverview] =
     useState<OptimizeOverview | null>(null);
   const [optimizeLoading, setOptimizeLoading] = useState(false);
+  const [optimizeAttempted, setOptimizeAttempted] = useState(false);
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null);
   const [togglingStartupId, setTogglingStartupId] = useState<string | null>(
     null,
@@ -394,6 +409,13 @@ export function App() {
     }
   }, [notify, t]);
 
+  const loadSnapshotRef = useRef(loadSnapshot);
+  loadSnapshotRef.current = loadSnapshot;
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+  const scheduleWarmupRef = useRef(scheduleWarmupSnapshotRefresh);
+  scheduleWarmupRef.current = scheduleWarmupSnapshotRefresh;
+
   useEffect(() => {
     let alive = true;
     subscribeEvents((ev) => {
@@ -401,21 +423,21 @@ export function App() {
       if (ev.type === "scan_started") setIsScanning(true);
       if (ev.type === "scan_finished") {
         setIsScanning(false);
-        void loadSnapshot();
+        void loadSnapshotRef.current();
       }
       if (ev.type === "scan_failed") {
         setIsScanning(false);
-        notify("err", ev.error);
+        notifyRef.current("err", ev.error);
       }
       if (ev.type === "db_revision_changed") {
-        void loadSnapshot();
+        void loadSnapshotRef.current();
       }
       if (ev.type === "warmup_progress") {
         setWarmupActive(ev.active);
-        scheduleWarmupSnapshotRefresh(!ev.active);
+        scheduleWarmupRef.current(!ev.active);
       }
     }).catch(() => {});
-    void loadSnapshot();
+    void loadSnapshotRef.current();
     void scanZombieProcesses()
       .then((res) => {
         if (alive) setZombieSnap(res);
@@ -428,7 +450,7 @@ export function App() {
         warmupRefreshTimerRef.current = null;
       }
     };
-  }, [loadSnapshot, notify, scheduleWarmupSnapshotRefresh]);
+  }, []);
 
   const detailReqSeqRef = useRef(0);
   const refreshProjectDetail = useCallback(
@@ -437,11 +459,21 @@ export function App() {
       setDetailLoading(true);
       try {
         const res = await inspectProjectWorkspace(projectId, deep);
-        if (detailReqSeqRef.current === seq) {
+        const curSel = selectionRef.current;
+        if (
+          detailReqSeqRef.current === seq &&
+          curSel?.kind === "project" &&
+          curSel.projectId === projectId
+        ) {
           setDetail(res);
         }
       } catch (err) {
-        if (detailReqSeqRef.current === seq) {
+        const curSel = selectionRef.current;
+        if (
+          detailReqSeqRef.current === seq &&
+          curSel?.kind === "project" &&
+          curSel.projectId === projectId
+        ) {
           notify("err", t("toast.detailFailed", { err: String(err) }));
         }
       } finally {
@@ -452,6 +484,31 @@ export function App() {
     },
     [notify, t],
   );
+
+  // Fetch target project detail whenever delete dialog opens for an unselected project (UI-P1-11)
+  useEffect(() => {
+    const seq = ++deleteDetailReqSeqRef.current;
+    if (!deleteTarget) {
+      setDeleteTargetDetail(null);
+      return;
+    }
+    if (detail && detail.summary.project.id === deleteTarget.project.id) {
+      setDeleteTargetDetail(detail);
+      return;
+    }
+    setDeleteTargetDetail(null);
+    void inspectProjectWorkspace(deleteTarget.project.id, false)
+      .then((res) => {
+        if (deleteDetailReqSeqRef.current === seq) {
+          setDeleteTargetDetail(res);
+        }
+      })
+      .catch(() => {
+        if (deleteDetailReqSeqRef.current === seq) {
+          setDeleteTargetDetail(null);
+        }
+      });
+  }, [deleteTarget, detail]);
 
   // In Browser Preview Mode, re-hydrate preview mock data on live locale switch so ZERO stale Chinese/English remains!
   useEffect(() => {
@@ -502,7 +559,11 @@ export function App() {
           tier: aiItem.tier,
           reason: aiItem.reason || prev.reason,
           source: "llm",
-          default_checked: aiItem.tier === "safe",
+          // Never allow AI tags to override 7-day active-protected or default-unchecked safety bounds (UI-P1-9)
+          default_checked:
+            prev.default_checked &&
+            !prev.active_protected &&
+            aiItem.tier === "safe",
         });
       } else {
         map.set(aiItem.id, aiItem);
@@ -594,6 +655,7 @@ export function App() {
             globalMode: selection?.kind === "global_cleanup",
             deepClean,
             messages: historyForApi,
+            locale,
           },
           (ev) => {
             if (ev.type === "delta") {
@@ -629,7 +691,13 @@ export function App() {
                 ghUploading: false,
                 ghResult: ev.result,
               }));
-              if (ev.result.ok && selection?.kind === "project") {
+              const curSel = selectionRef.current;
+              if (
+                ev.result.ok &&
+                selection?.kind === "project" &&
+                curSel?.kind === "project" &&
+                curSel.projectId === selection.projectId
+              ) {
                 void refreshProjectDetail(selection.projectId, deepClean);
               }
             } else if (ev.type === "error") {
@@ -693,7 +761,13 @@ export function App() {
       const freed = outcomes
         .filter((o) => o.ok)
         .reduce((s, o) => s + o.freed_bytes, 0);
-      if (freed > 0) setSessionReclaimedBytes((prev) => prev + freed);
+      if (freed > 0) {
+        setSessionReclaimedBytes((prev) => prev + freed);
+        setSessionCategoryBytes((prev) => ({
+          ...prev,
+          project_caches: (prev.project_caches ?? 0) + freed,
+        }));
+      }
 
       notify(
         failCount > 0 ? "err" : "ok",
@@ -739,11 +813,15 @@ export function App() {
 
   const handleDirectGhUpload = async (visibility: "private" | "public") => {
     if (selection?.kind !== "project") return;
+    const targetProjectId = selection.projectId;
     setGhUploading(true);
     try {
-      const res = await ghUploadProject(selection.projectId, visibility);
+      const res = await ghUploadProject(targetProjectId, visibility);
       notify(res.ok ? "ok" : "err", res.message);
-      await refreshProjectDetail(selection.projectId, deepClean);
+      const curSel = selectionRef.current;
+      if (curSel?.kind === "project" && curSel.projectId === targetProjectId) {
+        await refreshProjectDetail(targetProjectId, deepClean);
+      }
     } catch (err) {
       notify("err", String(err));
     } finally {
@@ -809,6 +887,7 @@ export function App() {
 
   // Sync default-checked Safe items whenever a new Deep Clean snapshot arrives
   const applyDeepCleanSnapshot = useCallback((next: DeepCleanSnapshot) => {
+    deepCleanInitRef.current = true;
     setDeepCleanSnap(next);
     setDeepCleanCheckedIds(
       new Set(
@@ -817,7 +896,8 @@ export function App() {
             (it) =>
               it.default_checked &&
               !it.whitelisted &&
-              it.action_kind !== "advisory_only",
+              it.action_kind !== "advisory_only" &&
+              it.action_kind !== "empty_recycle_bin",
           )
           .map((it) => it.id),
       ),
@@ -842,7 +922,7 @@ export function App() {
     if (selection?.kind === "deep_clean") {
       if (!deepCleanSnap && !deepCleanScanning) {
         void handleRunDeepCleanScan();
-      } else if (deepCleanSnap && deepCleanCheckedIds.size === 0) {
+      } else if (deepCleanSnap && !deepCleanInitRef.current) {
         applyDeepCleanSnapshot(deepCleanSnap);
       }
       if (!aiStorageSnap && !aiStorageScanning) {
@@ -856,10 +936,26 @@ export function App() {
   }, [selection?.kind]);
 
   const handleToggleDeepCleanItem = (id: string) => {
+    const clicked = deepCleanSnap?.items.find((it) => it.id === id);
+    const isEmptyBin = clicked?.action_kind === "empty_recycle_bin";
     setDeepCleanCheckedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(id)) {
+        next.delete(id);
+        return next;
+      }
+      // Enforce standalone exclusivity for empty_recycle_bin (UI-P0-5 / SEC-P0-6)
+      if (isEmptyBin) {
+        return new Set([id]);
+      }
+      if (deepCleanSnap) {
+        for (const it of deepCleanSnap.items) {
+          if (it.action_kind === "empty_recycle_bin") {
+            next.delete(it.id);
+          }
+        }
+      }
+      next.add(id);
       return next;
     });
   };
@@ -871,12 +967,18 @@ export function App() {
         it.category === category &&
         !it.whitelisted &&
         it.tier === "safe" &&
-        it.action_kind !== "advisory_only",
+        it.action_kind !== "advisory_only" &&
+        it.action_kind !== "empty_recycle_bin",
     );
     const allChecked =
       targets.length > 0 && targets.every((tItem) => deepCleanCheckedIds.has(tItem.id));
     setDeepCleanCheckedIds((prev) => {
       const next = new Set(prev);
+      if (!allChecked) {
+        for (const it of deepCleanSnap.items) {
+          if (it.action_kind === "empty_recycle_bin") next.delete(it.id);
+        }
+      }
       for (const item of targets) {
         if (allChecked) next.delete(item.id);
         else next.add(item.id);
@@ -895,10 +997,26 @@ export function App() {
       setDeepCleanOutcomes(res);
       const okCount = res.filter((o) => o.ok).length;
       const failCount = res.length - okCount;
-      const freed = res
-        .filter((o) => o.ok)
-        .reduce((s, o) => s + o.freed_bytes, 0);
-      if (freed > 0) setSessionReclaimedBytes((prev) => prev + freed);
+      const itemById = new Map(items.map((it) => [it.id, it]));
+      let freed = 0;
+      const catDelta: Record<string, number> = {};
+      for (const o of res) {
+        if (o.ok && o.freed_bytes > 0) {
+          freed += o.freed_bytes;
+          const cat = itemById.get(o.id)?.category ?? "other";
+          catDelta[cat] = (catDelta[cat] ?? 0) + o.freed_bytes;
+        }
+      }
+      if (freed > 0) {
+        setSessionReclaimedBytes((prev) => prev + freed);
+        setSessionCategoryBytes((prev) => {
+          const next = { ...prev };
+          for (const [k, v] of Object.entries(catDelta)) {
+            next[k] = (next[k] ?? 0) + v;
+          }
+          return next;
+        });
+      }
 
       notify(
         failCount > 0 ? "err" : "ok",
@@ -925,6 +1043,10 @@ export function App() {
       setLastCompactOutcome(outcome);
       if (outcome.ok && outcome.freed_bytes > 0) {
         setSessionReclaimedBytes((prev) => prev + outcome.freed_bytes);
+        setSessionCategoryBytes((prev) => ({
+          ...prev,
+          ai_storage: (prev.ai_storage ?? 0) + outcome.freed_bytes,
+        }));
       }
       notify(
         outcome.ok ? "ok" : "err",
@@ -1026,7 +1148,7 @@ export function App() {
   };
 
   const sendAdvisorPrompt = useCallback(
-    async (question: string, ctxOverride?: string) => {
+    async (question: string, ctxOverride?: string, resetHistory = false) => {
       if (advisorBusy) return;
       const ctx = ctxOverride ?? advisorContext;
       const uTurn: UiChatTurn = {
@@ -1041,12 +1163,15 @@ export function App() {
         content: "",
         streaming: true,
       };
-      const history = [...advisorTurnsRef.current, uTurn]
+      const baseHistory = resetHistory ? [] : advisorTurnsRef.current;
+      const history = [...baseHistory, uTurn]
         .filter((turn) => !turn.error)
         .slice(-8)
         .map((turn) => ({ role: turn.role, content: turn.content }));
 
-      setAdvisorTurns((prev) => [...prev, uTurn, aTurn]);
+      setAdvisorTurns((prev) =>
+        resetHistory ? [uTurn, aTurn] : [...prev, uTurn, aTurn],
+      );
       setAdvisorBusy(true);
 
       const patch = (fn: (turn: UiChatTurn) => UiChatTurn) => {
@@ -1068,6 +1193,7 @@ export function App() {
                 : "The user is reviewing local caches, AI tool leftovers, dev caches, or processes."),
             deepClean: false,
             messages: history,
+            locale,
           },
           (ev) => {
             if (ev.type === "delta") {
@@ -1093,7 +1219,7 @@ export function App() {
         setAdvisorBusy(false);
       }
     },
-    [advisorBusy, advisorContext, isZh],
+    [advisorBusy, advisorContext, isZh, locale],
   );
 
   const openAdvisorWithContext = useCallback(
@@ -1102,7 +1228,7 @@ export function App() {
       setAdvisorLabel(label);
       setAdvisorContext(ctx);
       setAdvisorTurns([]);
-      void sendAdvisorPrompt(question, ctx);
+      void sendAdvisorPrompt(question, ctx, true);
     },
     [sendAdvisorPrompt],
   );
@@ -1153,11 +1279,14 @@ export function App() {
       const seq = ++analyzeReqSeqRef.current;
       setAnalyzeRoot(trimmed);
       setAnalyzeTarget(null);
+      setAnalyzeSnap(null);
+      setMftScanning(false);
       if (!forceRescan) {
         try {
           const cached = await getCachedAnalyze(trimmed);
           if (analyzeReqSeqRef.current !== seq) return;
           if (cached) {
+            setAnalyzeScanning(false);
             setAnalyzeSnap(cached);
             return;
           }
@@ -1290,19 +1419,23 @@ export function App() {
   };
 
   const handleAskAiAnalyzeTarget = (target: AnalyzeSelectedTarget) => {
+    const safePath = privacyMask ? maskFileSystemPath(target.path) : target.path;
+    const safeName = privacyMask
+      ? safePath.split("\\").filter(Boolean).pop() ?? "Item"
+      : target.name;
     const ctx = [
       `Module: Space Analyzer`,
-      `Name: ${target.name} (${target.isDir ? "directory" : "file"})`,
-      `Path: ${target.path}`,
+      `Name: ${safeName} (${target.isDir ? "directory" : "file"})`,
+      `Path: ${safePath}`,
       `Size: ${target.bytes} bytes (~${target.fileCount} files)`,
       `Red-Line Protected: ${target.protected ? "yes" : "no"}`,
     ].join("\n");
     openAdvisorWithContext(
-      target.name,
+      safeName,
       ctx,
       isZh
-        ? `请帮我判断「${target.name}」这个${target.isDir ? "目录" : "文件"}是什么用途？能不能删除？`
-        : `What is "${target.name}" (${target.isDir ? "folder" : "file"}) used for, and is it safe to delete?`,
+        ? `请帮我判断「${safeName}」这个${target.isDir ? "目录" : "文件"}是什么用途？能不能删除？`
+        : `What is "${safeName}" (${target.isDir ? "folder" : "file"}) used for, and is it safe to delete?`,
     );
   };
 
@@ -1392,10 +1525,10 @@ export function App() {
     try {
       const list = await listInstalledApps();
       setInstalledApps(list);
-      setAppsLoadedOnce(true);
     } catch (err) {
       notify("err", t("toast.appsFailed", { err: String(err) }));
     } finally {
+      setAppsLoadedOnce(true);
       setAppsLoading(false);
     }
   }, [notify, t]);
@@ -1407,8 +1540,10 @@ export function App() {
   }, [selection?.kind, appsLoadedOnce, appsLoading, loadInstalledApps]);
 
   const handleSelectApp = (app: InstalledAppInfo) => {
+    leftoversReqSeqRef.current += 1;
     setSelectedApp(app);
     setAppLeftovers([]);
+    setLeftoversScanning(false);
   };
 
   const handleLaunchUninstaller = async (app: InstalledAppInfo) => {
@@ -1421,9 +1556,17 @@ export function App() {
   };
 
   const handleScanAppLeftovers = async (app: InstalledAppInfo) => {
+    const seq = ++leftoversReqSeqRef.current;
+    const targetAppId = app.id;
     setLeftoversScanning(true);
     try {
       const items = await scanAppLeftovers(app);
+      if (
+        leftoversReqSeqRef.current !== seq ||
+        selectedAppIdRef.current !== targetAppId
+      ) {
+        return;
+      }
       setAppLeftovers(items);
       notify(
         "info",
@@ -1432,9 +1575,16 @@ export function App() {
           : t("toast.leftoversNone"),
       );
     } catch (err) {
-      notify("err", t("toast.leftoversScanFailed", { err: String(err) }));
+      if (
+        leftoversReqSeqRef.current === seq &&
+        selectedAppIdRef.current === targetAppId
+      ) {
+        notify("err", t("toast.leftoversScanFailed", { err: String(err) }));
+      }
     } finally {
-      setLeftoversScanning(false);
+      if (leftoversReqSeqRef.current === seq) {
+        setLeftoversScanning(false);
+      }
     }
   };
 
@@ -1515,6 +1665,7 @@ export function App() {
             appsContext: installedApps,
             deepClean: false,
             messages: history,
+            locale,
           },
           (ev) => {
             if (ev.type === "delta") {
@@ -1559,7 +1710,7 @@ export function App() {
         setAppsAdvisorBusy(false);
       }
     },
-    [appsAdvisorBusy, installedApps, notify, t],
+    [appsAdvisorBusy, installedApps, notify, t, locale],
   );
 
   const handleAskAiApp = (app: InstalledAppInfo) => {
@@ -1587,6 +1738,7 @@ export function App() {
     } catch (err) {
       notify("err", t("toast.optLoadFailed", { err: String(err) }));
     } finally {
+      setOptimizeAttempted(true);
       setOptimizeLoading(false);
     }
   }, [notify, t]);
@@ -1595,11 +1747,18 @@ export function App() {
     if (
       selection?.kind === "optimize" &&
       !optimizeOverview &&
+      !optimizeAttempted &&
       !optimizeLoading
     ) {
       void loadOptimizeOverview();
     }
-  }, [selection?.kind, optimizeOverview, optimizeLoading, loadOptimizeOverview]);
+  }, [
+    selection?.kind,
+    optimizeOverview,
+    optimizeAttempted,
+    optimizeLoading,
+    loadOptimizeOverview,
+  ]);
 
   const handleRunOptimizeTask = async (taskId: string) => {
     setRunningTaskId(taskId);
@@ -1638,12 +1797,18 @@ export function App() {
   };
 
   const handleAskAiStartup = (item: StartupItemInfo) => {
+    const exeOnly = item.command
+      .trim()
+      .replace(/^"([^"]+)".*$/, "$1")
+      .split(/\s+/)[0]
+      .split(/[\\/]/)
+      .pop() ?? item.name;
     const ctx = [
       `Module: Optimize (Startup Item)`,
       `Name: ${item.name}`,
       `Scope: ${item.scope}`,
       `State: ${item.enabled ? "enabled" : "disabled"}`,
-      `Command: ${item.command}`,
+      `Executable: ${exeOnly}`,
     ].join("\n");
     openAdvisorWithContext(
       item.name,
@@ -1664,97 +1829,54 @@ export function App() {
     );
   }, [deepCleanSnap, deepCleanCheckedIds]);
 
-  // Project -> listening ports micro-badge mapping (from zombie attribution)
-  const projectPortsByName = useMemo(() => {
-    const map: Record<string, number[]> = {};
+  // Project -> listening ports micro-badge mapping keyed by normalized full path via Map (UI-P0-3 / UI-P2-14)
+  const projectPortsByPath = useMemo(() => {
+    const map = new Map<string, number[]>();
     for (const z of zombieSnap?.items ?? []) {
-      const projName = z.matched_project_path
-        ?.split(/[\\/]/)
-        .filter(Boolean)
-        .pop();
-      if (projName && z.listening_ports.length > 0) {
-        const key = projName.toLowerCase();
-        map[key] = [...new Set([...(map[key] ?? []), ...z.listening_ports])];
+      const rawPath = z.matched_project_path?.trim();
+      if (rawPath && z.listening_ports.length > 0) {
+        const key = rawPath.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+        const prev = map.get(key) ?? [];
+        map.set(key, [...new Set([...prev, ...z.listening_ports])]);
       }
     }
     return map;
   }, [zombieSnap]);
 
-  // Build redacted receipt payload (strictly category-aggregated, ZERO usernames/paths/repo names!)
+  // Build redacted receipt payload strictly from actual session outcomes (UI-P1-18 / UI-P1-21)
   const receiptInput = useMemo<
     Omit<BuildRedactedReceiptInput, "locale">
   >(() => {
-    const topCategories: ReceiptCategoryStat[] = [];
-    if (aiStorageSnap && aiStorageSnap.safe_reclaimable_bytes > 0) {
-      topCategories.push({
-        category: isZh ? "AI 模型与 state.vscdb 空洞" : "AI Storage & state.vscdb",
-        bytes: aiStorageSnap.safe_reclaimable_bytes,
-      });
-    }
-    if (deepCleanSnap) {
-      for (const cat of deepCleanSnap.categories) {
-        if (cat.safe_bytes > 0) {
-          const label =
-            cat.category === "ai_care"
-              ? isZh
-                ? "AI 工具运行缓存"
-                : "AI Tool Caches"
-              : cat.category === "dev_caches"
-                ? isZh
-                  ? "全局开发构建缓存"
-                  : "Global Dev Build Caches"
-                : cat.category === "system_junk"
-                  ? isZh
-                    ? "系统与浏览器缓存"
-                    : "System & Browser Caches"
-                  : isZh
-                    ? "残余安装包"
-                    : "Residual Installers";
-          topCategories.push({ category: label, bytes: cat.safe_bytes });
-        }
-      }
-    }
-    if (
-      snapshot &&
-      snapshot.global_reclaimable_bytes > 0 &&
-      topCategories.length < 3
-    ) {
-      topCategories.push({
-        category: isZh ? "项目构建缓存 (target/node_modules)" : "Project Build Caches",
-        bytes: snapshot.global_reclaimable_bytes,
-      });
-    }
-    topCategories.sort((a, b) => b.bytes - a.bytes);
-
-    const detectedReclaimable =
-      (deepCleanSnap?.safe_bytes ?? 0) +
-      (aiStorageSnap?.safe_reclaimable_bytes ?? 0) +
-      (snapshot?.global_reclaimable_bytes ?? 0);
+    const topCategories: ReceiptCategoryStat[] = Object.entries(
+      sessionCategoryBytes,
+    )
+      .filter(([, bytes]) => bytes > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([catKey, bytes]) => ({
+        category: catKey,
+        bytes,
+      }));
 
     return {
-      reclaimedBytes:
-        sessionReclaimedBytes > 0 ? sessionReclaimedBytes : detectedReclaimable,
-      zombiesKilled:
-        sessionZombiesKilled > 0
-          ? sessionZombiesKilled
-          : zombieSnap?.confirmed_count ?? 0,
+      reclaimedBytes: sessionReclaimedBytes,
+      zombiesKilled: sessionZombiesKilled,
       projectsCount: snapshot?.projects.length ?? 0,
-      topCategories: topCategories.slice(0, 3),
+      topCategories,
       elapsedMs:
         deepCleanSnap?.scan_duration_ms ??
         analyzeSnap?.scan_duration_ms ??
         zombieSnap?.scan_duration_ms ??
-        486,
+        0,
     };
   }, [
-    aiStorageSnap,
-    deepCleanSnap,
-    snapshot,
+    sessionCategoryBytes,
     sessionReclaimedBytes,
     sessionZombiesKilled,
-    zombieSnap,
+    snapshot,
+    deepCleanSnap,
     analyzeSnap,
-    isZh,
+    zombieSnap,
   ]);
 
   const maintenanceMode =
@@ -1788,7 +1910,8 @@ export function App() {
           globalReclaimableCapped={snapshot?.global_reclaimable_capped ?? false}
           deepCleanSafeBytes={deepCleanSnap?.safe_bytes ?? 0}
           zombieL1Count={zombieSnap?.confirmed_count ?? 0}
-          projectPortsByName={projectPortsByName}
+          projectPortsByPath={projectPortsByPath}
+          privacyMask={privacyMask}
           selection={selection}
           isScanning={isScanning}
           warmupActive={warmupActive}
@@ -1945,6 +2068,7 @@ export function App() {
             }
             onConfirmGhProposal={(turnId, visibility, repoName) => {
               if (selection?.kind !== "project") return;
+              const targetProjectId = selection.projectId;
               const key = scopeKey;
               setChatsByKey((prev) => ({
                 ...prev,
@@ -1955,7 +2079,7 @@ export function App() {
                 ),
               }));
               void ghUploadProject(
-                selection.projectId,
+                targetProjectId,
                 visibility,
                 repoName ?? undefined,
                 false,
@@ -1970,8 +2094,13 @@ export function App() {
                     ),
                   }));
                   notify(res.ok ? "ok" : "err", res.message);
-                  if (res.ok) {
-                    void refreshProjectDetail(selection.projectId, deepClean);
+                  const curSel = selectionRef.current;
+                  if (
+                    res.ok &&
+                    curSel?.kind === "project" &&
+                    curSel.projectId === targetProjectId
+                  ) {
+                    void refreshProjectDetail(targetProjectId, deepClean);
                   }
                 })
                 .catch((err) => {
@@ -2182,7 +2311,7 @@ export function App() {
 
       <DeleteProjectDialog
         target={deleteTarget}
-        detail={detail}
+        detail={deleteTargetDetail}
         deleting={deletingProject}
         onClose={() => {
           if (!deletingProject) setDeleteTarget(null);

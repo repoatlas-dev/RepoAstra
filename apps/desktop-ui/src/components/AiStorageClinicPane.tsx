@@ -60,7 +60,7 @@ export function AiStorageClinicPane({
         setCopiedKey((prev) => (prev === key ? null : prev));
       }, 1800);
     } catch {
-      onNotify("err", "Clipboard write failed");
+      onNotify("err", t("common.clipboardFailed"));
     }
   };
 
@@ -843,6 +843,15 @@ export function AiStorageClinicPane({
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <span
+                      className="px-1.5 py-0.5 text-[10.5px]"
+                      style={{
+                        backgroundColor: "var(--review-bg)",
+                        color: "var(--review-text)",
+                      }}
+                    >
+                      {t("aiStorage.shadowGit.reviewOnly")}
+                    </span>
+                    <span
                       className="font-medium tabular-nums"
                       style={{ color: "var(--review-text)" }}
                     >
@@ -851,34 +860,15 @@ export function AiStorageClinicPane({
                     <button
                       type="button"
                       onClick={() => onOpenPath(sg.path)}
-                      className="flex h-6 w-6 items-center justify-center hover:bg-[var(--hover)]"
-                      style={{ color: "var(--muted)" }}
-                      title={t("common.openFolder")}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onCleanPaths(
-                          makeCleanItemsFromPaths(
-                            sg.id,
-                            sg.client,
-                            `${sg.client} Shadow Git tasks`,
-                            [sg.path],
-                            sg.bytes,
-                            "review",
-                            "delete_dir_contents",
-                          ),
-                        )
-                      }
-                      className="h-6 px-2 text-[11px] hover:bg-[var(--hover)]"
+                      className="flex h-6 items-center gap-1 px-2 text-[11px] hover:bg-[var(--hover)]"
                       style={{
                         border: "1px solid var(--hairline-strong)",
-                        color: "var(--review-text)",
+                        color: "var(--ink)",
                       }}
+                      title={t("common.openFolder")}
                     >
-                      {t("aiStorage.shadowGit.cleanBtn")}
+                      <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                      <span>{t("common.openFolder")}</span>
                     </button>
                   </div>
                 </div>

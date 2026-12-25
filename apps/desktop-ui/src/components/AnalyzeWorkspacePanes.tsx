@@ -328,9 +328,9 @@ export function AnalyzeCenterPane({
               .toUpperCase()
               .startsWith(`${d.letter.toUpperCase()}:\\`) &&
             currentRoot.length <= 3;
-          const pct =
+          const freePct =
             d.total_bytes > 0
-              ? Math.round((d.used_bytes / d.total_bytes) * 100)
+              ? Math.round((d.free_bytes / d.total_bytes) * 100)
               : 0;
           return (
             <button
@@ -353,7 +353,7 @@ export function AnalyzeCenterPane({
               <span className="text-[11px] tabular-nums">
                 {t("space.freePct", {
                   free: formatBytes(d.free_bytes),
-                  pct,
+                  pct: freePct,
                 })}
               </span>
             </button>

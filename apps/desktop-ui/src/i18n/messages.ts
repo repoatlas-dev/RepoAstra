@@ -14,6 +14,7 @@ const en = {
   "common.loading": "Loading…",
   "common.copy": "Copy",
   "common.copied": "Copied",
+  "common.clipboardFailed": "Clipboard write failed",
   "common.expand": "Expand",
   "common.collapse": "Collapse",
   "common.clear": "Clear",
@@ -72,7 +73,7 @@ const en = {
   "rail.settings": "Settings",
   "rail.switchToLight": "Switch to light theme",
   "rail.switchToDark": "Switch to dark theme",
-  "rail.switchLocaleTitle": "Switch UI language (EN / 中文)",
+  "rail.switchLocaleTitle": "Switch UI language (EN / ZH)",
   "rail.deleteProject": "Delete project {name}",
   "rail.reclaimableTitle": "Safe reclaimable: {size}",
   "rail.clonesTitle": "{count} attached temporary clones",
@@ -238,6 +239,8 @@ const en = {
   "clean.zombieBannerAction": "Inspect in Runtime",
   "clean.addWhitelist": "Add to whitelist (always skip)",
   "clean.removeWhitelist": "Remove from whitelist",
+  "clean.emptyRecycleBinExclusive":
+    "Irreversible — runs alone (cannot be mixed with Recycle Bin moves)",
 
   // AI Storage Clinic (v0.2)
   "aiStorage.title": "AI Heavy Storage Clinic",
@@ -289,6 +292,7 @@ const en = {
   "aiStorage.shadowGit.title": "Cline / Roo Code Shadow Git",
   "aiStorage.shadowGit.tasksMeta": "{tasks} tasks · {days}d stale",
   "aiStorage.shadowGit.cleanBtn": "Recycle tasks",
+  "aiStorage.shadowGit.reviewOnly": "Review only",
   "aiStorage.geminiNano.title": "Browser On-Device AI (Gemini Nano)",
   "aiStorage.lmstudio.title": "LM Studio Models",
   "aiStorage.lmstudio.backendsProtected":
@@ -426,7 +430,9 @@ const en = {
   "zombie.tier.l2": "L2 Review",
   "zombie.tier.l3": "L3 Observe",
   "zombie.manualGuard":
-    "L1 zombies are pre-checked for convenience, but termination ALWAYS requires your explicit confirmation click.",
+    "All processes start unchecked — explicitly select L1/L2 items before confirming termination (zero silent auto-kill).",
+  "zombie.selectAllL1": "Select all L1",
+  "zombie.clearSelection": "Clear selection",
   "zombie.terminateBtn": "Terminate Selected ({count} · {size})",
   "zombie.confirmBanner":
     "Confirm terminating {count} selected process tree(s) ({size} RAM)? Win32 CreationTime TOCTOU guard will verify each PID before termination.",
@@ -521,7 +527,7 @@ const en = {
   "settings.closeAria": "Close settings",
   "settings.language": "Language",
   "settings.langEn": "English (en-US)",
-  "settings.langZh": "简体中文 (zh-CN)",
+  "settings.langZh": "Chinese (Simplified, zh-CN)",
   "settings.appearance": "Appearance",
   "settings.themeSystem": "System ({current})",
   "settings.themeLight": "Light",
@@ -587,6 +593,17 @@ const en = {
   "receipt.copyText": "Copy Text",
   "receipt.textCopied": "Copied 5-line receipt",
   "receipt.verifiedBadge": "Redaction verified · 0 PII",
+  "receipt.loading": "Generating verified redacted receipt…",
+  "receipt.error": "Failed to verify redacted receipt: {err}",
+  "receipt.noCategories": "No category breakdown recorded in this session yet",
+  "receipt.imageDownloadRequested": "PNG download requested",
+  "receipt.imageDownloadFailed": "Failed to save PNG image",
+  "studio.confirmNonRecyclableNote":
+    "Git branch refs and conversation records are removed directly and cannot be restored from the Recycle Bin.",
+  "delProj.warnDirtyClones":
+    "{count} attached clone(s) have uncommitted changes or unverified status.",
+  "delProj.unknownRisk":
+    "Loading project risk details… permanent delete is disabled until verified.",
 
   // Toasts & App messages
   "toast.loadFailed": "Failed to load workspace: {err}",
@@ -651,6 +668,7 @@ const zh: Record<MessageKey, string> = {
   "common.loading": "加载中…",
   "common.copy": "复制",
   "common.copied": "已复制",
+  "common.clipboardFailed": "写入剪贴板失败",
   "common.expand": "展开",
   "common.collapse": "收起",
   "common.clear": "清空",
@@ -867,6 +885,8 @@ const zh: Record<MessageKey, string> = {
   "clean.zombieBannerAction": "前往运行时状态清理",
   "clean.addWhitelist": "加入白名单（以后永远跳过）",
   "clean.removeWhitelist": "移出白名单",
+  "clean.emptyRecycleBinExclusive":
+    "不可逆操作 — 必须单独执行（不可与普通回收站项目混批）",
 
   // AI Storage Clinic (v0.2)
   "aiStorage.title": "AI 重度存储零损体检中心",
@@ -918,6 +938,7 @@ const zh: Record<MessageKey, string> = {
   "aiStorage.shadowGit.title": "Cline / Roo Code 影子 Git (tasks)",
   "aiStorage.shadowGit.tasksMeta": "{tasks} 个任务 · 闲置 {days} 天",
   "aiStorage.shadowGit.cleanBtn": "移入回收站",
+  "aiStorage.shadowGit.reviewOnly": "仅审查",
   "aiStorage.geminiNano.title": "浏览器端侧模型 (Chrome Gemini Nano)",
   "aiStorage.lmstudio.title": "LM Studio 本地模型",
   "aiStorage.lmstudio.backendsProtected":
@@ -1050,7 +1071,9 @@ const zh: Record<MessageKey, string> = {
   "zombie.tier.l2": "L2 需复核",
   "zombie.tier.l3": "L3 观察",
   "zombie.manualGuard":
-    "L1 确认僵尸默认勾选便于审查，但必须人工点击确认才会终止，绝不自动静默杀进程。",
+    "默认不预选任何进程 — 请人工勾选 L1/L2 条目后再确认终止，绝不静默杀进程。",
+  "zombie.selectAllL1": "全选 L1 僵尸",
+  "zombie.clearSelection": "清空勾选",
   "zombie.terminateBtn": "终止已选僵尸（{count} 组 · {size}）",
   "zombie.confirmBanner":
     "确认终止已选 {count} 组进程树（预计释放 {size} 内存）？终止前将由 Win32 CreationTime 防 PID 复用门禁再次验真。",
@@ -1205,6 +1228,17 @@ const zh: Record<MessageKey, string> = {
   "receipt.copyText": "一键复制文本",
   "receipt.textCopied": "已复制 5 行脱敏战绩",
   "receipt.verifiedBadge": "隐私脱敏已验真 · 0 泄露",
+  "receipt.loading": "正在生成并验真脱敏战绩…",
+  "receipt.error": "脱敏战绩验真失败：{err}",
+  "receipt.noCategories": "本次会话尚无已执行分类明细",
+  "receipt.imageDownloadRequested": "已触发 PNG 下载请求",
+  "receipt.imageDownloadFailed": "保存 PNG 图片失败",
+  "studio.confirmNonRecyclableNote":
+    "注意：Git 分支引用与对话记录会直接移除，无法从 Windows 回收站恢复。",
+  "delProj.warnDirtyClones":
+    "有 {count} 个附属副本含未提交改动或状态未验证。",
+  "delProj.unknownRisk":
+    "正在核验项目风险信息…核验完成前暂不开放永久删除。",
 
   // Toasts & App messages
   "toast.loadFailed": "加载工作区失败：{err}",

@@ -53,9 +53,12 @@ pub fn run() {
         )
         .init();
 
+    let tray_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tray_available_for_win = Arc::clone(&tray_available);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
                 if let Ok(hwnd) = win.hwnd() {
@@ -122,7 +125,9 @@ pub fn run() {
                     if let Some(icon) = app.default_window_icon() {
                         tb = tb.icon(icon.clone());
                     }
-                    let _ = tb.build(app);
+                    if tb.build(app).is_ok() {
+                        tray_available.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -186,13 +191,18 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|win, ev| {
-            if let WindowEvent::CloseRequested { api, .. } = ev {
-                let st = win.state::<Arc<DesktopState>>();
-                let cfg = llm::load_settings(st.engine.db_path());
-                if cfg.minimize_to_tray {
-                    api.prevent_close();
-                    let _ = win.hide();
+        .on_window_event({
+            let tray_ok = Arc::clone(&tray_available_for_win);
+            move |win, ev| {
+                if let WindowEvent::CloseRequested { api, .. } = ev {
+                    if tray_ok.load(std::sync::atomic::Ordering::Relaxed) {
+                        let st = win.state::<Arc<DesktopState>>();
+                        let cfg = llm::load_settings(st.engine.db_path());
+                        if cfg.minimize_to_tray {
+                            api.prevent_close();
+                            let _ = win.hide();
+                        }
+                    }
                 }
             }
         })

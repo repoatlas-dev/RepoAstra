@@ -256,15 +256,20 @@ export function StatusCenterPane({
                 </div>
                 <div className="space-y-2">
                   {snapshot.drives.map((d) => {
-                    const pct =
+                    const usedPct =
                       d.total_bytes > 0
                         ? Math.round((d.used_bytes / d.total_bytes) * 100)
                         : 0;
+                    const freePct =
+                      d.total_bytes > 0
+                        ? Math.round((d.free_bytes / d.total_bytes) * 100)
+                        : 0;
                     return (
-                      <div
+                      <button
                         key={d.root}
+                        type="button"
                         onClick={() => onJumpAnalyzeDrive(d.root)}
-                        className="cursor-pointer px-2.5 py-2 transition-colors hover:bg-[var(--hover)]"
+                        className="block w-full cursor-pointer px-2.5 py-2 text-left transition-colors hover:bg-[var(--hover)]"
                         style={{ borderBottom: "1px solid var(--hairline)" }}
                       >
                         <div className="flex items-center justify-between text-[12.5px]">
@@ -287,7 +292,7 @@ export function StatusCenterPane({
                             {t("runtime.diskFree", {
                               free: formatBytes(d.free_bytes),
                               total: formatBytes(d.total_bytes),
-                              pct,
+                              pct: freePct,
                             })}
                           </span>
                         </div>
@@ -298,15 +303,15 @@ export function StatusCenterPane({
                           <div
                             className="h-full"
                             style={{
-                              width: `${Math.min(100, pct)}%`,
+                              width: `${Math.min(100, usedPct)}%`,
                               backgroundColor:
-                                pct >= 90
+                                usedPct >= 90
                                   ? "var(--danger-text)"
                                   : "var(--accent)",
                             }}
                           />
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
