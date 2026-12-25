@@ -1305,6 +1305,11 @@ pub fn execute_deep_clean_items(
             continue;
         }
 
+        let resolved_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let is_ollama_models_root = |p: &Path| -> bool {
+            p.join("blobs").is_dir()
+                && (p.join("manifests").is_dir() || p.join("manifests-v2").is_dir())
+        };
         let is_ollama_blobs_dir = |p: &Path| -> bool {
             let is_blobs = p
                 .file_name()
@@ -1317,17 +1322,31 @@ pub fn execute_deep_clean_items(
                 root.join("manifests").is_dir() || root.join("manifests-v2").is_dir()
             })
         };
+        let is_ollama_manifests_dir = |p: &Path| -> bool {
+            let is_manifests = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("manifests") || n.eq_ignore_ascii_case("manifests-v2")
+                });
+            is_manifests && p.parent().is_some_and(|root| root.join("blobs").is_dir())
+        };
         let is_ollama_blob_file = |p: &Path| -> bool {
             p.parent().is_some_and(is_ollama_blobs_dir)
         };
+        let is_protected_ollama_container = |p: &Path| -> bool {
+            is_ollama_blobs_dir(p) || is_ollama_manifests_dir(p) || is_ollama_models_root(p)
+        };
 
         let res = if it.action_kind == "delete_dir_contents" {
-            if is_ollama_blobs_dir(&target) {
+            if is_protected_ollama_container(&target)
+                || is_protected_ollama_container(&resolved_target)
+            {
                 outcomes.push(DeepCleanOutcome {
                     id: it.id.clone(),
                     title: it.title.clone(),
                     ok: false,
-                    message: "安全拦截：禁止整目录清空 Ollama blobs，请仅清理经清单 DAG 核验的孤儿/断传分片".to_string(),
+                    message: "安全拦截：禁止整目录清空 Ollama blobs 或模型根目录，请仅清理经清单 DAG 核验的孤儿/断传分片".to_string(),
                     freed_bytes: 0,
                     retry_permanent_eligible: false,
                 });
@@ -1351,12 +1370,14 @@ pub fn execute_deep_clean_items(
             )
         } else {
             // Re-verify Ollama blobs against a live manifest DAG before deleting (AIS-P0-11)!
-            // Enforced by BOTH item ID prefix (`ollama-` / `ai-ollama-`) AND structural `<ollama>/blobs/*` path check
+            // Enforced by BOTH item ID prefix (`ollama-` / `ai-ollama-`) AND structural canonical path checks
             // across all single-target action kinds (`delete_path`, `delete_file`, `delete_dir`) so callers cannot bypass.
             let needs_ollama_reverify = it.id.starts_with("ai-ollama-")
                 || it.id.starts_with("ollama-")
                 || is_ollama_blob_file(&target)
-                || is_ollama_blobs_dir(&target);
+                || is_ollama_blob_file(&resolved_target)
+                || is_protected_ollama_container(&target)
+                || is_protected_ollama_container(&resolved_target);
             if needs_ollama_reverify {
                 if let Err(reason) =
                     crate::maintenance::ai_storage::reverify_ollama_cleanup_file(&target)

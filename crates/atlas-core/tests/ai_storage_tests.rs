@@ -845,7 +845,12 @@ fn audit_r2_deep_clean_reverify_ollama_blobs_and_receipt_keys() {
     };
 
     // 1. Live manifest-referenced blob MUST be blocked by live Ollama DAG re-verification even with
-    //    real UI payload (`ollama-orphan:0`, `delete_path`) AND with a spoofed arbitrary item ID!
+    //    real UI payload (`ollama-orphan:0`, `delete_path`), spoofed ID, dot-dot path, or custom root wipe!
+    let dotdot_live_blob = ollama_root
+        .join("blobs")
+        .join("..")
+        .join("blobs")
+        .join(format!("sha256-{live_hex}"));
     let blocked_items = vec![
         make_item("ollama-orphan:0", &live_blob, "delete_path"),
         make_item("spoofed-id", &live_blob, "delete_path"),
@@ -854,11 +859,18 @@ fn audit_r2_deep_clean_reverify_ollama_blobs_and_receipt_keys() {
             &ollama_root.join("blobs"),
             "delete_dir_contents",
         ),
+        make_item("dotdot-live", &dotdot_live_blob, "delete_path"),
+        make_item("custom-ollama-root", &ollama_root, "delete_dir_contents"),
+        make_item(
+            "custom-ollama-manifests",
+            &ollama_root.join("manifests"),
+            "delete_path",
+        ),
     ];
     let outcomes =
         execute_deep_clean_items(&db_path, &blocked_items, true, &CancellationToken::new());
-    assert_eq!(outcomes.len(), 3);
-    assert!(outcomes.iter().all(|o| !o.ok), "expected all 3 blocked: {outcomes:?}");
+    assert_eq!(outcomes.len(), 6);
+    assert!(outcomes.iter().all(|o| !o.ok), "expected all 6 blocked: {outcomes:?}");
     assert!(
         outcomes[0].message.contains("安全复核拦截"),
         "expected live Ollama DAG reverify block, got: {}",
@@ -873,6 +885,21 @@ fn audit_r2_deep_clean_reverify_ollama_blobs_and_receipt_keys() {
         outcomes[2].message.contains("禁止整目录清空 Ollama blobs"),
         "expected wholesale blobs dir block, got: {}",
         outcomes[2].message
+    );
+    assert!(
+        outcomes[3].message.contains("安全复核拦截"),
+        "expected dotdot live blob block, got: {}",
+        outcomes[3].message
+    );
+    assert!(
+        outcomes[4].message.contains("禁止整目录清空 Ollama blobs"),
+        "expected custom ollama root block, got: {}",
+        outcomes[4].message
+    );
+    assert!(
+        outcomes[5].message.contains("安全复核拦截"),
+        "expected custom ollama manifests dir block, got: {}",
+        outcomes[5].message
     );
     assert!(live_blob.is_file(), "live Ollama blob must NEVER be deleted");
 
