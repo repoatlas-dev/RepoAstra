@@ -1,5 +1,6 @@
 ﻿import { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle, Loader2, Trash2, X } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
   DeleteProjectOptions,
   ProjectWorkspaceDetail,
@@ -9,7 +10,6 @@ import type {
 interface DeleteProjectDialogProps {
   target: WorkspaceProjectSummary | null;
   detail: ProjectWorkspaceDetail | null;
-  permanentDelete: boolean;
   deleting: boolean;
   onClose: () => void;
   onConfirm: (projectId: string, options: DeleteProjectOptions) => Promise<void>;
@@ -18,36 +18,38 @@ interface DeleteProjectDialogProps {
 export function DeleteProjectDialog({
   target,
   detail,
-  permanentDelete,
   deleting,
   onClose,
   onConfirm,
 }: DeleteProjectDialogProps) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const [deleteDir, setDeleteDir] = useState(true);
   const [deleteClones, setDeleteClones] = useState(true);
   const [deleteConvs, setDeleteConvs] = useState(false);
+  // Non-sticky one-time permanent delete option — always resets to false!
+  const [oneTimePermanent, setOneTimePermanent] = useState(false);
   const [showSpinner, setShowSpinner] = useState(false);
 
   const open = target !== null;
 
   useEffect(() => {
+    setOneTimePermanent(false);
     if (!target) return;
     setDeleteDir(true);
     setDeleteClones(target.attached_clone_count > 0);
     setDeleteConvs(false);
   }, [target]);
 
-  // 200ms anti-flash spinner delay per optical-frontend-design
   useEffect(() => {
     if (!deleting) {
       setShowSpinner(false);
       return;
     }
-    const t = window.setTimeout(() => setShowSpinner(true), 200);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => setShowSpinner(true), 200);
+    return () => window.clearTimeout(timer);
   }, [deleting]);
 
   useEffect(() => {
@@ -55,7 +57,6 @@ export function DeleteProjectDialog({
     if (!dlg) return;
     if (open && !dlg.open) {
       dlg.showModal();
-      // React strips `autoFocus` from the HTML attribute; explicitly focus the safe Cancel action per `dialog` guidance.
       cancelBtnRef.current?.focus();
     } else if (!open && dlg.open) {
       dlg.close();
@@ -73,17 +74,19 @@ export function DeleteProjectDialog({
     matchingDetail !== null && !matchingDetail.gh_status.has_origin;
 
   const canSubmit = deleteDir || deleteClones || deleteConvs;
-  const actionLabel = permanentDelete
-    ? "永久删除项目"
-    : "移入回收站并删除";
+  const actionLabel = oneTimePermanent
+    ? t("delProj.actionPermanent")
+    : t("delProj.actionRecycle");
 
   const handleConfirm = async () => {
     if (!target || !canSubmit || deleting) return;
+    const perm = oneTimePermanent;
+    setOneTimePermanent(false);
     await onConfirm(target.project.id, {
       delete_directory: deleteDir,
       delete_attached_clones: deleteClones && target.attached_clone_count > 0,
       delete_conversations: deleteConvs && target.top_conversation_count > 0,
-      permanent_delete: permanentDelete,
+      permanent_delete: perm,
     });
   };
 
@@ -92,6 +95,7 @@ export function DeleteProjectDialog({
       ref={dialogRef}
       aria-labelledby={titleId}
       onClose={() => {
+        setOneTimePermanent(false);
         if (dialogRef.current) dialogRef.current.returnValue = "";
         onClose();
       }}
@@ -109,13 +113,13 @@ export function DeleteProjectDialog({
             aria-hidden="true"
           />
           <h1 id={titleId} className="truncate-cell text-[14.5px] font-semibold">
-            删除项目「{target?.project.name ?? ""}」
+            {t("delProj.title", { name: target?.project.name ?? "" })}
           </h1>
         </div>
         <button
           type="button"
           onClick={() => dialogRef.current?.close()}
-          aria-label="关闭确认窗口"
+          aria-label={t("delProj.closeAria")}
           className="flex h-7 w-7 shrink-0 items-center justify-center hover:bg-[var(--hover)]"
           style={{ color: "var(--muted)" }}
         >
@@ -127,7 +131,7 @@ export function DeleteProjectDialog({
         <div className="atlas-scroll flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13px]">
           <div className="space-y-1">
             <div className="text-[11.5px]" style={{ color: "var(--muted)" }}>
-              本地目录
+              {t("delProj.localDir")}
             </div>
             <div
               className="font-mono-code break-all px-3 py-2 text-[12px]"
@@ -136,11 +140,11 @@ export function DeleteProjectDialog({
                 border: "1px solid var(--hairline)",
               }}
             >
-              {target.project.display_path || "无本地目录路径"}
+              {target.project.display_path || t("delProj.noPath")}
             </div>
           </div>
 
-          {dirtyCount > 0 || noRemote || permanentDelete ? (
+          {dirtyCount > 0 || noRemote || oneTimePermanent ? (
             <div
               className="flex items-start gap-2.5 px-3 py-2.5 text-[12px]"
               style={{
@@ -153,13 +157,11 @@ export function DeleteProjectDialog({
                 aria-hidden="true"
               />
               <div className="space-y-0.5">
-                {permanentDelete ? (
-                  <div>当前已开启永久删除，删除后无法从回收站恢复。</div>
-                ) : null}
+                {oneTimePermanent ? <div>{t("delProj.warnPerm")}</div> : null}
                 {dirtyCount > 0 ? (
-                  <div>工作区存在 {dirtyCount} 个未提交或未跟踪文件。</div>
+                  <div>{t("delProj.warnDirty", { count: dirtyCount })}</div>
                 ) : null}
-                {noRemote ? <div>尚未绑定 Git 远端仓库。</div> : null}
+                {noRemote ? <div>{t("delProj.warnNoRemote")}</div> : null}
               </div>
             </div>
           ) : null}
@@ -169,7 +171,7 @@ export function DeleteProjectDialog({
               className="mb-1 text-[11.5px] font-medium"
               style={{ color: "var(--muted)" }}
             >
-              删除范围（不留额外备份）
+              {t("delProj.scopeLegend")}
             </legend>
 
             <label className="flex cursor-pointer items-start gap-2.5">
@@ -180,12 +182,14 @@ export function DeleteProjectDialog({
                 className="mt-1 h-3.5 w-3.5 shrink-0 cursor-pointer"
               />
               <span className="leading-snug">
-                删除本地项目目录
+                {t("delProj.deleteDir")}
                 <span
                   className="ml-1.5 text-[11.5px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  {permanentDelete ? "直接永久删除" : "移入 Windows 回收站"}
+                  {oneTimePermanent
+                    ? t("studio.verbPermanent")
+                    : t("studio.verbRecycle")}
                 </span>
               </span>
             </label>
@@ -199,7 +203,9 @@ export function DeleteProjectDialog({
                   className="mt-1 h-3.5 w-3.5 shrink-0 cursor-pointer"
                 />
                 <span className="leading-snug">
-                  同时删除 {target.attached_clone_count} 个附属临时副本
+                  {t("delProj.deleteClones", {
+                    count: target.attached_clone_count,
+                  })}
                 </span>
               </label>
             ) : null}
@@ -213,16 +219,35 @@ export function DeleteProjectDialog({
                   className="mt-1 h-3.5 w-3.5 shrink-0 cursor-pointer"
                 />
                 <span className="leading-snug">
-                  同时清理 {target.top_conversation_count} 条关联 AI 对话记录
+                  {t("delProj.deleteConvs", {
+                    count: target.top_conversation_count,
+                  })}
                   <span
                     className="ml-1.5 text-[11.5px]"
                     style={{ color: "var(--muted)" }}
                   >
-                    自动跳过活跃对话
+                    {t("delProj.skipActiveConvs")}
                   </span>
                 </span>
               </label>
             ) : null}
+
+            {/* Non-sticky one-time permanent delete option */}
+            <label
+              className="mt-2 flex cursor-pointer items-start gap-2.5 pt-2.5 text-[12px]"
+              style={{
+                borderTop: "1px solid var(--hairline)",
+                color: oneTimePermanent ? "var(--danger-text)" : "var(--muted)",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={oneTimePermanent}
+                onChange={(e) => setOneTimePermanent(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer"
+              />
+              <span>{t("common.permanentOneTime")}</span>
+            </label>
           </fieldset>
         </div>
       ) : null}
@@ -245,7 +270,7 @@ export function DeleteProjectDialog({
             color: "var(--ink)",
           }}
         >
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"

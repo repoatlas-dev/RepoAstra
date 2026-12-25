@@ -2,6 +2,7 @@ import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import App from "./App";
+import { I18nProvider, getCurrentLocale } from "./i18n";
 
 class RootErrorBoundary extends Component<
   { children: ReactNode },
@@ -19,6 +20,7 @@ class RootErrorBoundary extends Component<
 
   render() {
     if (this.state.error) {
+      const zh = getCurrentLocale() === "zh-CN";
       return (
         <div
           style={{
@@ -27,18 +29,20 @@ class RootErrorBoundary extends Component<
             margin: "48px auto",
             backgroundColor: "var(--surface)",
             border: "1px solid var(--hairline-strong)",
-            borderRadius: 10,
+            borderRadius: 0,
             color: "var(--ink)",
           }}
         >
           <h1 style={{ fontSize: 16, fontWeight: 600 }}>
-            RepoAstra encountered a UI error
+            {zh
+              ? "RepoAstra 界面遇到未捕获错误"
+              : "RepoAstra encountered a UI error"}
           </h1>
           <pre
             style={{
               marginTop: 12,
               padding: 12,
-              borderRadius: 6,
+              borderRadius: 0,
               backgroundColor: "var(--bg)",
               fontSize: 12,
               whiteSpace: "pre-wrap",
@@ -53,14 +57,14 @@ class RootErrorBoundary extends Component<
             style={{
               marginTop: 16,
               padding: "6px 14px",
-              borderRadius: 6,
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-ink)",
+              borderRadius: 0,
+              backgroundColor: "var(--cta-bg)",
+              color: "var(--cta-ink)",
               fontWeight: 500,
               cursor: "pointer",
             }}
           >
-            Reload RepoAstra
+            {zh ? "重新加载 RepoAstra" : "Reload RepoAstra"}
           </button>
         </div>
       );
@@ -72,7 +76,9 @@ class RootErrorBoundary extends Component<
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RootErrorBoundary>
-      <App />
+      <I18nProvider>
+        <App />
+      </I18nProvider>
     </RootErrorBoundary>
   </StrictMode>,
 );

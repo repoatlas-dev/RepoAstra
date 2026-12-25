@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en-US">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,6 +10,20 @@
         if (s === "light" || s === "dark") {
           document.querySelector('meta[name="color-scheme"]').content = s;
         }
+        var p = new URLSearchParams(window.location.search).get("lang");
+        var stored = localStorage.getItem("repoastra-locale");
+        var nav = (navigator.language || "").toLowerCase();
+        var loc =
+          p && p.toLowerCase().indexOf("zh") === 0
+            ? "zh-CN"
+            : p && p.toLowerCase().indexOf("en") === 0
+              ? "en-US"
+              : stored === "zh-CN" || stored === "en-US"
+                ? stored
+                : nav.indexOf("zh") === 0
+                  ? "zh-CN"
+                  : "en-US";
+        document.documentElement.lang = loc;
       } catch (e) {}
     </script>
     <title>RepoAstra</title>

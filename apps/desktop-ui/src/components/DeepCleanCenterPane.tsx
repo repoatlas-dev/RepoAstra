@@ -1,59 +1,115 @@
 import { useId, useMemo, useRef, useState } from "react";
 import {
+  ArrowRight,
   FolderOpen,
   Info,
   Loader2,
   MessageCircleQuestion,
   RefreshCw,
+  Share2,
   Shield,
   ShieldCheck,
   ShieldOff,
+  Skull,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
+  AiStorageSnapshot,
   DeepCleanCategoryId,
   DeepCleanItem,
   DeepCleanSnapshot,
+  VscdbCompactOutcome,
+  ZombieScanSnapshot,
 } from "../types/atlas";
-import { formatBytesCapped, formatObservedTime } from "../utils/format";
+import { formatBytes, formatBytesCapped, formatObservedTime } from "../utils/format";
+import { AiStorageClinicPane } from "./AiStorageClinicPane";
 
-const TABS: { id: DeepCleanCategoryId; label: string }[] = [
-  { id: "ai_care", label: "AI 工具清理" },
-  { id: "dev_caches", label: "全局开发缓存" },
-  { id: "system_junk", label: "系统与应用垃圾" },
-  { id: "installers", label: "残余安装包" },
+type CleanTabId = "ai_storage" | DeepCleanCategoryId;
+
+const TABS: CleanTabId[] = [
+  "ai_storage",
+  "ai_care",
+  "dev_caches",
+  "system_junk",
+  "installers",
 ];
 
 interface DeepCleanCenterPaneProps {
   snapshot: DeepCleanSnapshot | null;
   scanning: boolean;
   checkedIds: Set<string>;
+  aiStorageSnap: AiStorageSnapshot | null;
+  aiStorageScanning: boolean;
+  compactingDbPath: string | null;
+  lastCompactOutcome: VscdbCompactOutcome | null;
+  zombieSnap: ZombieScanSnapshot | null;
   onToggleItem: (id: string) => void;
   onToggleCategorySafe: (category: DeepCleanCategoryId) => void;
   onRescan: () => void;
+  onRescanAiStorage: () => void;
+  onCompactVscdb: (dbPath: string, tempDir: string | null) => void;
+  onPickVscdbTempDir: (dbPath: string) => Promise<string | null>;
+  onCleanAiStoragePaths: (items: DeepCleanItem[]) => void;
+  onJumpRuntimeZombies: () => void;
+  onOpenReceipt: () => void;
   onOpenPath: (path: string) => void;
   onToggleWhitelist: (item: DeepCleanItem) => void;
   onAskAiItem: (item: DeepCleanItem) => void;
+  onNotify: (tone: "info" | "ok" | "err", msg: string) => void;
 }
 
 export function DeepCleanCenterPane({
   snapshot,
   scanning,
   checkedIds,
+  aiStorageSnap,
+  aiStorageScanning,
+  compactingDbPath,
+  lastCompactOutcome,
+  zombieSnap,
   onToggleItem,
   onToggleCategorySafe,
   onRescan,
+  onRescanAiStorage,
+  onCompactVscdb,
+  onPickVscdbTempDir,
+  onCleanAiStoragePaths,
+  onJumpRuntimeZombies,
+  onOpenReceipt,
   onOpenPath,
   onToggleWhitelist,
   onAskAiItem,
+  onNotify,
 }: DeepCleanCenterPaneProps) {
-  const [activeTab, setActiveTab] = useState<DeepCleanCategoryId>("ai_care");
+  const { locale, t } = useI18n();
+  const [activeTab, setActiveTab] = useState<CleanTabId>("ai_storage");
   const tabBaseId = useId();
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const tabLabel = (id: CleanTabId): string => {
+    switch (id) {
+      case "ai_storage":
+        return t("clean.tab.ai_storage");
+      case "ai_care":
+        return t("clean.tab.ai_care");
+      case "dev_caches":
+        return t("clean.tab.dev_caches");
+      case "system_junk":
+        return t("clean.tab.system_junk");
+      case "installers":
+        return t("clean.tab.installers");
+    }
+  };
 
   const categoryMap = useMemo(() => {
     const map = new Map<
       DeepCleanCategoryId,
-      { total_bytes: number; safe_bytes: number; item_count: number; safe_count: number }
+      {
+        total_bytes: number;
+        safe_bytes: number;
+        item_count: number;
+        safe_count: number;
+      }
     >();
     for (const c of snapshot?.categories ?? []) {
       map.set(c.category, c);
@@ -62,11 +118,16 @@ export function DeepCleanCenterPane({
   }, [snapshot]);
 
   const tabItems = useMemo(() => {
+    if (activeTab === "ai_storage") return [];
     return (snapshot?.items ?? []).filter((it) => it.category === activeTab);
   }, [snapshot, activeTab]);
 
   const groupedItems = useMemo(() => {
-    const groups: { name: string; items: DeepCleanItem[]; totalBytes: number }[] = [];
+    const groups: {
+      name: string;
+      items: DeepCleanItem[];
+      totalBytes: number;
+    }[] = [];
     const byName = new Map<string, DeepCleanItem[]>();
     for (const it of tabItems) {
       const list = byName.get(it.group) ?? [];
@@ -112,16 +173,18 @@ export function DeepCleanCenterPane({
     if (nextIdx != null) {
       e.preventDefault();
       const nextTab = TABS[nextIdx];
-      setActiveTab(nextTab.id);
-      const btn = tabRefs.current[nextTab.id];
+      setActiveTab(nextTab);
+      const btn = tabRefs.current[nextTab];
       btn?.focus();
       btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   };
 
+  const busy = scanning || aiStorageScanning;
+
   return (
     <section
-      aria-label="深度清理工作区"
+      aria-label={t("clean.aria")}
       className="atlas-pane flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--surface)" }}
     >
@@ -129,7 +192,7 @@ export function DeepCleanCenterPane({
       <header
         data-tauri-drag-region
         className="scan-line-host flex h-12 shrink-0 items-center justify-between gap-3 px-4 select-none"
-        data-scanning={scanning ? "true" : "false"}
+        data-scanning={busy ? "true" : "false"}
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div
@@ -140,7 +203,7 @@ export function DeepCleanCenterPane({
             data-tauri-drag-region
             className="truncate-cell text-[14px] font-semibold tracking-tight"
           >
-            深度清理
+            {t("clean.title")}
           </h1>
           {snapshot ? (
             <span
@@ -148,7 +211,9 @@ export function DeepCleanCenterPane({
               className="pane-hide-narrow text-[11.5px] tabular-nums"
               style={{ color: "var(--muted)" }}
             >
-              {formatObservedTime(snapshot.scanned_at_s)}扫描
+              {t("clean.scannedAt", {
+                time: formatObservedTime(snapshot.scanned_at_s, locale),
+              })}
               {snapshot.scan_duration_ms > 0
                 ? ` · ${snapshot.scan_duration_ms}ms`
                 : ""}
@@ -161,16 +226,37 @@ export function DeepCleanCenterPane({
         <div className="flex shrink-0 items-center gap-2">
           {snapshot ? (
             <span
-              className="text-[12px] font-medium tabular-nums"
+              className="pane-hide-narrow text-[12px] font-medium tabular-nums"
               style={{ color: "var(--safe-text)" }}
             >
-              安全可释 {formatBytesCapped(snapshot.safe_bytes, false)}
+              {t("clean.safeReclaimable", {
+                size: formatBytesCapped(snapshot.safe_bytes, false),
+              })}
             </span>
           ) : null}
+
+          {snapshot || aiStorageSnap ? (
+            <button
+              type="button"
+              onClick={onOpenReceipt}
+              className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] transition-colors hover:bg-[var(--hover)]"
+              style={{
+                border: "1px solid var(--hairline-strong)",
+                color: "var(--ink)",
+              }}
+            >
+              <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("common.shareReceipt")}</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
-            disabled={scanning}
-            onClick={onRescan}
+            disabled={busy}
+            onClick={() => {
+              onRescan();
+              onRescanAiStorage();
+            }}
             className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
             style={{
               border: "1px solid var(--hairline-strong)",
@@ -178,47 +264,56 @@ export function DeepCleanCenterPane({
             }}
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
+              className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`}
               aria-hidden="true"
             />
-            <span>{scanning ? "扫描中" : "重新扫描"}</span>
+            <span>{busy ? t("common.scanning") : t("common.rescan")}</span>
           </button>
         </div>
       </header>
 
-      {/* Single-Row Accessible Tablist (modern-web-guidance `tabs`) */}
+      {/* Single-Row Accessible Tablist */}
       <div
         role="tablist"
-        aria-label="深度清理分类"
+        aria-label={t("clean.tabsAria")}
         className="atlas-tablist shrink-0 px-3 select-none"
       >
-        {TABS.map((t, idx) => {
-          const selected = activeTab === t.id;
-          const meta = categoryMap.get(t.id);
+        {TABS.map((tabId, idx) => {
+          const selected = activeTab === tabId;
+          const isAiStorage = tabId === "ai_storage";
+          const meta = isAiStorage ? null : categoryMap.get(tabId);
+          const badgeBytes = isAiStorage
+            ? aiStorageSnap?.safe_reclaimable_bytes ?? 0
+            : meta?.total_bytes ?? 0;
+
           return (
             <button
-              key={t.id}
+              key={tabId}
               ref={(el) => {
-                tabRefs.current[t.id] = el;
+                tabRefs.current[tabId] = el;
               }}
-              id={`${tabBaseId}-tab-${t.id}`}
+              id={`${tabBaseId}-tab-${tabId}`}
               type="button"
               role="tab"
               aria-selected={selected}
               tabIndex={selected ? 0 : -1}
-              onClick={() => setActiveTab(t.id)}
+              onClick={() => setActiveTab(tabId)}
               onKeyDown={(e) => handleTabKeyDown(e, idx)}
               className="atlas-tab"
             >
-              <span>{t.label}</span>
-              {meta && meta.total_bytes > 0 ? (
+              <span>{tabLabel(tabId)}</span>
+              {badgeBytes > 0 ? (
                 <span
                   className="text-[11px] tabular-nums"
                   style={{
-                    color: selected ? "var(--accent-text)" : "var(--muted)",
+                    color: selected
+                      ? "var(--accent-text)"
+                      : isAiStorage
+                        ? "var(--safe-text)"
+                        : "var(--muted)",
                   }}
                 >
-                  {formatBytesCapped(meta.total_bytes, false)}
+                  {formatBytesCapped(badgeBytes, false)}
                 </span>
               ) : meta && meta.item_count > 0 ? (
                 <span
@@ -239,40 +334,97 @@ export function DeepCleanCenterPane({
         aria-labelledby={`${tabBaseId}-tab-${activeTab}`}
         className="atlas-scroll flex-1 overflow-y-auto px-5 py-4"
       >
-        {!snapshot && scanning ? (
+        {activeTab === "ai_storage" ? (
+          <AiStorageClinicPane
+            snapshot={aiStorageSnap}
+            scanning={aiStorageScanning}
+            compactingDbPath={compactingDbPath}
+            lastCompactOutcome={lastCompactOutcome}
+            onRescan={onRescanAiStorage}
+            onCompactVscdb={onCompactVscdb}
+            onPickTempDir={onPickVscdbTempDir}
+            onOpenPath={onOpenPath}
+            onCleanPaths={onCleanAiStoragePaths}
+            onNotify={onNotify}
+          />
+        ) : !snapshot && scanning ? (
           <div
             className="flex h-48 flex-col items-center justify-center gap-2.5 text-[12.5px]"
             style={{ color: "var(--muted)" }}
           >
             <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-            <div>正在用 Win32 并行引擎扫描 AI 缓存、开发包与安装包…</div>
+            <div>{t("clean.scanningMsg")}</div>
           </div>
         ) : !snapshot ? (
           <div
             className="flex h-48 flex-col items-center justify-center gap-3 text-[12.5px]"
             style={{ color: "var(--muted)" }}
           >
-            <div>尚未执行深度清理扫描</div>
+            <div>{t("clean.notScanned")}</div>
             <button
               type="button"
               onClick={onRescan}
               className="atlas-btn-primary h-8 px-4 text-[12.5px] font-medium"
             >
-              开始扫描
+              {t("clean.startScan")}
             </button>
           </div>
         ) : (
           <div className="mx-auto max-w-[760px] space-y-5">
+            {/* Cross-Module Linked Zombie MCP Summary Banner inside AI Care */}
+            {activeTab === "ai_care" &&
+            zombieSnap &&
+            zombieSnap.confirmed_count > 0 ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
+                style={{
+                  backgroundColor: "var(--danger-bg)",
+                  border: "1px solid var(--danger-text)",
+                }}
+              >
+                <span
+                  className="flex items-center gap-2 font-medium tabular-nums"
+                  style={{ color: "var(--danger-text)" }}
+                >
+                  <Skull className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {t("clean.zombieBanner", {
+                      count: zombieSnap.confirmed_count,
+                      size: formatBytes(
+                        zombieSnap.confirmed_reclaimable_rss_bytes,
+                      ),
+                    })}
+                    {zombieSnap.reclaimable_ports.length > 0
+                      ? t("clean.zombieBannerPorts", {
+                          ports: zombieSnap.reclaimable_ports
+                            .map((p) => `:${p}`)
+                            .join(", "),
+                        })
+                      : ""}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={onJumpRuntimeZombies}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-medium underline"
+                  style={{ color: "var(--ink)" }}
+                >
+                  <span>{t("clean.zombieBannerAction")}</span>
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
             {/* Compact Tab Toolbar */}
             <div className="flex items-center justify-between gap-2">
               <div className="text-[12px]" style={{ color: "var(--muted)" }}>
                 {activeTab === "ai_care"
-                  ? "仅针对 AI 工具运行缓存、日志与临时工作树，严格保护配置、记忆与技能目录。"
+                  ? t("clean.desc.ai_care")
                   : activeTab === "dev_caches"
-                    ? "全局包管理器下载与构建缓存，清理后按需自动重拉，不影响现有源码。"
+                    ? t("clean.desc.dev_caches")
                     : activeTab === "system_junk"
-                      ? "当前用户临时目录、崩溃转储、浏览器与 IDE 可再生缓存，不触碰登录态与书签。"
-                      : "下载目录与桌面的残余安装程序，全部默认不勾选，确认无用后再删。"}
+                      ? t("clean.desc.system_junk")
+                      : t("clean.desc.installers")}
               </div>
               {safeCheckableInTab.length > 0 ? (
                 <button
@@ -284,7 +436,9 @@ export function DeepCleanCenterPane({
                     border: "1px solid var(--hairline)",
                   }}
                 >
-                  {allSafeCheckedInTab ? "取消全选安全项" : "全选本页安全项"}
+                  {allSafeCheckedInTab
+                    ? t("clean.deselectSafeTab")
+                    : t("clean.selectSafeTab")}
                 </button>
               ) : null}
             </div>
@@ -297,13 +451,13 @@ export function DeepCleanCenterPane({
                   borderTop: "1px solid var(--hairline)",
                 }}
               >
-                当前分类未发现超过 64 KB 的可清理项目，硬盘很干净。
+                {t("clean.emptyCategory")}
               </div>
             ) : (
               groupedItems.map((group) => (
                 <div key={group.name} className="space-y-1">
                   <div
-                    className="flex items-center justify-between pb-1.5 pt-2"
+                    className="flex items-center justify-between pt-2 pb-1.5"
                     style={{ borderBottom: "1px solid var(--hairline)" }}
                   >
                     <span className="text-[12px] font-semibold">
@@ -337,7 +491,7 @@ export function DeepCleanCenterPane({
                             checked={checked}
                             disabled={disabled}
                             onChange={() => onToggleItem(item.id)}
-                            aria-label={`选择 ${item.title}`}
+                            aria-label={item.title}
                             className="mt-0.5 shrink-0"
                           />
 
@@ -358,7 +512,7 @@ export function DeepCleanCenterPane({
                                     color: "var(--muted)",
                                   }}
                                 >
-                                  已白名单
+                                  {t("common.whitelisted")}
                                 </span>
                               ) : item.tier === "safe" ? (
                                 <span
@@ -368,7 +522,7 @@ export function DeepCleanCenterPane({
                                     color: "var(--safe-text)",
                                   }}
                                 >
-                                  安全
+                                  {t("common.safe")}
                                 </span>
                               ) : item.tier === "advisory" ? (
                                 <span
@@ -378,8 +532,11 @@ export function DeepCleanCenterPane({
                                     color: "var(--muted)",
                                   }}
                                 >
-                                  <Info className="h-2.5 w-2.5" aria-hidden="true" />
-                                  只读提示
+                                  <Info
+                                    className="h-2.5 w-2.5"
+                                    aria-hidden="true"
+                                  />
+                                  {t("common.advisory")}
                                 </span>
                               ) : item.is_stale_highlight ? (
                                 <span
@@ -389,7 +546,9 @@ export function DeepCleanCenterPane({
                                     color: "var(--review-text)",
                                   }}
                                 >
-                                  陈旧 · {item.stale_days}天
+                                  {t("clean.staleDays", {
+                                    days: item.stale_days,
+                                  })}
                                 </span>
                               ) : (
                                 <span
@@ -399,7 +558,7 @@ export function DeepCleanCenterPane({
                                     color: "var(--review-text)",
                                   }}
                                 >
-                                  需确认
+                                  {t("common.review")}
                                 </span>
                               )}
                             </div>
@@ -440,20 +599,23 @@ export function DeepCleanCenterPane({
                                 <button
                                   type="button"
                                   onClick={() => onOpenPath(item.path)}
-                                  title="在资源管理器中打开"
-                                  aria-label={`打开 ${item.title} 所在目录`}
+                                  title={t("common.openFolder")}
+                                  aria-label={`${t("common.openFolder")} ${item.title}`}
                                   className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
                                   style={{ color: "var(--muted)" }}
                                 >
-                                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <FolderOpen
+                                    className="h-3.5 w-3.5"
+                                    aria-hidden="true"
+                                  />
                                 </button>
                               ) : null}
 
                               <button
                                 type="button"
                                 onClick={() => onAskAiItem(item)}
-                                title="问 AI 这项能不能删"
-                                aria-label={`问 AI 关于 ${item.title}`}
+                                title={t("common.askAi")}
+                                aria-label={`${t("common.askAi")} ${item.title}`}
                                 className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
                                 style={{ color: "var(--accent-text)" }}
                               >
@@ -469,13 +631,13 @@ export function DeepCleanCenterPane({
                                   onClick={() => onToggleWhitelist(item)}
                                   title={
                                     item.whitelisted
-                                      ? "移出白名单"
-                                      : "加入白名单（以后永远跳过）"
+                                      ? t("clean.removeWhitelist")
+                                      : t("clean.addWhitelist")
                                   }
                                   aria-label={
                                     item.whitelisted
-                                      ? `将 ${item.title} 移出白名单`
-                                      : `将 ${item.title} 加入白名单`
+                                      ? t("clean.removeWhitelist")
+                                      : t("clean.addWhitelist")
                                   }
                                   className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
                                   style={{
@@ -508,7 +670,8 @@ export function DeepCleanCenterPane({
             )}
 
             {/* Transparent Hard-Protected Zones Disclosure inside AI Care tab */}
-            {activeTab === "ai_care" && snapshot.protected_summary.length > 0 ? (
+            {activeTab === "ai_care" &&
+            snapshot.protected_summary.length > 0 ? (
               <details
                 className="atlas-disclosure pt-2"
                 style={{ borderTop: "1px solid var(--hairline)" }}
@@ -518,7 +681,7 @@ export function DeepCleanCenterPane({
                   style={{ color: "var(--muted)" }}
                 >
                   <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>红线保护目录（扫描与清理强制跳过）</span>
+                  <span>{t("clean.redlinesTitle")}</span>
                 </summary>
                 <ul
                   className="mt-2 space-y-1 pl-5 text-[11.5px]"

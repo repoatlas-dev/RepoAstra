@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Folder } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { AnalyzeEntry } from "../types/atlas";
 import { formatBytes, formatBytesCapped } from "../utils/format";
+import { createEntryMasker } from "../utils/privacyMask";
 
 interface TreemapInputItem {
   id: string;
   name: string;
+  displayPath: string;
   bytes: number;
   sharePct: number;
   isDir: boolean;
@@ -23,11 +26,6 @@ interface LayoutRect {
   h: number;
 }
 
-/**
- * Bruls–Huizing–van Wijk Squarified Treemap layout.
- * Produces compact, near-square proportional blocks (SpaceSniffer / WizTree style)
- * without thin unreadable slivers.
- */
 function squarifyLayout(
   items: TreemapInputItem[],
   width: number,
@@ -69,7 +67,7 @@ function squarifyLayout(
   };
 
   while (idx < scaled.length && rw > 0.5 && rh > 0.5) {
-    const horizontalStrip = rw >= rh; // lay strip along left edge (height=rh) if wider than tall
+    const horizontalStrip = rw >= rh;
     const shortSide = horizontalStrip ? rh : rw;
 
     const row: typeof scaled = [scaled[idx]];
@@ -153,6 +151,7 @@ interface SpaceTreemapProps {
   entries: AnalyzeEntry[];
   totalBytes: number;
   selectedPath: string | null;
+  privacyMask?: boolean;
   height?: number;
   fillHeight?: boolean;
   onSelectEntry: (entry: AnalyzeEntry) => void;
@@ -163,11 +162,13 @@ export function SpaceTreemap({
   entries,
   totalBytes,
   selectedPath,
+  privacyMask = false,
   height = 248,
   fillHeight = false,
   onSelectEntry,
   onDrillDir,
 }: SpaceTreemapProps) {
+  const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -189,11 +190,13 @@ export function SpaceTreemap({
     return () => ro.disconnect();
   }, []);
 
-  // Coalesce tiny tail items (< 0.45% or after top 30) into a clean "其他 N 项" block
+  const masker = useMemo(() => createEntryMasker(entries), [entries]);
+
   const prepared = useMemo<TreemapInputItem[]>(() => {
     const nonZero = entries.filter((e) => e.bytes > 0);
     if (nonZero.length === 0) return [];
-    const denom = totalBytes > 0 ? totalBytes : nonZero.reduce((a, b) => a + b.bytes, 0);
+    const denom =
+      totalBytes > 0 ? totalBytes : nonZero.reduce((a, b) => a + b.bytes, 0);
 
     const major: TreemapInputItem[] = [];
     let otherBytes = 0;
@@ -203,10 +206,13 @@ export function SpaceTreemap({
     for (const e of nonZero) {
       const pct = denom > 0 ? (e.bytes / denom) * 100 : 0;
       if (major.length < 30 && (pct >= 0.45 || major.length < 8)) {
-        const toneIndex = e.is_dir ? folderToneCursor++ % FOLDER_TONES.length : -1;
+        const toneIndex = e.is_dir
+          ? folderToneCursor++ % FOLDER_TONES.length
+          : -1;
         major.push({
           id: e.path,
-          name: e.name,
+          name: privacyMask ? masker.labelForEntry(e) : e.name,
+          displayPath: privacyMask ? masker.pathForEntry(e) : e.path,
           bytes: e.bytes,
           sharePct: Math.round(pct * 10) / 10,
           isDir: e.is_dir,
@@ -221,9 +227,11 @@ export function SpaceTreemap({
 
     if (otherCount > 0 && otherBytes > 0) {
       const pct = denom > 0 ? (otherBytes / denom) * 100 : 0;
+      const otherLabel = t("space.treemap.other", { count: otherCount });
       major.push({
         id: "__atlas_treemap_other__",
-        name: `其他 ${otherCount} 项`,
+        name: otherLabel,
+        displayPath: otherLabel,
         bytes: otherBytes,
         sharePct: Math.round(pct * 10) / 10,
         isDir: false,
@@ -233,7 +241,7 @@ export function SpaceTreemap({
       });
     }
     return major;
-  }, [entries, totalBytes]);
+  }, [entries, totalBytes, privacyMask, masker, t]);
 
   const rects = useMemo(
     () => squarifyLayout(prepared, size.w, size.h),
@@ -256,7 +264,7 @@ export function SpaceTreemap({
       <div
         ref={hostRef}
         role="region"
-        aria-label="空间占比块图（单击选中，双击文件夹钻取）"
+        aria-label={t("space.treemap.aria")}
         className={`relative w-full overflow-hidden select-none ${
           fillHeight ? "flex-1" : ""
         }`}
@@ -271,7 +279,7 @@ export function SpaceTreemap({
             className="flex h-full items-center justify-center text-[12px]"
             style={{ color: "var(--muted)" }}
           >
-            暂无可绘制的占用块
+            {t("space.treemap.empty")}
           </div>
         ) : (
           rects.map((r) => {
@@ -287,7 +295,8 @@ export function SpaceTreemap({
 
             const showFull = r.w >= 96 && r.h >= 46;
             const showCompact = !showFull && r.w >= 58 && r.h >= 28;
-            const showMicro = !showFull && !showCompact && r.w >= 40 && r.h >= 18;
+            const showMicro =
+              !showFull && !showCompact && r.w >= 40 && r.h >= 18;
             const sizeText = item.entry
               ? formatBytesCapped(item.bytes, item.entry.capped)
               : formatBytes(item.bytes);
@@ -316,8 +325,8 @@ export function SpaceTreemap({
                     onDrillDir(item.entry.path);
                   }
                 }}
-                aria-label={`${item.name}，占用 ${sizeText}，占比 ${item.sharePct.toFixed(1)}%${item.isDir ? "，双击进入目录" : ""}`}
-                title={`${item.name} · ${sizeText} (${item.sharePct.toFixed(1)}%)${item.isDir ? " — 双击钻取" : ""}`}
+                aria-label={`${item.name}, ${sizeText}, ${item.sharePct.toFixed(1)}%`}
+                title={`${item.name} · ${sizeText} (${item.sharePct.toFixed(1)}%)`}
                 className="atlas-tm-block disabled:cursor-default"
                 style={{
                   left: `${r.x}px`,
@@ -342,7 +351,9 @@ export function SpaceTreemap({
                       </span>
                     </div>
                     <div className="flex items-baseline justify-between gap-1.5 text-[11px] tabular-nums">
-                      <span className="truncate-cell font-medium">{sizeText}</span>
+                      <span className="truncate-cell font-medium">
+                        {sizeText}
+                      </span>
                       <span
                         className="shrink-0 text-[10.5px]"
                         style={{ color: "var(--muted)" }}
@@ -374,7 +385,7 @@ export function SpaceTreemap({
         )}
       </div>
 
-      {/* Quiet 1-line Live Readout Footer (zero floating tooltip occlusion!) */}
+      {/* Quiet 1-line Live Readout Footer */}
       <div
         className="flex h-6 shrink-0 items-center justify-between gap-3 px-2 text-[11px] tabular-nums"
         style={{
@@ -388,19 +399,23 @@ export function SpaceTreemap({
         {activeInfo ? (
           <>
             <span className="truncate-cell" style={{ color: "var(--ink)" }}>
-              {activeInfo.entry?.path ?? activeInfo.name}
+              {activeInfo.displayPath}
             </span>
             <span className="shrink-0">
               {formatBytes(activeInfo.bytes)} · {activeInfo.sharePct.toFixed(1)}%
               {activeInfo.entry?.is_dir
-                ? ` · ${activeInfo.entry.file_count.toLocaleString()} 文件 · 双击钻取`
+                ? ` · ${t("space.treemap.filesDrill", {
+                    count: activeInfo.entry.file_count.toLocaleString(),
+                  })}`
                 : ""}
             </span>
           </>
         ) : (
           <>
-            <span>按占用面积等比绘制 · 单击查看详情，双击文件夹秒级钻取</span>
-            <span className="shrink-0">显示 {rects.length} 个区块</span>
+            <span>{t("space.treemap.footerHint")}</span>
+            <span className="shrink-0">
+              {t("space.treemap.blocksShown", { count: rects.length })}
+            </span>
           </>
         )}
       </div>

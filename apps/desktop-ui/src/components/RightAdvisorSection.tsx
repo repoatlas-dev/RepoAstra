@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MessageCircleQuestion, Send, Square } from "lucide-react";
+import { useI18n } from "../i18n";
 import type { UiChatTurn } from "./ChatPane";
 
 interface RightAdvisorSectionProps {
@@ -19,12 +20,13 @@ export function RightAdvisorSection({
   open,
   onToggle,
   label,
-  placeholder = "追问 AI 这项删了或关了有什么影响…",
+  placeholder,
   turns,
   busy,
   onSend,
   onStop,
 }: RightAdvisorSectionProps) {
+  const { t } = useI18n();
   const [question, setQuestion] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -64,11 +66,13 @@ export function RightAdvisorSection({
             aria-hidden="true"
           />
           <span className="truncate-cell">
-            {label ? `AI 参谋 · ${label}` : "问 AI 这项能不能动"}
+            {label
+              ? t("advisor.titleWithLabel", { label })
+              : t("advisor.titleDefault")}
           </span>
         </span>
         <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-          {open ? "收起" : "展开"}
+          {open ? t("common.collapse") : t("common.expand")}
         </span>
       </button>
 
@@ -86,15 +90,15 @@ export function RightAdvisorSection({
           >
             {turns.length === 0 ? (
               <div style={{ color: "var(--muted)" }}>
-                点击列表项上的「?」按钮，或直接在下方输入问题，让 AI 帮你判断安不安全。
+                {t("advisor.emptyHint")}
               </div>
             ) : (
-              turns.map((t) => (
+              turns.map((turn) => (
                 <div
-                  key={t.id}
-                  className={t.role === "user" ? "pl-4 text-right" : ""}
+                  key={turn.id}
+                  className={turn.role === "user" ? "pl-4 text-right" : ""}
                 >
-                  {t.role === "user" ? (
+                  {turn.role === "user" ? (
                     <div
                       className="inline-block px-2.5 py-1.5 text-left text-[12px]"
                       style={{
@@ -102,9 +106,9 @@ export function RightAdvisorSection({
                         color: "var(--ink)",
                       }}
                     >
-                      {t.content}
+                      {turn.content}
                     </div>
-                  ) : t.error ? (
+                  ) : turn.error ? (
                     <div
                       className="px-2.5 py-1.5 text-[11.5px]"
                       style={{
@@ -112,16 +116,18 @@ export function RightAdvisorSection({
                         color: "var(--danger-text)",
                       }}
                     >
-                      {t.error}
+                      {turn.error}
                     </div>
                   ) : (
                     <div className="atlas-md text-[12px]">
-                      {t.content ? (
+                      {turn.content ? (
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                          {t.content}
+                          {turn.content}
                         </ReactMarkdown>
-                      ) : t.streaming ? (
-                        <span style={{ color: "var(--muted)" }}>正在分析…</span>
+                      ) : turn.streaming ? (
+                        <span style={{ color: "var(--muted)" }}>
+                          {t("advisor.analyzing")}
+                        </span>
                       ) : null}
                     </div>
                   )}
@@ -148,7 +154,7 @@ export function RightAdvisorSection({
                   handleSubmit(e);
                 }
               }}
-              placeholder={placeholder}
+              placeholder={placeholder ?? t("advisor.placeholder")}
               className="h-7 flex-1 px-2 text-[12px]"
               style={{
                 backgroundColor: "var(--bg)",
@@ -160,7 +166,7 @@ export function RightAdvisorSection({
               <button
                 type="button"
                 onClick={onStop}
-                aria-label="停止生成"
+                aria-label={t("advisor.stopAria")}
                 className="flex h-7 w-7 shrink-0 items-center justify-center hover:bg-[var(--hover)]"
                 style={{ color: "var(--danger-text)" }}
               >
@@ -170,7 +176,7 @@ export function RightAdvisorSection({
               <button
                 type="submit"
                 disabled={!question.trim()}
-                aria-label="发送给 AI 参谋"
+                aria-label={t("advisor.sendAria")}
                 className="atlas-btn-primary flex h-7 w-7 shrink-0 items-center justify-center"
               >
                 <Send className="h-3 w-3" aria-hidden="true" />

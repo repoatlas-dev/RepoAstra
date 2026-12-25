@@ -7,6 +7,7 @@ import {
   cancelChat,
   chatAgentTurn,
   cleanAppLeftovers,
+  compactStateVscdbSafe,
   deleteAnalyzeTarget,
   deleteProject,
   executeActionItems,
@@ -20,7 +21,9 @@ import {
   getWorkspaceSnapshot,
   ghUploadProject,
   inspectProjectWorkspace,
+  isTauriRuntime,
   killProcessSafe,
+  killZombieProcesses,
   launchOfficialUninstaller,
   listAutoScanRoots,
   listInstalledApps,
@@ -35,8 +38,10 @@ import {
   runOptimizeTask,
   sampleSystemStatus,
   saveLlmSettings,
+  scanAiStorage,
   scanAppLeftovers,
   scanDeepClean,
+  scanZombieProcesses,
   setStartupItemEnabled,
   startScan,
   subscribeEvents,
@@ -57,19 +62,23 @@ import {
   OptimizeRightPane,
 } from "./components/OptimizeWorkspacePanes";
 import { ProjectRail, type RailSelection } from "./components/ProjectRail";
+import { ReceiptDialog } from "./components/ReceiptDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Splitter } from "./components/Splitter";
 import {
   StatusCenterPane,
   StatusRightPane,
 } from "./components/StatusWorkspacePanes";
+import { useI18n } from "./i18n";
 import type {
   ActionItem,
   ActionItemOutcome,
   AiAppPick,
+  AiStorageSnapshot,
   AiTagProposal,
   AnalyzeSnapshot,
   AppLeftoverItem,
+  BuildRedactedReceiptInput,
   DeepCleanCategoryId,
   DeepCleanItem,
   DeepCleanOutcome,
@@ -85,12 +94,18 @@ import type {
   OptimizeRunResult,
   ProcessMetric,
   ProjectWorkspaceDetail,
+  ReceiptCategoryStat,
   ScanRoot,
   StartupItemInfo,
   SystemStatusSnapshot,
+  VscdbCompactOutcome,
   WhitelistEntry,
   WorkspaceProjectSummary,
   WorkspaceSnapshot,
+  ZombieKillOutcome,
+  ZombieKillTarget,
+  ZombieProcessItem,
+  ZombieScanSnapshot,
 } from "./types/atlas";
 import { useColorScheme } from "./utils/theme";
 
@@ -110,6 +125,7 @@ function readSavedNum(key: string, fallback: number, min: number): number {
 }
 
 export function App() {
+  const { locale, isZh, t } = useI18n();
   const { pref, systemScheme, renderedScheme, setPref, toggleComfortScheme } =
     useColorScheme();
 
@@ -153,7 +169,7 @@ export function App() {
   const [whitelist, setWhitelist] = useState<WhitelistEntry[]>([]);
   const [protectedZones, setProtectedZones] = useState<string[]>([]);
 
-  // P1 Deep Clean state (lazy scan on first visit + instant SQLite cache hydration)
+  // P1 Deep Clean state
   const [deepCleanSnap, setDeepCleanSnap] = useState<DeepCleanSnapshot | null>(
     null,
   );
@@ -165,6 +181,28 @@ export function App() {
   const [deepCleanOutcomes, setDeepCleanOutcomes] = useState<
     DeepCleanOutcome[]
   >([]);
+
+  // v0.2 AI Heavy Storage Clinic state
+  const [aiStorageSnap, setAiStorageSnap] = useState<AiStorageSnapshot | null>(
+    null,
+  );
+  const [aiStorageScanning, setAiStorageScanning] = useState(false);
+  const [compactingDbPath, setCompactingDbPath] = useState<string | null>(null);
+  const [lastCompactOutcome, setLastCompactOutcome] =
+    useState<VscdbCompactOutcome | null>(null);
+
+  // v0.2 Zombie MCP Hunter state
+  const [zombieSnap, setZombieSnap] = useState<ZombieScanSnapshot | null>(null);
+  const [zombieScanning, setZombieScanning] = useState(false);
+  const [zombieKilling, setZombieKilling] = useState(false);
+  const [zombieOutcomes, setZombieOutcomes] = useState<ZombieKillOutcome[]>([]);
+
+  // v0.2 Redacted Receipt session counters & modal state
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  const [sessionReclaimedBytes, setSessionReclaimedBytes] = useState(0);
+  const [sessionZombiesKilled, setSessionZombiesKilled] = useState(0);
+
+  // Shared Right Advisor Drawer
   const [advisorOpen, setAdvisorOpen] = useState(false);
   const [advisorLabel, setAdvisorLabel] = useState<string | null>(null);
   const [advisorContext, setAdvisorContext] = useState<string>("");
@@ -173,13 +211,14 @@ export function App() {
   const advisorTurnsRef = useRef(advisorTurns);
   advisorTurnsRef.current = advisorTurns;
 
-  // P2 Space Analyzer state
+  // P2 Space Analyzer + Privacy Mask state
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [userHome, setUserHome] = useState<string>("");
   const [analyzeRoot, setAnalyzeRoot] = useState<string>("");
   const [analyzeSnap, setAnalyzeSnap] = useState<AnalyzeSnapshot | null>(null);
   const [analyzeScanning, setAnalyzeScanning] = useState(false);
   const [mftScanning, setMftScanning] = useState(false);
+  const [privacyMask, setPrivacyMask] = useState(false);
   const [analyzeTarget, setAnalyzeTarget] =
     useState<AnalyzeSelectedTarget | null>(null);
   const [analyzeDeleting, setAnalyzeDeleting] = useState(false);
@@ -245,8 +284,8 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 4200);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => setToast(null), 4200);
+    return () => window.clearTimeout(timer);
   }, [toast]);
 
   const notify = useCallback((tone: "info" | "ok" | "err", msg: string) => {
@@ -261,19 +300,20 @@ export function App() {
 
   const loadSnapshot = useCallback(async () => {
     try {
-      const [snap, roots, autoRoots, cfg, cachedDc, wl, zones] = await Promise.all([
-        getWorkspaceSnapshot(),
-        listScanRoots(),
-        listAutoScanRoots(),
-        getLlmSettings(),
-        getCachedDeepClean(),
-        listWhitelist(),
-        getProtectedZones(),
-      ]);
+      const [snap, roots, autoRoots, cfg, cachedDc, wl, zones] =
+        await Promise.all([
+          getWorkspaceSnapshot(),
+          listScanRoots(),
+          listAutoScanRoots(),
+          getLlmSettings(),
+          getCachedDeepClean(),
+          listWhitelist(),
+          getProtectedZones(),
+        ]);
       setSnapshot(snap);
       setScanRoots(roots);
       setAutoScanRoots(autoRoots);
-      setSettings(cfg);
+      setSettings({ ...cfg, permanent_delete: false });
       setWhitelist(wl);
       setProtectedZones(zones);
       if (cachedDc) {
@@ -304,9 +344,9 @@ export function App() {
         return { kind: "standalone_conversations" };
       });
     } catch (err) {
-      notify("err", `加载工作区失败：${err}`);
+      notify("err", t("toast.loadFailed", { err: String(err) }));
     }
-  }, [notify]);
+  }, [notify, t]);
 
   const warmupRefreshTimerRef = useRef<number | null>(null);
   const scheduleWarmupSnapshotRefresh = useCallback(
@@ -328,6 +368,31 @@ export function App() {
     },
     [loadSnapshot],
   );
+
+  // Initial lightweight zombie check so Runtime badge & AI Care banner reflect live state
+  const handleScanZombies = useCallback(async () => {
+    setZombieScanning(true);
+    try {
+      const res = await scanZombieProcesses();
+      setZombieSnap(res);
+    } catch (err) {
+      notify("err", t("toast.zombieScanFailed", { err: String(err) }));
+    } finally {
+      setZombieScanning(false);
+    }
+  }, [notify, t]);
+
+  const handleScanAiStorage = useCallback(async () => {
+    setAiStorageScanning(true);
+    try {
+      const res = await scanAiStorage();
+      setAiStorageSnap(res);
+    } catch (err) {
+      notify("err", t("toast.aiStorageFailed", { err: String(err) }));
+    } finally {
+      setAiStorageScanning(false);
+    }
+  }, [notify, t]);
 
   useEffect(() => {
     let alive = true;
@@ -351,6 +416,11 @@ export function App() {
       }
     }).catch(() => {});
     void loadSnapshot();
+    void scanZombieProcesses()
+      .then((res) => {
+        if (alive) setZombieSnap(res);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
       if (warmupRefreshTimerRef.current != null) {
@@ -372,7 +442,7 @@ export function App() {
         }
       } catch (err) {
         if (detailReqSeqRef.current === seq) {
-          notify("err", `读取项目详情失败：${err}`);
+          notify("err", t("toast.detailFailed", { err: String(err) }));
         }
       } finally {
         if (detailReqSeqRef.current === seq) {
@@ -380,8 +450,28 @@ export function App() {
         }
       }
     },
-    [notify],
+    [notify, t],
   );
+
+  // In Browser Preview Mode, re-hydrate preview mock data on live locale switch so ZERO stale Chinese/English remains!
+  useEffect(() => {
+    if (isTauriRuntime()) return;
+    void loadSnapshot();
+    if (selection?.kind === "project") {
+      void refreshProjectDetail(selection.projectId, deepClean);
+    }
+    if (deepCleanSnap) {
+      void scanDeepClean()
+        .then((res) => setDeepCleanSnap(res))
+        .catch(() => {});
+    }
+    if (optimizeOverview) {
+      void getOptimizeOverview()
+        .then((ov) => setOptimizeOverview(ov))
+        .catch(() => {});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locale]);
 
   useEffect(() => {
     setLastOutcomes([]);
@@ -423,20 +513,25 @@ export function App() {
 
   const mergeTagsIntoScope = useCallback(
     (key: string, tags: AiTagProposal[]) => {
-      const mapped: ActionItem[] = tags.map((t) => ({
-        id: t.id,
-        tier: t.tier,
-        action_type: t.action_type,
-        title: t.title,
-        reason: t.reason,
+      const mapped: ActionItem[] = tags.map((tag) => ({
+        id: tag.id,
+        tier: tag.tier,
+        action_type: tag.action_type,
+        title: tag.title,
+        reason: tag.reason,
         bytes: null,
-        risk_note: t.tier === "review" ? "AI 打标待确认" : null,
+        risk_note:
+          tag.tier === "review"
+            ? isZh
+              ? "AI 打标待确认"
+              : "AI-tagged for review"
+            : null,
         target_path: null,
         branch_ref: null,
         branch_oid: null,
-        conversation_ids: t.conversation_ids ?? [],
+        conversation_ids: tag.conversation_ids ?? [],
         source: "llm",
-        default_checked: t.tier === "safe",
+        default_checked: tag.tier === "safe",
       }));
       setAiTaggedByKey((prev) => {
         const cur = prev[key] ?? [];
@@ -445,7 +540,7 @@ export function App() {
         return { ...prev, [key]: [...byId.values()] };
       });
     },
-    [],
+    [isZh],
   );
 
   const chatsRef = useRef(chatsByKey);
@@ -470,9 +565,9 @@ export function App() {
 
       const prevTurns = chatsRef.current[key] ?? [];
       const historyForApi = [...prevTurns, userTurn]
-        .filter((t) => !t.error)
+        .filter((turn) => !turn.error)
         .slice(-12)
-        .map((t) => ({ role: t.role, content: t.content }));
+        .map((turn) => ({ role: turn.role, content: turn.content }));
 
       setChatsByKey((prev) => ({
         ...prev,
@@ -481,10 +576,12 @@ export function App() {
       setPendingDrops([]);
       setChatBusy(true);
 
-      const patchAsst = (fn: (t: UiChatTurn) => UiChatTurn) => {
+      const patchAsst = (fn: (turn: UiChatTurn) => UiChatTurn) => {
         setChatsByKey((prev) => ({
           ...prev,
-          [key]: (prev[key] ?? []).map((t) => (t.id === asstId ? fn(t) : t)),
+          [key]: (prev[key] ?? []).map((turn) =>
+            turn.id === asstId ? fn(turn) : turn,
+          ),
         }));
       };
 
@@ -500,19 +597,33 @@ export function App() {
           },
           (ev) => {
             if (ev.type === "delta") {
-              patchAsst((t) => ({ ...t, content: t.content + ev.text }));
+              patchAsst((turn) => ({
+                ...turn,
+                content: turn.content + ev.text,
+              }));
             } else if (ev.type === "tags_proposed") {
               mergeTagsIntoScope(key, ev.tags);
-              patchAsst((t) => ({
-                ...t,
-                tagsAppliedCount:
-                  (t.tagsAppliedCount ?? 0) + ev.tags.length,
+              patchAsst((turn) => ({
+                ...turn,
+                tagsAppliedCount: (turn.tagsAppliedCount ?? 0) + ev.tags.length,
+              }));
+            } else if (ev.type === "gh_upload_proposed") {
+              const vis =
+                ev.proposal?.visibility ?? ev.visibility ?? "private";
+              const rName =
+                ev.proposal?.repo_name ?? ev.repo_name ?? null;
+              patchAsst((turn) => ({
+                ...turn,
+                ghProposal: {
+                  visibility: vis === "public" ? "public" : "private",
+                  repo_name: rName,
+                },
               }));
             } else if (ev.type === "gh_upload_started") {
-              patchAsst((t) => ({ ...t, ghUploading: true }));
+              patchAsst((turn) => ({ ...turn, ghUploading: true }));
             } else if (ev.type === "gh_upload_finished") {
-              patchAsst((t) => ({
-                ...t,
+              patchAsst((turn) => ({
+                ...turn,
                 ghUploading: false,
                 ghResult: ev.result,
               }));
@@ -520,24 +631,24 @@ export function App() {
                 void refreshProjectDetail(selection.projectId, deepClean);
               }
             } else if (ev.type === "error") {
-              patchAsst((t) => ({
-                ...t,
+              patchAsst((turn) => ({
+                ...turn,
                 streaming: false,
                 error: ev.message,
               }));
             } else if (ev.type === "done") {
-              patchAsst((t) => ({ ...t, streaming: false }));
+              patchAsst((turn) => ({ ...turn, streaming: false }));
             }
           },
         );
       } catch (err) {
-        patchAsst((t) => ({
-          ...t,
+        patchAsst((turn) => ({
+          ...turn,
           streaming: false,
           error: String(err),
         }));
       } finally {
-        patchAsst((t) => ({ ...t, streaming: false }));
+        patchAsst((turn) => ({ ...turn, streaming: false }));
         setChatBusy(false);
       }
     },
@@ -566,29 +677,34 @@ export function App() {
 
   const handleExecuteItems = async (
     items: ActionItem[],
-    forcePermanent = false,
+    permanent = false,
   ) => {
     setExecuting(true);
     try {
       const pid = selection?.kind === "project" ? selection.projectId : null;
       const outcomes = await executeActionItems(pid, items, {
-        permanent_delete: forcePermanent || settings.permanent_delete,
+        permanent_delete: permanent,
       });
       setLastOutcomes(outcomes);
       const okCount = outcomes.filter((o) => o.ok).length;
       const failCount = outcomes.length - okCount;
+      const freed = outcomes
+        .filter((o) => o.ok)
+        .reduce((s, o) => s + o.freed_bytes, 0);
+      if (freed > 0) setSessionReclaimedBytes((prev) => prev + freed);
+
       notify(
         failCount > 0 ? "err" : "ok",
         failCount > 0
-          ? `完成 ${okCount} 项，失败 ${failCount} 项`
-          : `已清理 ${okCount} 项`,
+          ? t("toast.execPartial", { ok: okCount, fail: failCount })
+          : t("toast.execDone", { ok: okCount }),
       );
       await loadSnapshot();
       if (selection?.kind === "project") {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
     } catch (err) {
-      notify("err", `执行失败：${err}`);
+      notify("err", t("toast.execFailed", { err: String(err) }));
     } finally {
       setExecuting(false);
     }
@@ -605,7 +721,7 @@ export function App() {
       notify(
         res.warnings.length > 0 ? "info" : "ok",
         res.warnings.length > 0
-          ? `${res.message}（${res.warnings[0]}）`
+          ? `${res.message} (${res.warnings[0]})`
           : res.message,
       );
       if (selection?.kind === "project" && selection.projectId === projectId) {
@@ -613,7 +729,7 @@ export function App() {
       }
       await loadSnapshot();
     } catch (err) {
-      notify("err", `删除项目失败：${err}`);
+      notify("err", t("toast.deleteProjFailed", { err: String(err) }));
     } finally {
       setDeletingProject(false);
     }
@@ -641,9 +757,9 @@ export function App() {
       if (selection?.kind === "project") {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
-      notify("ok", "扫描完成");
+      notify("ok", t("toast.scanDone"));
     } catch (err) {
-      notify("err", `扫描失败：${err}`);
+      notify("err", t("toast.scanFailed", { err: String(err) }));
     } finally {
       setIsScanning(false);
     }
@@ -653,28 +769,32 @@ export function App() {
     if (selection?.kind !== "project") return;
     try {
       const res = await openProjectTarget(selection.projectId, target);
-      notify("info", `已通过 ${res.launched} 打开`);
+      notify("info", t("toast.openedWith", { launched: res.launched }));
     } catch (err) {
       notify("err", String(err));
     }
   };
 
   const handleAddRoot = async () => {
-    const picked = await pickDirectory("选择要扫描的本地代码目录");
+    const picked = await pickDirectory(t("dialog.pickScanRoot"));
     if (!picked) return;
     const label = picked.split(/[\\/]/).filter(Boolean).pop() ?? picked;
     const updated = await addScanRoot(picked, label);
     setScanRoots(updated);
-    listAutoScanRoots().then(setAutoScanRoots).catch(() => {});
-    notify("ok", `已添加目录 ${label}`);
+    listAutoScanRoots()
+      .then(setAutoScanRoots)
+      .catch(() => {});
+    notify("ok", t("toast.rootAdded", { label }));
     void handleScan();
   };
 
   const handleRemoveRoot = async (id: number) => {
     const updated = await removeScanRoot(id);
     setScanRoots(updated);
-    listAutoScanRoots().then(setAutoScanRoots).catch(() => {});
-    notify("info", "已移除扫描目录");
+    listAutoScanRoots()
+      .then(setAutoScanRoots)
+      .catch(() => {});
+    notify("info", t("toast.rootRemoved"));
   };
 
   const selectedSummary = useMemo(() => {
@@ -709,19 +829,25 @@ export function App() {
       const res = await scanDeepClean();
       applyDeepCleanSnapshot(res);
     } catch (err) {
-      notify("err", `深度清理扫描失败：${err}`);
+      notify("err", t("toast.deepCleanScanFailed", { err: String(err) }));
     } finally {
       setDeepCleanScanning(false);
     }
-  }, [applyDeepCleanSnapshot, notify]);
+  }, [applyDeepCleanSnapshot, notify, t]);
 
-  // Lazy-on-visit: entering `深度清理` scans automatically if no cached snapshot exists
+  // Lazy-on-visit for Clean (Deep Clean + AI Storage Clinic + Zombie check)
   useEffect(() => {
     if (selection?.kind === "deep_clean") {
       if (!deepCleanSnap && !deepCleanScanning) {
         void handleRunDeepCleanScan();
       } else if (deepCleanSnap && deepCleanCheckedIds.size === 0) {
         applyDeepCleanSnapshot(deepCleanSnap);
+      }
+      if (!aiStorageSnap && !aiStorageScanning) {
+        void handleScanAiStorage();
+      }
+      if (!zombieSnap && !zombieScanning) {
+        void handleScanZombies();
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -746,12 +872,12 @@ export function App() {
         it.action_kind !== "advisory_only",
     );
     const allChecked =
-      targets.length > 0 && targets.every((t) => deepCleanCheckedIds.has(t.id));
+      targets.length > 0 && targets.every((tItem) => deepCleanCheckedIds.has(tItem.id));
     setDeepCleanCheckedIds((prev) => {
       const next = new Set(prev);
-      for (const t of targets) {
-        if (allChecked) next.delete(t.id);
-        else next.add(t.id);
+      for (const item of targets) {
+        if (allChecked) next.delete(item.id);
+        else next.add(item.id);
       }
       return next;
     });
@@ -759,29 +885,83 @@ export function App() {
 
   const handleExecuteDeepClean = async (
     items: DeepCleanItem[],
-    forcePermanent: boolean,
+    permanent: boolean,
   ) => {
     setDeepCleanExecuting(true);
     try {
-      const res = await executeDeepCleanItems(
-        items,
-        forcePermanent || settings.permanent_delete,
-      );
+      const res = await executeDeepCleanItems(items, permanent);
       setDeepCleanOutcomes(res);
       const okCount = res.filter((o) => o.ok).length;
       const failCount = res.length - okCount;
+      const freed = res
+        .filter((o) => o.ok)
+        .reduce((s, o) => s + o.freed_bytes, 0);
+      if (freed > 0) setSessionReclaimedBytes((prev) => prev + freed);
+
       notify(
         failCount > 0 ? "err" : "ok",
         failCount > 0
-          ? `完成 ${okCount} 项，失败 ${failCount} 项`
-          : `已清理 ${okCount} 项`,
+          ? t("toast.execPartial", { ok: okCount, fail: failCount })
+          : t("toast.execDone", { ok: okCount }),
       );
       const refreshed = await scanDeepClean();
       applyDeepCleanSnapshot(refreshed);
+      if (aiStorageSnap) {
+        void handleScanAiStorage();
+      }
     } catch (err) {
-      notify("err", `深度清理执行失败：${err}`);
+      notify("err", t("toast.deepCleanExecFailed", { err: String(err) }));
     } finally {
       setDeepCleanExecuting(false);
+    }
+  };
+
+  const handleCompactVscdb = async (dbPath: string, tempDir: string | null) => {
+    setCompactingDbPath(dbPath);
+    try {
+      const outcome = await compactStateVscdbSafe(dbPath, tempDir);
+      setLastCompactOutcome(outcome);
+      if (outcome.ok && outcome.freed_bytes > 0) {
+        setSessionReclaimedBytes((prev) => prev + outcome.freed_bytes);
+      }
+      notify(
+        outcome.ok ? "ok" : "err",
+        isZh ? outcome.message_zh : outcome.message_en,
+      );
+      await handleScanAiStorage();
+    } catch (err) {
+      notify("err", t("toast.vscdbCompactFailed", { err: String(err) }));
+    } finally {
+      setCompactingDbPath(null);
+    }
+  };
+
+  const handleKillZombies = async (targets: ZombieKillTarget[]) => {
+    setZombieKilling(true);
+    try {
+      const outcomes = await killZombieProcesses(targets);
+      setZombieOutcomes(outcomes);
+      const okCount = outcomes.filter((o) => o.killed).length;
+      const freed = outcomes
+        .filter((o) => o.killed)
+        .reduce((s, o) => s + o.reclaimed_rss_bytes, 0);
+      if (okCount > 0) {
+        setSessionZombiesKilled((prev) => prev + okCount);
+      }
+      notify(
+        okCount === outcomes.length ? "ok" : "info",
+        t("zombie.killedReceipt", {
+          ok: okCount,
+          total: outcomes.length,
+          size: `${Math.round(freed / (1024 * 1024))} MB`,
+        }),
+      );
+      await handleScanZombies();
+      await refreshStatusOnce();
+    } catch (err) {
+      notify("err", t("toast.zombieKillFailed", { err: String(err) }));
+    } finally {
+      setZombieKilling(false);
     }
   };
 
@@ -791,17 +971,17 @@ export function App() {
       if (item.whitelisted) {
         const nextWl = await removeWhitelistEntry(item.path);
         setWhitelist(nextWl);
-        notify("info", `已从白名单移出：${item.title}`);
+        notify("info", t("toast.whitelistRemoved", { label: item.title }));
       } else {
         await addWhitelistEntry(item.path, item.title);
         const nextWl = await listWhitelist();
         setWhitelist(nextWl);
-        notify("ok", `已加入白名单：${item.title}`);
+        notify("ok", t("toast.whitelistAdded", { label: item.title }));
       }
       const cached = await getCachedDeepClean();
       if (cached) applyDeepCleanSnapshot(cached);
     } catch (err) {
-      notify("err", `更新白名单失败：${err}`);
+      notify("err", t("toast.whitelistFailed", { err: String(err) }));
     }
   };
 
@@ -812,23 +992,23 @@ export function App() {
     try {
       await addWhitelistEntry(displayPath, label);
       setWhitelist(await listWhitelist());
-      notify("ok", `已加入白名单：${label}`);
+      notify("ok", t("toast.whitelistAdded", { label }));
       await loadSnapshot();
       if (selection?.kind === "project") {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
     } catch (err) {
-      notify("err", `加入白名单失败：${err}`);
+      notify("err", t("toast.whitelistFailed", { err: String(err) }));
     }
   };
 
   const handleAddWhitelistDir = async () => {
-    const picked = await pickDirectory("选择要加入白名单的目录（以后永远跳过清理）");
+    const picked = await pickDirectory(t("dialog.pickWhitelist"));
     if (!picked) return;
     const label = picked.split(/[\\/]/).filter(Boolean).pop() ?? picked;
     await addWhitelistEntry(picked, label);
     setWhitelist(await listWhitelist());
-    notify("ok", `已将 ${label} 加入白名单`);
+    notify("ok", t("toast.whitelistAdded", { label }));
     const cached = await getCachedDeepClean();
     if (cached) applyDeepCleanSnapshot(cached);
     await loadSnapshot();
@@ -837,7 +1017,7 @@ export function App() {
   const handleRemoveWhitelist = async (pathKey: string) => {
     const nextWl = await removeWhitelistEntry(pathKey);
     setWhitelist(nextWl);
-    notify("info", "已从白名单移出");
+    notify("info", t("toast.whitelistRemoved", { label: pathKey }));
     const cached = await getCachedDeepClean();
     if (cached) applyDeepCleanSnapshot(cached);
     await loadSnapshot();
@@ -860,16 +1040,16 @@ export function App() {
         streaming: true,
       };
       const history = [...advisorTurnsRef.current, uTurn]
-        .filter((t) => !t.error)
+        .filter((turn) => !turn.error)
         .slice(-8)
-        .map((t) => ({ role: t.role, content: t.content }));
+        .map((turn) => ({ role: turn.role, content: turn.content }));
 
       setAdvisorTurns((prev) => [...prev, uTurn, aTurn]);
       setAdvisorBusy(true);
 
-      const patch = (fn: (t: UiChatTurn) => UiChatTurn) => {
+      const patch = (fn: (turn: UiChatTurn) => UiChatTurn) => {
         setAdvisorTurns((prev) =>
-          prev.map((t) => (t.id === aId ? fn(t) : t)),
+          prev.map((turn) => (turn.id === aId ? fn(turn) : turn)),
         );
       };
 
@@ -881,28 +1061,37 @@ export function App() {
             globalMode: false,
             maintenanceContext:
               ctx ||
-              "用户正在深度清理面板审查本机缓存、AI 工具残留、开发包缓存或安装包。",
+              (isZh
+                ? "用户正在深度清理面板审查本机缓存、AI 工具残留、开发包缓存或安装包。"
+                : "The user is reviewing local caches, AI tool leftovers, dev caches, or processes."),
             deepClean: false,
             messages: history,
           },
           (ev) => {
             if (ev.type === "delta") {
-              patch((t) => ({ ...t, content: t.content + ev.text }));
+              patch((turn) => ({
+                ...turn,
+                content: turn.content + ev.text,
+              }));
             } else if (ev.type === "error") {
-              patch((t) => ({ ...t, streaming: false, error: ev.message }));
+              patch((turn) => ({
+                ...turn,
+                streaming: false,
+                error: ev.message,
+              }));
             } else if (ev.type === "done") {
-              patch((t) => ({ ...t, streaming: false }));
+              patch((turn) => ({ ...turn, streaming: false }));
             }
           },
         );
       } catch (err) {
-        patch((t) => ({ ...t, streaming: false, error: String(err) }));
+        patch((turn) => ({ ...turn, streaming: false, error: String(err) }));
       } finally {
-        patch((t) => ({ ...t, streaming: false }));
+        patch((turn) => ({ ...turn, streaming: false }));
         setAdvisorBusy(false);
       }
     },
-    [advisorBusy, advisorContext],
+    [advisorBusy, advisorContext, isZh],
   );
 
   const openAdvisorWithContext = useCallback(
@@ -918,16 +1107,39 @@ export function App() {
 
   const handleAskAiDeepCleanItem = (item: DeepCleanItem) => {
     const ctx = [
-      `分类：${item.category} / ${item.group}`,
-      `名称：${item.title}`,
-      `路径：${item.path || "(Windows 回收站)"}`,
-      `体积：${item.bytes} 字节（约 ${item.file_count} 个文件，闲置 ${item.stale_days} 天）`,
-      `当前分级：${item.tier}（${item.reason}）`,
+      `Category: ${item.category} / ${item.group}`,
+      `Title: ${item.title}`,
+      `Path: ${item.path || "(Windows Recycle Bin)"}`,
+      `Size: ${item.bytes} bytes (~${item.file_count} files, idle ${item.stale_days}d)`,
+      `Tier: ${item.tier} (${item.reason})`,
     ].join("\n");
     openAdvisorWithContext(
       item.title,
       ctx,
-      `请帮我判断「${item.title}」能不能放心清理？删掉之后有什么影响？`,
+      isZh
+        ? `请帮我判断「${item.title}」能不能放心清理？删掉之后有什么影响？`
+        : `Is "${item.title}" safe to clean, and what happens after removing it?`,
+    );
+  };
+
+  const handleAskAiZombie = (item: ZombieProcessItem) => {
+    const label = item.mcp_server_name || item.exe_name;
+    const ctx = [
+      `Module: Zombie MCP Hunter`,
+      `Process: ${label} (${item.exe_name}, PID ${item.pid}, PPID ${item.ppid})`,
+      `Tier: ${item.tier}`,
+      `Host / Project: ${item.host_client ?? "unknown"} / ${item.matched_project_path ?? "unattributed"}`,
+      `Tree RSS: ${item.tree_rss_bytes || item.rss_bytes} bytes, Uptime: ${item.uptime_seconds}s`,
+      `Ports: ${item.listening_ports.join(", ") || "none"}`,
+      `Redacted Cmdline: ${item.cmdline_redacted}`,
+      `Evidence: ${item.evidence_tags.join("; ")}`,
+    ].join("\n");
+    openAdvisorWithContext(
+      `${label} (PID ${item.pid})`,
+      ctx,
+      isZh
+        ? `请解释进程「${label}」(PID ${item.pid}) 是什么 MCP/Agent 进程？为什么被判定为 ${item.tier}？终止它会有什么影响？`
+        : `Explain what "${label}" (PID ${item.pid}) is, why it was classified as ${item.tier}, and whether terminating it is safe.`,
     );
   };
 
@@ -948,7 +1160,7 @@ export function App() {
             return;
           }
         } catch {
-          /* fall through to fresh scan */
+          /* fall through */
         }
       }
       setAnalyzeScanning(true);
@@ -959,7 +1171,7 @@ export function App() {
         }
       } catch (err) {
         if (analyzeReqSeqRef.current === seq) {
-          notify("err", `空间分析失败：${err}`);
+          notify("err", t("toast.analyzeFailed", { err: String(err) }));
         }
       } finally {
         if (analyzeReqSeqRef.current === seq) {
@@ -967,7 +1179,7 @@ export function App() {
         }
       }
     },
-    [notify],
+    [notify, t],
   );
 
   useEffect(() => {
@@ -995,7 +1207,9 @@ export function App() {
           }
         }
       } catch (err) {
-        if (!cancelled) notify("err", `读取磁盘列表失败：${err}`);
+        if (!cancelled) {
+          notify("err", t("toast.drivesFailed", { err: String(err) }));
+        }
       }
     })();
     return () => {
@@ -1005,7 +1219,7 @@ export function App() {
   }, [selection?.kind]);
 
   const handlePickAnalyzeDir = async () => {
-    const picked = await pickDirectory("选择要分析空间占用的目录");
+    const picked = await pickDirectory(t("dialog.pickAnalyzeDir"));
     if (!picked) return;
     await loadAnalyzePath(picked, false);
   };
@@ -1022,11 +1236,17 @@ export function App() {
       if (analyzeReqSeqRef.current === seq) {
         setAnalyzeRoot(res.root_path);
         setAnalyzeSnap(res);
-        notify("ok", `${driveLetter}: 盘 MFT 极速扫描完成（${res.scan_duration_ms}ms）`);
+        notify(
+          "ok",
+          t("toast.mftDone", {
+            letter: driveLetter,
+            ms: res.scan_duration_ms,
+          }),
+        );
       }
     } catch (err) {
       if (analyzeReqSeqRef.current === seq) {
-        notify("err", `MFT 极速扫描未完成：${err}`);
+        notify("err", t("toast.mftFailed", { err: String(err) }));
       }
     } finally {
       if (analyzeReqSeqRef.current === seq) {
@@ -1035,17 +1255,20 @@ export function App() {
     }
   };
 
-  const handleDeleteAnalyzeTarget = async (path: string) => {
+  const handleDeleteAnalyzeTarget = async (
+    path: string,
+    permanent: boolean,
+  ) => {
     setAnalyzeDeleting(true);
     try {
-      const msg = await deleteAnalyzeTarget(path, settings.permanent_delete);
+      const msg = await deleteAnalyzeTarget(path, permanent);
       notify("ok", msg);
       setAnalyzeTarget(null);
       if (analyzeRoot) {
         await loadAnalyzePath(analyzeRoot, true);
       }
     } catch (err) {
-      notify("err", `删除失败：${err}`);
+      notify("err", t("toast.deleteFailed", { err: String(err) }));
     } finally {
       setAnalyzeDeleting(false);
     }
@@ -1055,40 +1278,42 @@ export function App() {
     try {
       await addWhitelistEntry(path, label);
       setWhitelist(await listWhitelist());
-      notify("ok", `已加入白名单：${label}`);
+      notify("ok", t("toast.whitelistAdded", { label }));
       if (analyzeRoot && selection?.kind === "analyze") {
         await loadAnalyzePath(analyzeRoot, true);
       }
     } catch (err) {
-      notify("err", `加入白名单失败：${err}`);
+      notify("err", t("toast.whitelistFailed", { err: String(err) }));
     }
   };
 
   const handleAskAiAnalyzeTarget = (target: AnalyzeSelectedTarget) => {
     const ctx = [
-      `模块：空间分析`,
-      `名称：${target.name}（${target.isDir ? "文件夹" : "文件"}）`,
-      `路径：${target.path}`,
-      `占用空间：${target.bytes} 字节（约 ${target.fileCount} 个文件）`,
-      `受红线保护：${target.protected ? "是" : "否"}`,
+      `Module: Space Analyzer`,
+      `Name: ${target.name} (${target.isDir ? "directory" : "file"})`,
+      `Path: ${target.path}`,
+      `Size: ${target.bytes} bytes (~${target.fileCount} files)`,
+      `Red-Line Protected: ${target.protected ? "yes" : "no"}`,
     ].join("\n");
     openAdvisorWithContext(
       target.name,
       ctx,
-      `请帮我判断「${target.name}」这个${target.isDir ? "目录" : "文件"}是什么用途？能不能删除？`,
+      isZh
+        ? `请帮我判断「${target.name}」这个${target.isDir ? "目录" : "文件"}是什么用途？能不能删除？`
+        : `What is "${target.name}" (${target.isDir ? "folder" : "file"}) used for, and is it safe to delete?`,
     );
   };
 
-  // --- P2 Live Status handlers (strictly active ONLY on `status` tab) ---
+  // --- P2 Live Status + Zombie Hunter handlers ---
   const refreshStatusOnce = useCallback(async () => {
     try {
       const s = await sampleSystemStatus();
       setStatusSnap(s);
       setCpuHistory((prev) => [...prev.slice(-29), s.cpu_usage_pct]);
     } catch (err) {
-      notify("err", `采样系统状态失败：${err}`);
+      notify("err", t("toast.statusFailed", { err: String(err) }));
     }
-  }, [notify]);
+  }, [notify, t]);
 
   useEffect(() => {
     if (selection?.kind !== "status") return;
@@ -1104,20 +1329,21 @@ export function App() {
       }
     };
     void poll();
+    void handleScanZombies();
     const timer = window.setInterval(() => void poll(), 2000);
     return () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [selection?.kind]);
+  }, [selection?.kind, handleScanZombies]);
 
   const handleKillProcess = async (pid: number, label: string) => {
     try {
       const msg = await killProcessSafe(pid);
-      notify("ok", `${label}：${msg}`);
+      notify("ok", `${label}: ${msg}`);
       await refreshStatusOnce();
     } catch (err) {
-      notify("err", `结束进程失败：${err}`);
+      notify("err", t("toast.killFailed", { err: String(err) }));
     }
   };
 
@@ -1128,29 +1354,33 @@ export function App() {
 
   const handleAskAiProcess = (proc: ProcessMetric) => {
     const ctx = [
-      `模块：实时状态（进程）`,
-      `进程：${proc.name} (PID ${proc.pid})`,
-      `内存占用：${proc.rss_bytes} 字节`,
-      `可执行路径：${proc.exe_path || "(系统隐藏或权限受限)"}`,
+      `Module: Runtime (Process)`,
+      `Process: ${proc.name} (PID ${proc.pid})`,
+      `RSS: ${proc.rss_bytes} bytes`,
+      `Executable: ${proc.exe_path || "(protected / restricted)"}`,
     ].join("\n");
     openAdvisorWithContext(
       `${proc.name} (${proc.pid})`,
       ctx,
-      `请问进程「${proc.name}」（PID ${proc.pid}）是干什么的？结束它有没有风险？`,
+      isZh
+        ? `请问进程「${proc.name}」（PID ${proc.pid}）是干什么的？结束它有没有风险？`
+        : `What is process "${proc.name}" (PID ${proc.pid}), and is it safe to terminate?`,
     );
   };
 
   const handleAskAiPort = (port: ListeningPortInfo) => {
     const ctx = [
-      `模块：实时状态（监听端口）`,
-      `端口：:${port.port} (${port.local_addr})`,
-      `占用进程：${port.process_name} (PID ${port.pid})`,
-      `可执行路径：${port.exe_path || "(未知)"}`,
+      `Module: Runtime (Listening Port)`,
+      `Port: :${port.port} (${port.local_addr})`,
+      `Process: ${port.process_name} (PID ${port.pid})`,
+      `Executable: ${port.exe_path || "(unknown)"}`,
     ].join("\n");
     openAdvisorWithContext(
       `:${port.port} ${port.process_name}`,
       ctx,
-      `端口 :${port.port} 被「${port.process_name}」(PID ${port.pid}) 占用了，可以安全释放吗？`,
+      isZh
+        ? `端口 :${port.port} 被「${port.process_name}」(PID ${port.pid}) 占用了，可以安全释放吗？`
+        : `Port :${port.port} is held by "${port.process_name}" (PID ${port.pid}). Is it safe to release?`,
     );
   };
 
@@ -1162,11 +1392,11 @@ export function App() {
       setInstalledApps(list);
       setAppsLoadedOnce(true);
     } catch (err) {
-      notify("err", `读取已安装应用失败：${err}`);
+      notify("err", t("toast.appsFailed", { err: String(err) }));
     } finally {
       setAppsLoading(false);
     }
-  }, [notify]);
+  }, [notify, t]);
 
   useEffect(() => {
     if (selection?.kind === "apps" && !appsLoadedOnce && !appsLoading) {
@@ -1184,7 +1414,7 @@ export function App() {
       const msg = await launchOfficialUninstaller(app);
       notify("info", msg);
     } catch (err) {
-      notify("err", `启动卸载程序失败：${err}`);
+      notify("err", t("toast.uninstallFailed", { err: String(err) }));
     }
   };
 
@@ -1196,34 +1426,37 @@ export function App() {
       notify(
         "info",
         items.length > 0
-          ? `发现 ${items.length} 个关联目录/残留项`
-          : "未在常见目录中发现残留项",
+          ? t("toast.leftoversFound", { count: items.length })
+          : t("toast.leftoversNone"),
       );
     } catch (err) {
-      notify("err", `扫描残留失败：${err}`);
+      notify("err", t("toast.leftoversScanFailed", { err: String(err) }));
     } finally {
       setLeftoversScanning(false);
     }
   };
 
-  const handleCleanAppLeftovers = async (paths: string[]) => {
+  const handleCleanAppLeftovers = async (
+    paths: string[],
+    permanent: boolean,
+  ) => {
     if (paths.length === 0) return;
     setLeftoversCleaning(true);
     try {
-      const res = await cleanAppLeftovers(paths, settings.permanent_delete);
+      const res = await cleanAppLeftovers(paths, permanent);
       const okCount = res.filter(([, ok]) => ok).length;
       const failCount = res.length - okCount;
       notify(
         failCount > 0 ? "err" : "ok",
         failCount > 0
-          ? `已清理 ${okCount} 项，失败 ${failCount} 项`
-          : `已清理 ${okCount} 个残留项`,
+          ? t("toast.execPartial", { ok: okCount, fail: failCount })
+          : t("toast.execDone", { ok: okCount }),
       );
       if (selectedApp) {
         await handleScanAppLeftovers(selectedApp);
       }
     } catch (err) {
-      notify("err", `清理残留失败：${err}`);
+      notify("err", t("toast.leftoversCleanFailed", { err: String(err) }));
     } finally {
       setLeftoversCleaning(false);
     }
@@ -1258,16 +1491,16 @@ export function App() {
         streaming: true,
       };
       const history = [...appsAdvisorTurnsRef.current, uTurn]
-        .filter((t) => !t.error)
+        .filter((turn) => !turn.error)
         .slice(-8)
-        .map((t) => ({ role: t.role, content: t.content }));
+        .map((turn) => ({ role: turn.role, content: turn.content }));
 
       setAppsAdvisorTurns((prev) => [...prev, uTurn, aTurn]);
       setAppsAdvisorBusy(true);
 
-      const patch = (fn: (t: UiChatTurn) => UiChatTurn) => {
+      const patch = (fn: (turn: UiChatTurn) => UiChatTurn) => {
         setAppsAdvisorTurns((prev) =>
-          prev.map((t) => (t.id === aId ? fn(t) : t)),
+          prev.map((turn) => (turn.id === aId ? fn(turn) : turn)),
         );
       };
 
@@ -1283,7 +1516,10 @@ export function App() {
           },
           (ev) => {
             if (ev.type === "delta") {
-              patch((t) => ({ ...t, content: t.content + ev.text }));
+              patch((turn) => ({
+                ...turn,
+                content: turn.content + ev.text,
+              }));
             } else if (ev.type === "app_picks_proposed") {
               setAiAppPicksById((prev) => {
                 const next = { ...prev };
@@ -1301,34 +1537,42 @@ export function App() {
               });
               notify(
                 "ok",
-                `AI 已自动勾选 ${ev.picks.length} 款候选软件，请审阅后手动启动卸载`,
+                t("toast.aiPickedApps", { count: ev.picks.length }),
               );
             } else if (ev.type === "error") {
-              patch((t) => ({ ...t, streaming: false, error: ev.message }));
+              patch((turn) => ({
+                ...turn,
+                streaming: false,
+                error: ev.message,
+              }));
             } else if (ev.type === "done") {
-              patch((t) => ({ ...t, streaming: false }));
+              patch((turn) => ({ ...turn, streaming: false }));
             }
           },
         );
       } catch (err) {
-        patch((t) => ({ ...t, streaming: false, error: String(err) }));
+        patch((turn) => ({ ...turn, streaming: false, error: String(err) }));
       } finally {
-        patch((t) => ({ ...t, streaming: false }));
+        patch((turn) => ({ ...turn, streaming: false }));
         setAppsAdvisorBusy(false);
       }
     },
-    [appsAdvisorBusy, installedApps, notify],
+    [appsAdvisorBusy, installedApps, notify, t],
   );
 
   const handleAskAiApp = (app: InstalledAppInfo) => {
     void sendAppsAdvisorPrompt(
-      `请评估软件「${app.name}」（发布者：${app.publisher || "未知"}，版本：${app.version || "-"}，id=${app.id}）是什么用途？如果建议卸载，请帮我自动勾选它。`,
+      isZh
+        ? `请评估软件「${app.name}」（发布者：${app.publisher || "未知"}，版本：${app.version || "-"}，id=${app.id}）是什么用途？如果建议卸载，请帮我自动勾选它。`
+        : `Evaluate app "${app.name}" (publisher: ${app.publisher || "unknown"}, version: ${app.version || "-"}, id=${app.id}). If uninstallable, check it automatically.`,
     );
   };
 
   const handleAskAiLeftover = (item: AppLeftoverItem) => {
     void sendAppsAdvisorPrompt(
-      `关联应用「${selectedApp?.name ?? "未知"}」的残留目录 ${item.location_kind}（${item.path}，${item.bytes} 字节）可以安全删除吗？`,
+      isZh
+        ? `关联应用「${selectedApp?.name ?? "未知"}」的残留目录 ${item.location_kind}（${item.path}，${item.bytes} 字节）可以安全删除吗？`
+        : `Is leftover folder ${item.location_kind} (${item.path}, ${item.bytes} bytes) for "${selectedApp?.name ?? "unknown"}" safe to delete?`,
     );
   };
 
@@ -1339,14 +1583,18 @@ export function App() {
       const ov = await getOptimizeOverview();
       setOptimizeOverview(ov);
     } catch (err) {
-      notify("err", `读取系统优化状态失败：${err}`);
+      notify("err", t("toast.optLoadFailed", { err: String(err) }));
     } finally {
       setOptimizeLoading(false);
     }
-  }, [notify]);
+  }, [notify, t]);
 
   useEffect(() => {
-    if (selection?.kind === "optimize" && !optimizeOverview && !optimizeLoading) {
+    if (
+      selection?.kind === "optimize" &&
+      !optimizeOverview &&
+      !optimizeLoading
+    ) {
       void loadOptimizeOverview();
     }
   }, [selection?.kind, optimizeOverview, optimizeLoading, loadOptimizeOverview]);
@@ -1359,7 +1607,7 @@ export function App() {
       notify(res.ok ? "ok" : "err", res.message);
       await loadOptimizeOverview();
     } catch (err) {
-      notify("err", `维护任务执行失败：${err}`);
+      notify("err", t("toast.optRunFailed", { err: String(err) }));
     } finally {
       setRunningTaskId(null);
     }
@@ -1372,10 +1620,16 @@ export function App() {
     setTogglingStartupId(item.id);
     try {
       await setStartupItemEnabled(item.scope, item.name, nextEnabled);
-      notify("ok", `${item.name} 已${nextEnabled ? "启用" : "禁用"}开机自启`);
+      notify(
+        "ok",
+        t("toast.startupToggled", {
+          name: item.name,
+          state: nextEnabled ? t("opt.enabled") : t("opt.disabled"),
+        }),
+      );
       await loadOptimizeOverview();
     } catch (err) {
-      notify("err", `切换开机自启失败：${err}`);
+      notify("err", t("toast.startupFailed", { err: String(err) }));
     } finally {
       setTogglingStartupId(null);
     }
@@ -1383,16 +1637,18 @@ export function App() {
 
   const handleAskAiStartup = (item: StartupItemInfo) => {
     const ctx = [
-      `模块：系统优化（开机自启）`,
-      `名称：${item.name}`,
-      `作用域：${item.scope}`,
-      `当前状态：${item.enabled ? "已启用" : "已禁用"}`,
-      `启动命令：${item.command}`,
+      `Module: Optimize (Startup Item)`,
+      `Name: ${item.name}`,
+      `Scope: ${item.scope}`,
+      `State: ${item.enabled ? "enabled" : "disabled"}`,
+      `Command: ${item.command}`,
     ].join("\n");
     openAdvisorWithContext(
       item.name,
       ctx,
-      `开机启动项「${item.name}」是做什么的？禁用它会不会影响正常使用？`,
+      isZh
+        ? `开机启动项「${item.name}」是做什么的？禁用它会不会影响正常使用？`
+        : `What does startup entry "${item.name}" do, and is it safe to disable?`,
     );
   };
 
@@ -1405,6 +1661,99 @@ export function App() {
         deepCleanCheckedIds.has(it.id),
     );
   }, [deepCleanSnap, deepCleanCheckedIds]);
+
+  // Project -> listening ports micro-badge mapping (from zombie attribution)
+  const projectPortsByName = useMemo(() => {
+    const map: Record<string, number[]> = {};
+    for (const z of zombieSnap?.items ?? []) {
+      const projName = z.matched_project_path
+        ?.split(/[\\/]/)
+        .filter(Boolean)
+        .pop();
+      if (projName && z.listening_ports.length > 0) {
+        const key = projName.toLowerCase();
+        map[key] = [...new Set([...(map[key] ?? []), ...z.listening_ports])];
+      }
+    }
+    return map;
+  }, [zombieSnap]);
+
+  // Build redacted receipt payload (strictly category-aggregated, ZERO usernames/paths/repo names!)
+  const receiptInput = useMemo<
+    Omit<BuildRedactedReceiptInput, "locale">
+  >(() => {
+    const topCategories: ReceiptCategoryStat[] = [];
+    if (aiStorageSnap && aiStorageSnap.safe_reclaimable_bytes > 0) {
+      topCategories.push({
+        category: isZh ? "AI 模型与 state.vscdb 空洞" : "AI Storage & state.vscdb",
+        bytes: aiStorageSnap.safe_reclaimable_bytes,
+      });
+    }
+    if (deepCleanSnap) {
+      for (const cat of deepCleanSnap.categories) {
+        if (cat.safe_bytes > 0) {
+          const label =
+            cat.category === "ai_care"
+              ? isZh
+                ? "AI 工具运行缓存"
+                : "AI Tool Caches"
+              : cat.category === "dev_caches"
+                ? isZh
+                  ? "全局开发构建缓存"
+                  : "Global Dev Build Caches"
+                : cat.category === "system_junk"
+                  ? isZh
+                    ? "系统与浏览器缓存"
+                    : "System & Browser Caches"
+                  : isZh
+                    ? "残余安装包"
+                    : "Residual Installers";
+          topCategories.push({ category: label, bytes: cat.safe_bytes });
+        }
+      }
+    }
+    if (
+      snapshot &&
+      snapshot.global_reclaimable_bytes > 0 &&
+      topCategories.length < 3
+    ) {
+      topCategories.push({
+        category: isZh ? "项目构建缓存 (target/node_modules)" : "Project Build Caches",
+        bytes: snapshot.global_reclaimable_bytes,
+      });
+    }
+    topCategories.sort((a, b) => b.bytes - a.bytes);
+
+    const detectedReclaimable =
+      (deepCleanSnap?.safe_bytes ?? 0) +
+      (aiStorageSnap?.safe_reclaimable_bytes ?? 0) +
+      (snapshot?.global_reclaimable_bytes ?? 0);
+
+    return {
+      reclaimedBytes:
+        sessionReclaimedBytes > 0 ? sessionReclaimedBytes : detectedReclaimable,
+      zombiesKilled:
+        sessionZombiesKilled > 0
+          ? sessionZombiesKilled
+          : zombieSnap?.confirmed_count ?? 0,
+      projectsCount: snapshot?.projects.length ?? 0,
+      topCategories: topCategories.slice(0, 3),
+      elapsedMs:
+        deepCleanSnap?.scan_duration_ms ??
+        analyzeSnap?.scan_duration_ms ??
+        zombieSnap?.scan_duration_ms ??
+        486,
+    };
+  }, [
+    aiStorageSnap,
+    deepCleanSnap,
+    snapshot,
+    sessionReclaimedBytes,
+    sessionZombiesKilled,
+    zombieSnap,
+    analyzeSnap,
+    isZh,
+  ]);
 
   const maintenanceMode =
     selection?.kind === "deep_clean" ||
@@ -1436,6 +1785,8 @@ export function App() {
           globalReclaimableBytes={snapshot?.global_reclaimable_bytes ?? 0}
           globalReclaimableCapped={snapshot?.global_reclaimable_capped ?? false}
           deepCleanSafeBytes={deepCleanSnap?.safe_bytes ?? 0}
+          zombieL1Count={zombieSnap?.confirmed_count ?? 0}
+          projectPortsByName={projectPortsByName}
           selection={selection}
           isScanning={isScanning}
           warmupActive={warmupActive}
@@ -1456,7 +1807,7 @@ export function App() {
             Math.max(MIN_LEFT, window.innerWidth - rightWidth - MIN_CENTER)
           }
           onCommitWidth={setLeftWidth}
-          ariaLabel="调整左侧项目栏宽度"
+          ariaLabel={t("splitter.left")}
         />
 
         {maintenanceMode === "deep_clean" ? (
@@ -1464,14 +1815,32 @@ export function App() {
             snapshot={deepCleanSnap}
             scanning={deepCleanScanning}
             checkedIds={deepCleanCheckedIds}
+            aiStorageSnap={aiStorageSnap}
+            aiStorageScanning={aiStorageScanning}
+            compactingDbPath={compactingDbPath}
+            lastCompactOutcome={lastCompactOutcome}
+            zombieSnap={zombieSnap}
             onToggleItem={handleToggleDeepCleanItem}
             onToggleCategorySafe={handleToggleCategorySafe}
             onRescan={() => void handleRunDeepCleanScan()}
+            onRescanAiStorage={() => void handleScanAiStorage()}
+            onCompactVscdb={(dbPath, tempDir) =>
+              void handleCompactVscdb(dbPath, tempDir)
+            }
+            onPickVscdbTempDir={async () =>
+              pickDirectory(t("dialog.pickVscdbTemp"))
+            }
+            onCleanAiStoragePaths={(items) =>
+              void handleExecuteDeepClean(items, false)
+            }
+            onJumpRuntimeZombies={() => setSelection({ kind: "status" })}
+            onOpenReceipt={() => setReceiptOpen(true)}
             onOpenPath={(p) =>
               void openRawPath(p).catch((e) => notify("err", String(e)))
             }
             onToggleWhitelist={(it) => void handleToggleDeepCleanWhitelist(it)}
             onAskAiItem={handleAskAiDeepCleanItem}
+            onNotify={notify}
           />
         ) : maintenanceMode === "analyze" ? (
           <AnalyzeCenterPane
@@ -1481,12 +1850,15 @@ export function App() {
             snapshot={analyzeSnap}
             scanning={analyzeScanning}
             mftScanning={mftScanning}
+            privacyMask={privacyMask}
             selectedTarget={analyzeTarget}
+            onTogglePrivacyMask={() => setPrivacyMask((v) => !v)}
             onSelectRoot={(p) => void loadAnalyzePath(p, false)}
             onPickCustomDir={() => void handlePickAnalyzeDir()}
             onRescan={() => void loadAnalyzePath(analyzeRoot, true)}
             onRunMftTurbo={(letter) => void handleRunMftTurbo(letter)}
             onSelectTarget={setAnalyzeTarget}
+            onOpenReceipt={() => setReceiptOpen(true)}
             onOpenPath={(p) =>
               void openRawPath(p).catch((e) => notify("err", String(e)))
             }
@@ -1497,7 +1869,15 @@ export function App() {
           <StatusCenterPane
             snapshot={statusSnap}
             cpuHistory={cpuHistory}
+            zombieSnap={zombieSnap}
+            zombieScanning={zombieScanning}
+            zombieKilling={zombieKilling}
+            zombieOutcomes={zombieOutcomes}
             onRefresh={() => void refreshStatusOnce()}
+            onScanZombies={() => void handleScanZombies()}
+            onKillZombies={(targets) => void handleKillZombies(targets)}
+            onAskAiZombie={handleAskAiZombie}
+            onOpenReceipt={() => setReceiptOpen(true)}
             onJumpAnalyzeDrive={handleJumpAnalyzeDrive}
             onKillPid={(pid, lbl) => void handleKillProcess(pid, lbl)}
             onAskAiProcess={handleAskAiProcess}
@@ -1561,6 +1941,61 @@ export function App() {
             onSelectProject={(projectId) =>
               setSelection({ kind: "project", projectId })
             }
+            onConfirmGhProposal={(turnId, visibility, repoName) => {
+              if (selection?.kind !== "project") return;
+              const key = scopeKey;
+              setChatsByKey((prev) => ({
+                ...prev,
+                [key]: (prev[key] ?? []).map((turn) =>
+                  turn.id === turnId
+                    ? { ...turn, ghProposal: null, ghUploading: true }
+                    : turn,
+                ),
+              }));
+              void ghUploadProject(
+                selection.projectId,
+                visibility,
+                repoName ?? undefined,
+                false,
+              )
+                .then((res) => {
+                  setChatsByKey((prev) => ({
+                    ...prev,
+                    [key]: (prev[key] ?? []).map((turn) =>
+                      turn.id === turnId
+                        ? { ...turn, ghUploading: false, ghResult: res }
+                        : turn,
+                    ),
+                  }));
+                  notify(res.ok ? "ok" : "err", res.message);
+                  if (res.ok) {
+                    void refreshProjectDetail(selection.projectId, deepClean);
+                  }
+                })
+                .catch((err) => {
+                  setChatsByKey((prev) => ({
+                    ...prev,
+                    [key]: (prev[key] ?? []).map((turn) =>
+                      turn.id === turnId
+                        ? {
+                            ...turn,
+                            ghUploading: false,
+                            error: String(err),
+                          }
+                        : turn,
+                    ),
+                  }));
+                });
+            }}
+            onDismissGhProposal={(turnId) => {
+              const key = scopeKey;
+              setChatsByKey((prev) => ({
+                ...prev,
+                [key]: (prev[key] ?? []).map((turn) =>
+                  turn.id === turnId ? { ...turn, ghProposal: null } : turn,
+                ),
+              }));
+            }}
             settings={settings}
             onOpenSettings={() => setSettingsOpen(true)}
           />
@@ -1574,7 +2009,7 @@ export function App() {
             Math.max(MIN_RIGHT, window.innerWidth - leftWidth - MIN_CENTER)
           }
           onCommitWidth={setRightWidth}
-          ariaLabel="调整右侧处理方案栏宽度"
+          ariaLabel={t("splitter.right")}
         />
 
         {maintenanceMode === "deep_clean" ? (
@@ -1582,13 +2017,13 @@ export function App() {
             ref={rightStudioRef}
             width={rightWidth}
             selectedItems={selectedDeepCleanItems}
-            permanentDelete={settings.permanent_delete}
             executing={deepCleanExecuting}
             outcomes={deepCleanOutcomes}
             onExecute={(items, perm) =>
               void handleExecuteDeepClean(items, perm)
             }
             onUnselectItem={handleToggleDeepCleanItem}
+            onOpenReceipt={() => setReceiptOpen(true)}
             advisorOpen={advisorOpen}
             onToggleAdvisor={() => setAdvisorOpen((v) => !v)}
             advisorLabel={advisorLabel}
@@ -1605,13 +2040,15 @@ export function App() {
             ref={rightStudioRef}
             width={rightWidth}
             target={analyzeTarget}
-            permanentDelete={settings.permanent_delete}
+            privacyMask={privacyMask}
             deleting={analyzeDeleting}
             onDrillIn={(p) => void loadAnalyzePath(p, false)}
             onOpenPath={(p) =>
               void openRawPath(p).catch((e) => notify("err", String(e)))
             }
-            onDeleteTarget={(p) => void handleDeleteAnalyzeTarget(p)}
+            onDeleteTarget={(p, perm) =>
+              void handleDeleteAnalyzeTarget(p, perm)
+            }
             onWhitelistTarget={(p, lbl) => void handleWhitelistRawPath(p, lbl)}
             advisorOpen={advisorOpen}
             onToggleAdvisor={() => setAdvisorOpen((v) => !v)}
@@ -1653,13 +2090,14 @@ export function App() {
             leftovers={appLeftovers}
             scanningLeftovers={leftoversScanning}
             cleaningLeftovers={leftoversCleaning}
-            permanentDelete={settings.permanent_delete}
             onSelectApp={handleSelectApp}
             onToggleCheckApp={handleToggleCheckApp}
             onClearCheckedApps={handleClearCheckedApps}
             onLaunchUninstaller={(app) => void handleLaunchUninstaller(app)}
             onScanLeftovers={(app) => void handleScanAppLeftovers(app)}
-            onCleanLeftovers={(paths) => void handleCleanAppLeftovers(paths)}
+            onCleanLeftovers={(paths, perm) =>
+              void handleCleanAppLeftovers(paths, perm)
+            }
             onOpenPath={(p) =>
               void openRawPath(p).catch((e) => notify("err", String(e)))
             }
@@ -1701,11 +2139,11 @@ export function App() {
             orphanClones={snapshot?.orphan_clones ?? []}
             globalSafeActions={snapshot?.global_safe_actions ?? []}
             actions={mergedActions}
-            permanentDelete={settings.permanent_delete}
             executing={executing}
             lastOutcomes={lastOutcomes}
-            onExecuteItems={(items) => handleExecuteItems(items, false)}
-            onRetryItemPermanent={(item) => handleExecuteItems([item], true)}
+            onExecuteItems={(items, perm) => void handleExecuteItems(items, perm)}
+            onRetryItemPermanent={(item) => void handleExecuteItems([item], true)}
+            onOpenReceipt={() => setReceiptOpen(true)}
             onDirectGhUpload={handleDirectGhUpload}
             ghUploading={ghUploading}
             onAskAi={handleQuickAskItem}
@@ -1729,9 +2167,10 @@ export function App() {
         onChangeColorScheme={setPref}
         onClose={() => setSettingsOpen(false)}
         onSaveSettings={async (next) => {
-          await saveLlmSettings(next);
-          setSettings(next);
-          notify("ok", "设置已保存");
+          const safeNext = { ...next, permanent_delete: false };
+          await saveLlmSettings(safeNext);
+          setSettings(safeNext);
+          notify("ok", t("toast.settingsSaved"));
         }}
         onAddRoot={handleAddRoot}
         onRemoveRoot={handleRemoveRoot}
@@ -1742,12 +2181,19 @@ export function App() {
       <DeleteProjectDialog
         target={deleteTarget}
         detail={detail}
-        permanentDelete={settings.permanent_delete}
         deleting={deletingProject}
         onClose={() => {
           if (!deletingProject) setDeleteTarget(null);
         }}
         onConfirm={handleConfirmDeleteProject}
+      />
+
+      <ReceiptDialog
+        open={receiptOpen}
+        input={receiptInput}
+        defaultTheme={renderedScheme}
+        onClose={() => setReceiptOpen(false)}
+        onNotify={notify}
       />
 
       {toast ? (

@@ -1,0 +1,559 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { Check, Copy, Download, Image, ShieldCheck, X } from "lucide-react";
+import { buildRedactedReceipt } from "../api/client";
+import { useI18n, type Locale } from "../i18n";
+import type {
+  BuildRedactedReceiptInput,
+  RedactedReceipt,
+} from "../types/atlas";
+import { formatBytes } from "../utils/format";
+
+interface ReceiptDialogProps {
+  open: boolean;
+  input: Omit<BuildRedactedReceiptInput, "locale"> | null;
+  defaultTheme: "light" | "dark";
+  onClose: () => void;
+  onNotify: (tone: "info" | "ok" | "err", msg: string) => void;
+}
+
+function drawReceiptCanvas(
+  canvas: HTMLCanvasElement,
+  receipt: RedactedReceipt,
+  cardLocale: Locale,
+  theme: "light" | "dark",
+) {
+  const W = 1200;
+  const H = 680;
+  const dpr = 2;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  const isDark = theme === "dark";
+  const zh = cardLocale === "zh-CN";
+
+  const bg = isDark ? "#141312" : "#F7F6F3";
+  const surface = isDark ? "#1A1917" : "#FFFFFF";
+  const ink = isDark ? "#ECE8E0" : "#1C1917";
+  const muted = isDark ? "#9C958C" : "#68615A";
+  const accent = isDark ? "#E6A245" : "#C26D0A";
+  const safe = isDark ? "#7CD6A2" : "#146C42";
+  const hairline = isDark ? "rgba(255,248,238,0.12)" : "rgba(28,25,23,0.12)";
+  const track = isDark ? "rgba(255,248,238,0.08)" : "rgba(28,25,23,0.08)";
+
+  const sans =
+    '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
+  const mono = '"Cascadia Code", "JetBrains Mono", Consolas, monospace';
+
+  // Background (sharp 0px)
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Outer 1px architectural frame
+  ctx.fillStyle = surface;
+  ctx.fillRect(36, 36, W - 72, H - 72);
+  ctx.strokeStyle = hairline;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(36.5, 36.5, W - 73, H - 73);
+
+  // Top Amber Hairline Anchor
+  ctx.fillStyle = accent;
+  ctx.fillRect(36, 36, W - 72, 3);
+
+  // Header Row: Geometric Mark + REPOASTRA + Version
+  const hx = 76;
+  const hy = 78;
+  ctx.fillStyle = ink;
+  ctx.fillRect(hx, hy, 28, 28);
+  ctx.fillStyle = surface;
+  ctx.beginPath();
+  ctx.arc(hx + 14, hy + 7.5, 3, 0, Math.PI * 2);
+  ctx.arc(hx + 8, hy + 20.5, 2.5, 0, Math.PI * 2);
+  ctx.arc(hx + 20, hy + 20.5, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = surface;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(hx + 14, hy + 10.5);
+  ctx.lineTo(hx + 14, hy + 15);
+  ctx.lineTo(hx + 9.2, hy + 18.8);
+  ctx.moveTo(hx + 14, hy + 15);
+  ctx.lineTo(hx + 18.8, hy + 18.8);
+  ctx.stroke();
+
+  ctx.fillStyle = ink;
+  ctx.font = `600 20px ${sans}`;
+  ctx.fillText("RepoAstra", hx + 40, hy + 21);
+
+  ctx.fillStyle = muted;
+  ctx.font = `500 14px ${mono}`;
+  ctx.fillText(
+    zh
+      ? "WINDOWS AI 开发者工作台 · 脱敏战绩卡"
+      : "WINDOWS AI WORKBENCH · REDACTED RECEIPT",
+    hx + 158,
+    hy + 20,
+  );
+
+  ctx.fillStyle = accent;
+  ctx.font = `600 13px ${mono}`;
+  ctx.textAlign = "right";
+  ctx.fillText("v0.2 · ZERO UAC", W - 76, hy + 20);
+  ctx.textAlign = "left";
+
+  // Hairline divider
+  ctx.fillStyle = hairline;
+  ctx.fillRect(76, 128, W - 152, 1);
+
+  // Hero Metric Block
+  ctx.fillStyle = muted;
+  ctx.font = `500 14px ${sans}`;
+  ctx.fillText(
+    zh ? "本次安全释放空间" : "SAFELY RECLAIMED SPACE",
+    76,
+    172,
+  );
+
+  ctx.fillStyle = safe;
+  ctx.font = `700 66px ${mono}`;
+  ctx.fillText(formatBytes(receipt.reclaimed_bytes), 76, 246);
+
+  ctx.fillStyle = muted;
+  ctx.font = `400 14px ${sans}`;
+  ctx.fillText(
+    zh
+      ? "默认移入回收站 · 0 密钥触碰 · 0 真实路径泄露"
+      : "Recycle Bin default · 0 credentials touched · 0 private paths leaked",
+    76,
+    278,
+  );
+
+  // Right-side 3 Stat Tiles (flat hairline grid)
+  const statX = 680;
+  const stats = [
+    {
+      label: zh ? "清理僵尸 MCP" : "ZOMBIE MCPS CLEARED",
+      val: String(receipt.zombies_killed),
+      color: receipt.zombies_killed > 0 ? accent : ink,
+    },
+    {
+      label: zh ? "纳管本地项目" : "LOCAL PROJECTS",
+      val: String(receipt.projects_count),
+      color: ink,
+    },
+    {
+      label: zh ? "Win32 扫描耗时" : "WIN32 SCAN TIME",
+      val: `${receipt.elapsed_ms} ms`,
+      color: ink,
+    },
+  ];
+
+  stats.forEach((st, idx) => {
+    const sy = 154 + idx * 46;
+    ctx.fillStyle = hairline;
+    ctx.fillRect(statX, sy + 36, W - 76 - statX, 1);
+    ctx.fillStyle = muted;
+    ctx.font = `500 13.5px ${mono}`;
+    ctx.fillText(st.label, statX, sy + 22);
+    ctx.fillStyle = st.color;
+    ctx.font = `700 23px ${mono}`;
+    ctx.textAlign = "right";
+    ctx.fillText(st.val, W - 76, sy + 24);
+    ctx.textAlign = "left";
+  });
+
+  // Hairline divider
+  ctx.fillStyle = hairline;
+  ctx.fillRect(76, 314, W - 152, 1);
+
+  // Top 3 Redacted Categories with 0px horizontal bars
+  ctx.fillStyle = muted;
+  ctx.font = `600 13px ${mono}`;
+  ctx.fillText(
+    zh ? "空间吞噬 TOP 类别（已脱敏）" : "TOP RECLAIMED CATEGORIES (REDACTED)",
+    76,
+    352,
+  );
+
+  const cats =
+    receipt.top_categories.length > 0
+      ? receipt.top_categories.slice(0, 3)
+      : [
+          {
+            category: zh ? "AI 模型与开发缓存" : "AI & Developer Caches",
+            bytes: receipt.reclaimed_bytes,
+          },
+        ];
+
+  const maxBytes = Math.max(1, ...cats.map((c) => c.bytes));
+
+  cats.forEach((cat, idx) => {
+    const cy = 382 + idx * 62;
+    const barW = W - 152;
+    const ratio = Math.max(0.05, Math.min(1, cat.bytes / maxBytes));
+
+    ctx.fillStyle = ink;
+    ctx.font = `500 15px ${sans}`;
+    ctx.fillText(cat.category, 76, cy + 16);
+
+    ctx.fillStyle = accent;
+    ctx.font = `600 15px ${mono}`;
+    ctx.textAlign = "right";
+    ctx.fillText(formatBytes(cat.bytes), W - 76, cy + 16);
+    ctx.textAlign = "left";
+
+    // Bar track
+    ctx.fillStyle = track;
+    ctx.fillRect(76, cy + 28, barW, 10);
+    // Bar fill
+    ctx.fillStyle = idx === 0 ? accent : idx === 1 ? safe : muted;
+    ctx.fillRect(76, cy + 28, Math.round(barW * ratio), 10);
+  });
+
+  // Footer
+  ctx.fillStyle = hairline;
+  ctx.fillRect(76, H - 96, W - 152, 1);
+
+  ctx.fillStyle = ink;
+  ctx.font = `500 14px ${mono}`;
+  ctx.fillText("github.com/repoastra/RepoAstra", 76, H - 62);
+
+  ctx.fillStyle = muted;
+  ctx.font = `400 13px ${mono}`;
+  ctx.textAlign = "right";
+  ctx.fillText(
+    zh
+      ? "纯本地生成 · Rust + Win32 NT 原生引擎"
+      : "100% LOCAL · RUST + WIN32 NT ENGINE",
+    W - 76,
+    H - 62,
+  );
+  ctx.textAlign = "left";
+
+  ctx.restore();
+}
+
+export function ReceiptDialog({
+  open,
+  input,
+  defaultTheme,
+  onClose,
+  onNotify,
+}: ReceiptDialogProps) {
+  const { locale, t } = useI18n();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const titleId = useId();
+
+  const [cardLocale, setCardLocale] = useState<Locale>(locale);
+  const [cardTheme, setCardTheme] = useState<"light" | "dark">(defaultTheme);
+  const [receipt, setReceipt] = useState<RedactedReceipt | null>(null);
+  const [copiedText, setCopiedText] = useState(false);
+  const [copiedImg, setCopiedImg] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setCardLocale(locale);
+      setCardTheme(defaultTheme);
+    }
+  }, [open, locale, defaultTheme]);
+
+  useEffect(() => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    if (open && !dlg.open) {
+      dlg.showModal();
+    } else if (!open && dlg.open) {
+      dlg.close();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !input) return;
+    let alive = true;
+    buildRedactedReceipt({
+      ...input,
+      locale: cardLocale,
+    })
+      .then((res) => {
+        if (alive) setReceipt(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [open, input, cardLocale]);
+
+  useEffect(() => {
+    if (!open || !receipt || !canvasRef.current) return;
+    drawReceiptCanvas(canvasRef.current, receipt, cardLocale, cardTheme);
+  }, [open, receipt, cardLocale, cardTheme]);
+
+  const activeText = receipt
+    ? cardLocale === "zh-CN"
+      ? receipt.text_zh
+      : receipt.text_en
+    : "";
+
+  const handleCopyText = async () => {
+    if (!activeText) return;
+    try {
+      await navigator.clipboard.writeText(activeText);
+      setCopiedText(true);
+      onNotify("ok", t("receipt.textCopied"));
+      window.setTimeout(() => setCopiedText(false), 1800);
+    } catch {
+      onNotify("err", "Clipboard write failed");
+    }
+  };
+
+  const downloadCanvasPng = (canvas: HTMLCanvasElement) => {
+    const url = canvas.toDataURL("image/png");
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `repoastra-receipt-${cardLocale}.png`;
+    a.click();
+  };
+
+  const handleCopyImage = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/png"),
+      );
+      if (!blob) throw new Error("blob_failed");
+      if (
+        typeof ClipboardItem !== "undefined" &&
+        navigator.clipboard?.write
+      ) {
+        await navigator.clipboard.write([
+          new ClipboardItem({ "image/png": blob }),
+        ]);
+        setCopiedImg(true);
+        onNotify("ok", t("receipt.imageCopied"));
+        window.setTimeout(() => setCopiedImg(false), 1800);
+      } else {
+        downloadCanvasPng(canvas);
+        onNotify("info", t("receipt.imageCopyFallback"));
+      }
+    } catch {
+      downloadCanvasPng(canvas);
+      onNotify("info", t("receipt.imageCopyFallback"));
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      onClose={() => {
+        if (dialogRef.current) dialogRef.current.returnValue = "";
+        onClose();
+      }}
+      {...({ closedby: "closerequest" } as Record<string, string>)}
+      className="atlas-dialog"
+      style={{ width: "min(680px, calc(100vw - 32px))" }}
+    >
+      {/* Header */}
+      <div
+        className="flex shrink-0 items-center justify-between gap-3 px-5 py-3.5"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div>
+          <div className="flex items-center gap-2">
+            <h1 id={titleId} className="text-[14.5px] font-semibold">
+              {t("receipt.title")}
+            </h1>
+            {receipt?.redaction_verified ? (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: "var(--safe-bg)",
+                  color: "var(--safe-text)",
+                }}
+              >
+                <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                <span>{t("receipt.verifiedBadge")}</span>
+              </span>
+            ) : null}
+          </div>
+          <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--muted)" }}>
+            {t("receipt.subtitle")}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => dialogRef.current?.close()}
+          aria-label={t("common.close")}
+          className="flex h-7 w-7 items-center justify-center hover:bg-[var(--hover)]"
+          style={{ color: "var(--muted)" }}
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Body */}
+      <div className="atlas-scroll flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        {/* Card Language + Theme Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-[12px]">
+          <div className="flex items-center gap-2">
+            <span style={{ color: "var(--muted)" }}>
+              {t("receipt.cardLang")}
+            </span>
+            <div
+              className="flex"
+              style={{ border: "1px solid var(--hairline-strong)" }}
+            >
+              {(
+                [
+                  { id: "en-US", label: "EN" },
+                  { id: "zh-CN", label: "中文" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={cardLocale === opt.id}
+                  onClick={() => setCardLocale(opt.id)}
+                  className="h-7 px-2.5 text-[11.5px]"
+                  style={{
+                    backgroundColor:
+                      cardLocale === opt.id ? "var(--selected)" : "transparent",
+                    color: cardLocale === opt.id ? "var(--ink)" : "var(--muted)",
+                    fontWeight: cardLocale === opt.id ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span style={{ color: "var(--muted)" }}>
+              {t("receipt.cardTheme")}
+            </span>
+            <div
+              className="flex"
+              style={{ border: "1px solid var(--hairline-strong)" }}
+            >
+              {(
+                [
+                  { id: "dark", label: t("settings.themeDark") },
+                  { id: "light", label: t("settings.themeLight") },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={cardTheme === opt.id}
+                  onClick={() => setCardTheme(opt.id)}
+                  className="h-7 px-2.5 text-[11.5px]"
+                  style={{
+                    backgroundColor:
+                      cardTheme === opt.id ? "var(--selected)" : "transparent",
+                    color: cardTheme === opt.id ? "var(--ink)" : "var(--muted)",
+                    fontWeight: cardTheme === opt.id ? 600 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* 1. Canvas 0px HD Minimalist Card */}
+        <div
+          className="overflow-hidden"
+          style={{ border: "1px solid var(--hairline-strong)" }}
+        >
+          <canvas
+            ref={canvasRef}
+            className="block h-auto w-full"
+            aria-label={t("receipt.title")}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopyImage()}
+            className="atlas-btn-primary flex h-8 items-center gap-1.5 px-3.5 text-[12px] font-medium"
+          >
+            {copiedImg ? (
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Image className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{copiedImg ? t("common.copied") : t("receipt.copyImage")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (canvasRef.current) downloadCanvasPng(canvasRef.current);
+            }}
+            className="flex h-8 items-center gap-1.5 px-3 text-[12px] hover:bg-[var(--hover)]"
+            style={{
+              border: "1px solid var(--hairline-strong)",
+              color: "var(--ink)",
+            }}
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("receipt.savePng")}</span>
+          </button>
+        </div>
+
+        {/* 2. 5-Line Plain Text / Markdown Copy Box */}
+        <div
+          className="space-y-2 pt-3"
+          style={{ borderTop: "1px solid var(--hairline)" }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold">
+              {t("receipt.textTitle")}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopyText()}
+              className="flex h-7 items-center gap-1.5 px-2.5 text-[11.5px] font-medium hover:bg-[var(--hover)]"
+              style={{
+                border: "1px solid var(--hairline-strong)",
+                color: "var(--ink)",
+              }}
+            >
+              {copiedText ? (
+                <Check
+                  className="h-3 w-3"
+                  style={{ color: "var(--safe-text)" }}
+                  aria-hidden="true"
+                />
+              ) : (
+                <Copy className="h-3 w-3" aria-hidden="true" />
+              )}
+              <span>
+                {copiedText ? t("common.copied") : t("receipt.copyText")}
+              </span>
+            </button>
+          </div>
+          <pre
+            className="font-mono-code whitespace-pre-wrap break-words p-3 text-[11.5px] leading-relaxed"
+            style={{
+              backgroundColor: "var(--bg)",
+              border: "1px solid var(--hairline)",
+              color: "var(--ink)",
+            }}
+          >
+            {activeText}
+          </pre>
+        </div>
+      </div>
+    </dialog>
+  );
+}
