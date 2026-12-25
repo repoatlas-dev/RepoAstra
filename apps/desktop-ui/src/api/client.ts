@@ -1807,7 +1807,7 @@ export async function scanZombieProcesses(): Promise<ZombieScanSnapshot> {
       {
         pid: 18420,
         ppid: 14820,
-        creation_ft: 133794120000000000,
+        creation_ft: "133794120000000000",
         exe_name: "node.exe",
         exe_path: "C:\\Program Files\\nodejs\\node.exe",
         cmdline_redacted:
@@ -1848,7 +1848,7 @@ export async function scanZombieProcesses(): Promise<ZombieScanSnapshot> {
       {
         pid: 21304,
         ppid: 16210,
-        creation_ft: 133794184000000000,
+        creation_ft: "133794184000000000",
         exe_name: "node.exe",
         exe_path: "C:\\Program Files\\nodejs\\node.exe",
         cmdline_redacted:
@@ -1889,7 +1889,7 @@ export async function scanZombieProcesses(): Promise<ZombieScanSnapshot> {
       {
         pid: 24912,
         ppid: 19840,
-        creation_ft: 133794210000000000,
+        creation_ft: "133794210000000000",
         exe_name: "python.exe",
         exe_path:
           "C:\\Users\\Dev\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
@@ -1930,7 +1930,7 @@ export async function scanZombieProcesses(): Promise<ZombieScanSnapshot> {
       {
         pid: 27140,
         ppid: 14120,
-        creation_ft: 133794250000000000,
+        creation_ft: "133794250000000000",
         exe_name: "node.exe",
         exe_path: "C:\\Program Files\\nodejs\\node.exe",
         cmdline_redacted:
@@ -1971,7 +1971,7 @@ export async function scanZombieProcesses(): Promise<ZombieScanSnapshot> {
       {
         pid: 30112,
         ppid: 9910,
-        creation_ft: 133794290000000000,
+        creation_ft: "133794290000000000",
         exe_name: "node.exe",
         exe_path: "C:\\Program Files\\nodejs\\node.exe",
         cmdline_redacted: "node scripts/local-dev-proxy.mjs",

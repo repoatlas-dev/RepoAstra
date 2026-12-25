@@ -8,12 +8,20 @@ use atlas_core::actions::{
     ActionExecOptions, ActionItemOutcome, DeleteProjectOptions, DeleteProjectResult,
     GhUploadResult,
 };
+use atlas_core::maintenance::ai_storage;
 use atlas_core::maintenance::analyze::{AnalyzeSnapshot, DriveInfo};
 use atlas_core::maintenance::apps::{AppLeftoverItem, InstalledAppInfo};
 use atlas_core::maintenance::deep_clean::{DeepCleanItem, DeepCleanOutcome, DeepCleanSnapshot};
 use atlas_core::maintenance::optimize::{OptimizeOverview, OptimizeRunResult};
+use atlas_core::maintenance::receipt::{
+    self, ReceiptCategoryInput, ReceiptInput, RedactedMetricItem,
+};
 use atlas_core::maintenance::status::SystemStatusSnapshot;
 use atlas_core::maintenance::whitelist::hardcoded_protected_zones_summary;
+use atlas_core::maintenance::zombies::{
+    self, FingerprintTier, ParentLinkState, ZombieKillOutcome, ZombieKillTarget, ZombieProcessItem,
+    ZombieScanSnapshot, ZombieTier,
+};
 use atlas_core::model::{
     ProjectDetail, ProjectFilter, ProjectListResponse, ScanRoot, ScanScope, ScanSummary,
     TriagePatch,
@@ -27,9 +35,10 @@ use atlas_core::state::repo::{PlanRecord, TriageUpdateOutcome};
 use atlas_core::storage::size::StorageEstimate;
 use atlas_core::workspace::{ActionItem, ProjectWorkspaceDetail, WorkspaceSnapshot};
 use atlas_core::{AtlasEngine, CancellationToken, ProjectHealthBundle};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -809,11 +818,9 @@ pub async fn execute_action_items(
     options: Option<ActionExecOptions>,
 ) -> Result<Vec<ActionItemOutcome>, String> {
     pause_background_warmup(&state);
-    let mut opts = options.unwrap_or_default();
-    if !opts.permanent_delete {
-        let saved = load_settings(state.engine.db_path());
-        opts.permanent_delete = saved.permanent_delete;
-    }
+    // Security invariant: NEVER promote `permanent_delete` from persisted settings;
+    // strictly honor only the explicit single-operation confirmation flag!
+    let opts = options.unwrap_or_default();
     let outcomes = state
         .engine
         .execute_action_items(project_id.as_deref(), &items, &opts, CancellationToken::new())
@@ -822,7 +829,7 @@ pub async fn execute_action_items(
     Ok(outcomes)
 }
 
-/// Direct human-confirmed project deletion (Recycle Bin by default or permanent delete if enabled).
+/// Direct human-confirmed project deletion (Recycle Bin by default or permanent delete if explicitly checked once).
 /// NEVER callable autonomously by the LLM — always triggered by explicit user modal confirmation.
 #[tauri::command]
 pub async fn delete_project(
@@ -831,11 +838,9 @@ pub async fn delete_project(
     options: Option<DeleteProjectOptions>,
 ) -> Result<DeleteProjectResult, String> {
     pause_background_warmup(&state);
-    let mut opts = options.unwrap_or_default();
-    if !opts.permanent_delete {
-        let saved = load_settings(state.engine.db_path());
-        opts.permanent_delete = saved.permanent_delete;
-    }
+    // Security invariant: NEVER promote `permanent_delete` from persisted settings;
+    // strictly honor only the explicit single-operation modal checkbox!
+    let opts = options.unwrap_or_default();
     let res = state
         .engine
         .delete_project(&project_id, &opts, CancellationToken::new())
@@ -890,14 +895,17 @@ pub async fn gh_upload_project(
 
 #[tauri::command]
 pub fn get_llm_settings(state: State<'_, Arc<DesktopState>>) -> Result<LlmSettings, String> {
-    Ok(load_settings(state.engine.db_path()))
+    let mut settings = load_settings(state.engine.db_path());
+    settings.permanent_delete = false;
+    Ok(settings)
 }
 
 #[tauri::command]
 pub fn save_llm_settings(
     state: State<'_, Arc<DesktopState>>,
-    settings: LlmSettings,
+    mut settings: LlmSettings,
 ) -> Result<(), String> {
+    settings.permanent_delete = false;
     save_settings(state.engine.db_path(), &settings)
 }
 
@@ -1112,13 +1120,25 @@ pub async fn list_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
 }
 
 #[tauri::command]
-pub async fn launch_official_uninstaller(app: InstalledAppInfo) -> Result<String, String> {
+pub async fn launch_official_uninstaller(mut app: InstalledAppInfo) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
+        // IPC-layer defense-in-depth: NEVER trust frontend-supplied `uninstall_string`!
+        // Re-query the Windows Registry strictly by `app.id` and overwrite before launching.
+        let (verified_uninstall, verified_quiet) =
+            atlas_core::maintenance::apps::resolve_verified_uninstall_command(&app.id)
+                .ok_or_else(|| {
+                    format!(
+                        "安全拦截：无法在 Windows 注册表中核验「{}」(id={}) 的官方卸载命令，已拒绝执行",
+                        app.name, app.id
+                    )
+                })?;
+        app.uninstall_string = verified_uninstall;
+        app.quiet_uninstall_string = verified_quiet;
         atlas_core::maintenance::apps::launch_official_uninstaller(&app)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("uninstaller panicked: {e}"))?
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1261,4 +1281,1027 @@ pub async fn chat_agent_turn(
     let mut guard = state.active_chat_cancel.lock().unwrap();
     *guard = None;
     Ok(())
+}
+
+// =========================================================================
+// v0.2.0: Zombie MCP Hunter, AI Storage Clinic, Safe VSCDB & Redacted Receipt
+// =========================================================================
+
+fn deserialize_u64_from_string_or_number<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        U64(u64),
+        String(String),
+    }
+
+    match StringOrU64::deserialize(deserializer)? {
+        StringOrU64::U64(v) => Ok(v),
+        StringOrU64::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Wire DTO for `ZombieProcessItem` that serializes 64-bit Windows FILETIME `creation_ft`
+/// as an exact decimal string so WebView2 JavaScript (53-bit IEEE-754 `Number`) never truncates
+/// the low bits before echoing `expected_creation_ft` back into `kill_zombie_processes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZombieProcessItemDto {
+    pub pid: u32,
+    pub ppid: u32,
+    pub creation_ft: String,
+    pub exe_name: String,
+    pub exe_path: String,
+    pub cmdline_redacted: String,
+    pub tier: ZombieTier,
+    pub fingerprint_tier: FingerprintTier,
+    pub parent_state: ParentLinkState,
+    pub ancestor_chain: Vec<String>,
+    pub has_live_host_ancestor: bool,
+    pub is_reload_duplicate: bool,
+    pub host_client: Option<String>,
+    pub mcp_server_name: Option<String>,
+    pub matched_project_path: Option<String>,
+    pub rss_bytes: u64,
+    pub private_bytes: u64,
+    pub tree_rss_bytes: u64,
+    pub handle_count: u32,
+    pub uptime_seconds: u64,
+    pub dual_sampled: bool,
+    pub delta_io_ops: u64,
+    pub delta_io_bytes: u64,
+    pub delta_cpu_pct: f32,
+    pub has_visible_window: bool,
+    pub has_established_tcp: bool,
+    pub established_tcp_count: u32,
+    pub listening_ports: Vec<u16>,
+    pub descendant_pids: Vec<u32>,
+    pub descendant_names: Vec<String>,
+    pub default_selected: bool,
+    pub killable: bool,
+    pub evidence_tags: Vec<String>,
+    pub reason_code: String,
+    pub reason_en: String,
+    pub reason_zh: String,
+}
+
+impl From<ZombieProcessItem> for ZombieProcessItemDto {
+    fn from(it: ZombieProcessItem) -> Self {
+        Self {
+            pid: it.pid,
+            ppid: it.ppid,
+            creation_ft: it.creation_ft.to_string(),
+            exe_name: it.exe_name,
+            exe_path: it.exe_path,
+            cmdline_redacted: it.cmdline_redacted,
+            tier: it.tier,
+            fingerprint_tier: it.fingerprint_tier,
+            parent_state: it.parent_state,
+            ancestor_chain: it.ancestor_chain,
+            has_live_host_ancestor: it.has_live_host_ancestor,
+            is_reload_duplicate: it.is_reload_duplicate,
+            host_client: it.host_client,
+            mcp_server_name: it.mcp_server_name,
+            matched_project_path: it.matched_project_path,
+            rss_bytes: it.rss_bytes,
+            private_bytes: it.private_bytes,
+            tree_rss_bytes: it.tree_rss_bytes,
+            handle_count: it.handle_count,
+            uptime_seconds: it.uptime_seconds,
+            dual_sampled: it.dual_sampled,
+            delta_io_ops: it.delta_io_ops,
+            delta_io_bytes: it.delta_io_bytes,
+            delta_cpu_pct: it.delta_cpu_pct,
+            has_visible_window: it.has_visible_window,
+            has_established_tcp: it.has_established_tcp,
+            established_tcp_count: it.established_tcp_count,
+            listening_ports: it.listening_ports,
+            descendant_pids: it.descendant_pids,
+            descendant_names: it.descendant_names,
+            default_selected: it.default_selected,
+            killable: it.killable,
+            evidence_tags: it.evidence_tags,
+            reason_code: it.reason_code,
+            reason_en: it.reason_en,
+            reason_zh: it.reason_zh,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZombieScanSnapshotDto {
+    pub scanned_at_s: i64,
+    pub scan_duration_ms: u64,
+    pub total_processes_scanned: usize,
+    pub immune_processes_skipped: usize,
+    pub mcp_configs_loaded: usize,
+    pub confirmed_count: usize,
+    pub review_count: usize,
+    pub observe_count: usize,
+    pub confirmed_reclaimable_rss_bytes: u64,
+    pub review_reclaimable_rss_bytes: u64,
+    pub reclaimable_ports: Vec<u16>,
+    pub items: Vec<ZombieProcessItemDto>,
+}
+
+impl From<ZombieScanSnapshot> for ZombieScanSnapshotDto {
+    fn from(s: ZombieScanSnapshot) -> Self {
+        Self {
+            scanned_at_s: s.scanned_at_s,
+            scan_duration_ms: s.scan_duration_ms,
+            total_processes_scanned: s.total_processes_scanned,
+            immune_processes_skipped: s.immune_processes_skipped,
+            mcp_configs_loaded: s.mcp_configs_loaded,
+            confirmed_count: s.confirmed_count,
+            review_count: s.review_count,
+            observe_count: s.observe_count,
+            confirmed_reclaimable_rss_bytes: s.confirmed_reclaimable_rss_bytes,
+            review_reclaimable_rss_bytes: s.review_reclaimable_rss_bytes,
+            reclaimable_ports: s.reclaimable_ports,
+            items: s.items.into_iter().map(ZombieProcessItemDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ZombieKillTargetDto {
+    pub pid: u32,
+    #[serde(
+        alias = "expectedCreationFt",
+        alias = "expected_creation_time",
+        alias = "creation_ft",
+        deserialize_with = "deserialize_u64_from_string_or_number"
+    )]
+    pub expected_creation_ft: u64,
+    #[serde(default, alias = "expectedExeName", alias = "exe_name")]
+    pub expected_exe_name: Option<String>,
+    #[serde(default = "default_true", alias = "killTree")]
+    pub kill_tree: bool,
+}
+
+impl From<ZombieKillTargetDto> for ZombieKillTarget {
+    fn from(t: ZombieKillTargetDto) -> Self {
+        Self {
+            pid: t.pid,
+            expected_creation_ft: t.expected_creation_ft,
+            expected_exe_name: t.expected_exe_name,
+            kill_tree: t.kill_tree,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ZombieKillOutcomeDto {
+    pub pid: u32,
+    pub expected_creation_ft: String,
+    pub exe_name: String,
+    pub killed: bool,
+    pub terminated_pids: Vec<u32>,
+    pub skipped_pids: Vec<u32>,
+    pub reclaimed_rss_bytes: u64,
+    pub reason_code: String,
+    pub reason_en: String,
+    pub reason_zh: String,
+}
+
+impl From<ZombieKillOutcome> for ZombieKillOutcomeDto {
+    fn from(o: ZombieKillOutcome) -> Self {
+        Self {
+            pid: o.pid,
+            expected_creation_ft: o.expected_creation_ft.to_string(),
+            exe_name: o.exe_name,
+            killed: o.killed,
+            terminated_pids: o.terminated_pids,
+            skipped_pids: o.skipped_pids,
+            reclaimed_rss_bytes: o.reclaimed_rss_bytes,
+            reason_code: o.reason_code,
+            reason_en: o.reason_en,
+            reason_zh: o.reason_zh,
+        }
+    }
+}
+
+/// Zero-UAC 5-signal scan for orphaned MCP servers & agent subprocesses,
+/// enriched with all known project paths from SQLite. Strictly read-only!
+#[tauri::command]
+pub async fn scan_zombie_processes(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<ZombieScanSnapshotDto, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let known_project_paths: Vec<PathBuf> = engine
+            .list_projects(&ProjectFilter::default())
+            .map(|resp| {
+                resp.rows
+                    .into_iter()
+                    .filter(|r| !r.display_path.trim().is_empty())
+                    .map(|r| PathBuf::from(r.display_path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let snap = zombies::scan_zombie_processes(&known_project_paths);
+        ZombieScanSnapshotDto::from(snap)
+    })
+    .await
+    .map_err(|e| format!("scan_zombie_processes panicked: {e}"))
+}
+
+/// Terminate explicitly user-confirmed zombie targets via `process_guard` TOCTOU triple-verification.
+#[tauri::command]
+pub async fn kill_zombie_processes(
+    targets: Vec<ZombieKillTargetDto>,
+) -> Result<Vec<ZombieKillOutcomeDto>, String> {
+    let core_targets: Vec<ZombieKillTarget> =
+        targets.into_iter().map(ZombieKillTarget::from).collect();
+    tokio::task::spawn_blocking(move || {
+        zombies::kill_zombie_processes(&core_targets)
+            .into_iter()
+            .map(ZombieKillOutcomeDto::from)
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("kill_zombie_processes panicked: {e}"))
+}
+
+// ---------- AI Heavy Storage Clinic DTOs (100% aligned with `apps/desktop-ui/src/types/atlas.ts`) ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiStorageEntrySummaryDto {
+    pub id: String,
+    pub kind: String,
+    pub label_en: String,
+    pub label_zh: String,
+    pub summary_en: String,
+    pub summary_zh: String,
+    pub bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub tier: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OllamaModelInfoDto {
+    pub name: String,
+    pub tag: String,
+    pub total_bytes: u64,
+    pub exclusive_bytes: u64,
+    pub shared_bytes: u64,
+    pub modified_s: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OllamaStorageAuditDto {
+    pub root_path: String,
+    pub dag_complete: bool,
+    pub dag_warning_en: Option<String>,
+    pub dag_warning_zh: Option<String>,
+    pub total_bytes: u64,
+    pub partial_count: usize,
+    pub partial_bytes: u64,
+    pub partial_paths: Vec<String>,
+    pub orphan_count: usize,
+    pub orphan_bytes: u64,
+    pub orphan_paths: Vec<String>,
+    pub models: Vec<OllamaModelInfoDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HuggingFaceRepoInfoDto {
+    pub repo_id: String,
+    pub bytes: u64,
+    pub revisions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HuggingFaceStorageAuditDto {
+    pub hub_path: String,
+    pub xet_path: Option<String>,
+    pub total_bytes: u64,
+    pub incomplete_count: usize,
+    pub incomplete_bytes: u64,
+    pub incomplete_paths: Vec<String>,
+    pub xet_bytes: u64,
+    pub symlink_degraded: bool,
+    pub symlink_duplicate_bytes: u64,
+    pub repo_count: usize,
+    pub top_repos: Vec<HuggingFaceRepoInfoDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VscdbKvPrefixStatDto {
+    pub prefix: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VscdbAuditItemDto {
+    pub id: String,
+    pub ide_name: String,
+    pub db_path: String,
+    pub total_bytes: u64,
+    pub freelist_bytes: u64,
+    pub wal_bytes: u64,
+    pub bloat_ratio_pct: u32,
+    pub backup_path: Option<String>,
+    pub backup_bytes: u64,
+    pub editor_running: bool,
+    pub top_prefixes: Vec<VscdbKvPrefixStatDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShadowGitAuditItemDto {
+    pub id: String,
+    pub client: String,
+    pub path: String,
+    pub bytes: u64,
+    pub task_count: usize,
+    pub stale_days: i64,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GeminiNanoAuditItemDto {
+    pub id: String,
+    pub browser: String,
+    pub path: String,
+    pub bytes: u64,
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LmStudioAuditDto {
+    pub root_path: String,
+    pub models_bytes: u64,
+    pub partial_bytes: u64,
+    pub model_count: usize,
+    pub backends_protected_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WslVhdxAuditItemDto {
+    pub id: String,
+    pub distro_name: String,
+    pub vhdx_path: String,
+    pub host_bytes: u64,
+    pub logical_bytes: u64,
+    pub sparse_enabled: bool,
+    pub is_running: bool,
+    pub home_script: String,
+    pub pro_script: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiStorageSnapshotDto {
+    pub scanned_at_s: i64,
+    pub scan_duration_ms: u64,
+    pub total_bytes: u64,
+    pub safe_reclaimable_bytes: u64,
+    pub review_reclaimable_bytes: u64,
+    pub vhdx_total_bytes: u64,
+    pub entries: Vec<AiStorageEntrySummaryDto>,
+    pub ollama: Option<OllamaStorageAuditDto>,
+    pub huggingface: Option<HuggingFaceStorageAuditDto>,
+    pub vscdb_ides: Vec<VscdbAuditItemDto>,
+    pub shadow_git: Vec<ShadowGitAuditItemDto>,
+    pub gemini_nano: Vec<GeminiNanoAuditItemDto>,
+    pub lmstudio: Option<LmStudioAuditDto>,
+    pub wsl_vhdx: Vec<WslVhdxAuditItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VscdbCompactOutcomeDto {
+    pub ok: bool,
+    pub db_path: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub freed_bytes: u64,
+    pub temp_dir_used: String,
+    pub rollback_path: Option<String>,
+    pub integrity_ok: bool,
+    pub elapsed_ms: u64,
+    pub message_en: String,
+    pub message_zh: String,
+}
+
+fn map_entry_kind(raw: &str) -> &'static str {
+    match raw {
+        "ollama" => "ollama",
+        "huggingface" => "huggingface",
+        "vscdb" => "vscdb",
+        "cline_shadow_git" | "roo_shadow_git" => "cline_roo",
+        "chrome_gemini_nano" | "edge_gemini_nano" => "gemini_nano",
+        "lmstudio" => "lmstudio",
+        "wsl_vhdx" | "docker_vhdx" => "wsl_vhdx",
+        _ => "vscdb",
+    }
+}
+
+fn map_entry_tier(raw: &str) -> &'static str {
+    match raw {
+        "safe" => "safe",
+        "review" => "review",
+        _ => "advisory",
+    }
+}
+
+fn split_ollama_model_name_tag(raw: &str) -> (String, String) {
+    match raw.rsplit_once(':') {
+        Some((name, tag)) if !name.is_empty() && !tag.is_empty() => {
+            (name.to_string(), tag.to_string())
+        }
+        _ => (raw.to_string(), "latest".to_string()),
+    }
+}
+
+fn parse_task_count_from_summary(summary: &str) -> usize {
+    // Matches `ai_storage.rs` summary format: "... across N task(s) ..."
+    let Some(pos) = summary.find("across ") else {
+        return 0;
+    };
+    summary[pos + "across ".len()..]
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn count_hf_revisions(repo_path: &str) -> usize {
+    let snaps = Path::new(repo_path).join("snapshots");
+    std::fs::read_dir(&snaps)
+        .ok()
+        .map(|rd| rd.flatten().count())
+        .filter(|&c| c > 0)
+        .unwrap_or(1)
+}
+
+fn file_mtime_unix_s(path: &str) -> i64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn map_ai_storage_snapshot_to_dto(snap: ai_storage::AiStorageSnapshot) -> AiStorageSnapshotDto {
+    let entries: Vec<AiStorageEntrySummaryDto> = snap
+        .items
+        .into_iter()
+        .map(|it| AiStorageEntrySummaryDto {
+            id: it.id,
+            kind: map_entry_kind(&it.kind).to_string(),
+            label_en: it.label_en,
+            label_zh: it.label_zh,
+            summary_en: it.summary_en,
+            summary_zh: it.summary_zh,
+            bytes: it.bytes,
+            reclaimable_bytes: it.reclaimable_bytes,
+            tier: map_entry_tier(&it.tier).to_string(),
+            warnings: it.warnings.into_iter().map(|w| w.code).collect(),
+        })
+        .collect();
+
+    let ollama = snap.ollama.map(|o| {
+        let dag_warn = if !o.dag_complete {
+            o.warnings.first()
+        } else {
+            None
+        };
+        let partial_paths: Vec<String> = o
+            .partial_blobs
+            .iter()
+            .filter(|b| !b.is_locked)
+            .map(|b| b.path.clone())
+            .collect();
+        let orphan_paths: Vec<String> = if o.dag_complete {
+            o.orphan_blobs
+                .iter()
+                .filter(|b| !b.is_locked)
+                .map(|b| b.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let models: Vec<OllamaModelInfoDto> = o
+            .models
+            .iter()
+            .map(|m| {
+                let (name, tag) = split_ollama_model_name_tag(&m.name);
+                OllamaModelInfoDto {
+                    name,
+                    tag,
+                    total_bytes: m.total_bytes,
+                    exclusive_bytes: m.exclusive_bytes,
+                    shared_bytes: m.shared_bytes,
+                    modified_s: file_mtime_unix_s(&m.manifest_path),
+                }
+            })
+            .collect();
+
+        OllamaStorageAuditDto {
+            root_path: o.root_path,
+            dag_complete: o.dag_complete,
+            dag_warning_en: dag_warn.map(|w| w.text_en.clone()),
+            dag_warning_zh: dag_warn.map(|w| w.text_zh.clone()),
+            total_bytes: o.bytes,
+            partial_count: o.partial_blobs.len(),
+            partial_bytes: o.partial_bytes,
+            partial_paths,
+            orphan_count: if o.dag_complete {
+                o.orphan_blobs.len()
+            } else {
+                0
+            },
+            orphan_bytes: if o.dag_complete { o.orphan_bytes } else { 0 },
+            orphan_paths,
+            models,
+        }
+    });
+
+    let huggingface = snap.huggingface.map(|hf| {
+        let incomplete_paths: Vec<String> = hf
+            .incomplete_files
+            .iter()
+            .filter(|f| !f.is_locked)
+            .map(|f| f.path.clone())
+            .collect();
+        let top_repos: Vec<HuggingFaceRepoInfoDto> = hf
+            .repos
+            .iter()
+            .take(12)
+            .map(|r| HuggingFaceRepoInfoDto {
+                repo_id: r.repo_id.clone(),
+                bytes: r.total_bytes,
+                revisions: count_hf_revisions(&r.path),
+            })
+            .collect();
+
+        HuggingFaceStorageAuditDto {
+            hub_path: hf
+                .hub_path
+                .or_else(|| hf.xet_path.clone())
+                .unwrap_or_default(),
+            xet_path: hf.xet_path,
+            total_bytes: hf.bytes,
+            incomplete_count: hf.incomplete_files.len(),
+            incomplete_bytes: hf.incomplete_bytes,
+            incomplete_paths,
+            xet_bytes: hf.xet_bytes,
+            symlink_degraded: hf.symlink_degradation_detected,
+            symlink_duplicate_bytes: hf.symlink_degradation_bloat_bytes,
+            repo_count: hf.repos.len(),
+            top_repos,
+        }
+    });
+
+    let vscdb_ides: Vec<VscdbAuditItemDto> = snap
+        .vscdb_audits
+        .into_iter()
+        .map(|v| {
+            let db_plus_wal = v
+                .db_bytes
+                .saturating_add(v.wal_bytes)
+                .saturating_add(v.shm_bytes);
+            let editor_running = ai_storage::is_vscdb_editor_running(Path::new(&v.db_path));
+            let top_prefixes: Vec<VscdbKvPrefixStatDto> = v
+                .top_kv_prefixes
+                .into_iter()
+                .map(|kv| VscdbKvPrefixStatDto {
+                    prefix: format!("{}:{}", kv.table_name, kv.prefix),
+                    bytes: kv.value_bytes,
+                })
+                .collect();
+            VscdbAuditItemDto {
+                id: v.id,
+                ide_name: v.ide_name,
+                db_path: v.db_path,
+                total_bytes: db_plus_wal,
+                freelist_bytes: v.freelist_bytes,
+                wal_bytes: v.wal_bytes,
+                bloat_ratio_pct: (v.bloat_ratio * 100.0).round().clamp(0.0, 100.0) as u32,
+                backup_path: v.backup_path,
+                backup_bytes: v.backup_bytes,
+                editor_running,
+                top_prefixes,
+            }
+        })
+        .collect();
+
+    let mut shadow_git: Vec<ShadowGitAuditItemDto> = Vec::new();
+    let mut gemini_nano: Vec<GeminiNanoAuditItemDto> = Vec::new();
+    for aux in snap.aux_caches {
+        let path = aux.path.unwrap_or_default();
+        if aux.kind == "cline_shadow_git" || aux.kind == "roo_shadow_git" {
+            let task_count = parse_task_count_from_summary(&aux.summary_en);
+            shadow_git.push(ShadowGitAuditItemDto {
+                id: aux.id,
+                client: aux.label_en,
+                path,
+                bytes: aux.bytes,
+                task_count,
+                stale_days: aux.stale_days.unwrap_or(0),
+                tier: if aux.tier == "safe" {
+                    "safe".to_string()
+                } else {
+                    "review".to_string()
+                },
+            });
+        } else if aux.kind == "chrome_gemini_nano" || aux.kind == "edge_gemini_nano" {
+            gemini_nano.push(GeminiNanoAuditItemDto {
+                id: aux.id,
+                browser: aux.label_en,
+                path,
+                bytes: aux.bytes,
+                tier: if aux.tier == "advisory" {
+                    "advisory".to_string()
+                } else {
+                    "review".to_string()
+                },
+            });
+        }
+    }
+
+    let lmstudio = snap.lmstudio.map(|lm| LmStudioAuditDto {
+        root_path: lm.model_roots.into_iter().next().unwrap_or_default(),
+        models_bytes: lm.bytes,
+        partial_bytes: lm.partial_bytes,
+        model_count: lm.model_groups.len(),
+        backends_protected_bytes: lm.protected_backends_bytes,
+    });
+
+    let wsl_vhdx: Vec<WslVhdxAuditItemDto> = snap
+        .wsl_vhdx
+        .into_iter()
+        .map(|w| {
+            let is_running = ai_storage::is_vhdx_currently_locked(Path::new(&w.vhdx_path));
+            WslVhdxAuditItemDto {
+                id: w.id,
+                distro_name: w.distro_name,
+                vhdx_path: w.vhdx_path,
+                host_bytes: w.allocated_bytes.max(w.bytes),
+                logical_bytes: w.logical_bytes,
+                sparse_enabled: w.is_sparse,
+                is_running,
+                home_script: w.script_windows_home,
+                pro_script: w.script_windows_pro,
+            }
+        })
+        .collect();
+
+    AiStorageSnapshotDto {
+        scanned_at_s: snap.scanned_at_s,
+        scan_duration_ms: snap.scan_duration_ms,
+        total_bytes: snap.total_bytes,
+        safe_reclaimable_bytes: snap.safe_reclaimable_bytes,
+        review_reclaimable_bytes: snap.review_reclaimable_bytes,
+        vhdx_total_bytes: snap.vhdx_total_bytes,
+        entries,
+        ollama,
+        huggingface,
+        vscdb_ides,
+        shadow_git,
+        gemini_nano,
+        lmstudio,
+        wsl_vhdx,
+    }
+}
+
+/// Strictly validate that `compact_state_vscdb_safe` only ever targets a `state.vscdb` file
+/// without path traversal or null bytes.
+pub(crate) fn validate_vscdb_target_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("安全拦截：目标数据库路径为空或包含非法字符。".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("安全拦截：禁止在 state.vscdb 路径中使用 `..` 目录穿越。".to_string());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !file_name.eq_ignore_ascii_case("state.vscdb") {
+        return Err(format!(
+            "安全拦截：无损 VACUUM INTO 仅允许操作 `state.vscdb`，已拒绝目标文件 `{file_name}`。"
+        ));
+    }
+    Ok(path)
+}
+
+/// Read-only Zero-UAC audit across Ollama, Hugging Face, LM Studio, `state.vscdb`,
+/// Cline/Roo Shadow Git, Chrome/Edge Gemini Nano, and WSL2/Docker VHDX.
+#[tauri::command]
+pub async fn scan_ai_storage() -> Result<AiStorageSnapshotDto, String> {
+    tokio::task::spawn_blocking(move || {
+        let snap = ai_storage::scan_ai_storage(&CancellationToken::new());
+        map_ai_storage_snapshot_to_dto(snap)
+    })
+    .await
+    .map_err(|e| format!("scan_ai_storage panicked: {e}"))
+}
+
+/// 4-gate lossless freelist-only `VACUUM INTO` compaction for Cursor / VS Code `state.vscdb`.
+/// Enforces filename == `state.vscdb` before delegating to `atlas-core`.
+#[tauri::command]
+pub async fn compact_state_vscdb_safe(
+    state: State<'_, Arc<DesktopState>>,
+    db_path: String,
+    temp_dir: Option<String>,
+) -> Result<VscdbCompactOutcomeDto, String> {
+    let validated_db = validate_vscdb_target_path(&db_path)?;
+    let cleaned_temp: Option<PathBuf> = temp_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.contains('\0') {
+                return Err("安全拦截：临时中转目录包含非法字符。".to_string());
+            }
+            let p = PathBuf::from(s);
+            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                return Err("安全拦截：临时中转目录禁止包含 `..` 路径穿越。".to_string());
+            }
+            Ok(p)
+        })
+        .transpose()?;
+
+    pause_background_warmup(&state);
+    let started = Instant::now();
+    let db_str_for_err = validated_db.to_string_lossy().into_owned();
+    let temp_str_for_err = cleaned_temp
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            validated_db
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+
+    let res = tokio::task::spawn_blocking(move || {
+        ai_storage::compact_state_vscdb_safe(&validated_db, cleaned_temp.as_deref())
+    })
+    .await
+    .map_err(|e| format!("compact_state_vscdb_safe panicked: {e}"))?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match res {
+        Ok(out) => Ok(VscdbCompactOutcomeDto {
+            ok: out.ok,
+            db_path: out.db_path,
+            before_bytes: out.before_bytes,
+            after_bytes: out.after_bytes,
+            freed_bytes: out.freed_bytes,
+            temp_dir_used: out.staging_dir,
+            rollback_path: out.rollback_path,
+            integrity_ok: out.integrity_check_ok,
+            elapsed_ms,
+            message_en: out.message_en,
+            message_zh: out.message_zh,
+        }),
+        Err(err) => {
+            let raw = err.to_string();
+            let (message_en, message_zh) = match raw.split_once(" / ") {
+                Some((en, zh)) => (en.trim().to_string(), zh.trim().to_string()),
+                None => (raw.clone(), raw),
+            };
+            Ok(VscdbCompactOutcomeDto {
+                ok: false,
+                db_path: db_str_for_err,
+                before_bytes: 0,
+                after_bytes: 0,
+                freed_bytes: 0,
+                temp_dir_used: temp_str_for_err,
+                rollback_path: None,
+                integrity_ok: false,
+                elapsed_ms,
+                message_en,
+                message_zh,
+            })
+        }
+    }
+}
+
+// ---------- Redacted Share Receipt DTOs (100% aligned with `ReceiptDialog.tsx`) ----------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReceiptCategoryInputDto {
+    #[serde(alias = "name")]
+    pub category: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedCategoryStatDto {
+    pub category: String,
+    pub key: String,
+    pub label_en: String,
+    pub label_zh: String,
+    pub bytes: u64,
+    pub gb: f64,
+    pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactedReceiptDto {
+    pub generated_at_s: i64,
+    pub app_version: String,
+    pub locale: String,
+    pub reclaimed_bytes: u64,
+    pub reclaimed_gb: f64,
+    pub zombies_killed: usize,
+    pub projects_count: usize,
+    pub elapsed_ms: u64,
+    pub top_categories: Vec<RedactedCategoryStatDto>,
+    pub metrics: Vec<RedactedMetricItem>,
+    pub text_zh: String,
+    pub text_en: String,
+    pub footer_url: String,
+    pub redaction_verified: bool,
+}
+
+fn build_redacted_receipt_dto(
+    locale: Option<String>,
+    reclaimed_bytes: u64,
+    zombies_killed: usize,
+    projects_count: usize,
+    top_categories: Vec<ReceiptCategoryInputDto>,
+    elapsed_ms: u64,
+) -> RedactedReceiptDto {
+    let input = ReceiptInput {
+        locale,
+        reclaimed_bytes,
+        zombies_killed,
+        zombie_ram_freed_bytes: 0,
+        projects_count,
+        top_categories: top_categories
+            .into_iter()
+            .map(|c| ReceiptCategoryInput {
+                name: c.category,
+                bytes: c.bytes,
+            })
+            .collect(),
+        elapsed_ms,
+        entries_scanned: None,
+        app_version: None,
+    };
+    let core = receipt::build_redacted_receipt(&input);
+    let is_zh = core.locale.starts_with("zh");
+    let top_categories = core
+        .top_categories
+        .into_iter()
+        .map(|c| RedactedCategoryStatDto {
+            category: if is_zh {
+                c.label_zh.clone()
+            } else {
+                c.label_en.clone()
+            },
+            key: c.key,
+            label_en: c.label_en,
+            label_zh: c.label_zh,
+            bytes: c.bytes,
+            gb: c.gb,
+            share_pct: c.share_pct,
+        })
+        .collect();
+
+    RedactedReceiptDto {
+        generated_at_s: core.generated_at_s,
+        app_version: core.app_version,
+        locale: core.locale,
+        reclaimed_bytes: core.reclaimed_bytes,
+        reclaimed_gb: core.reclaimed_gb,
+        zombies_killed: core.zombies_killed,
+        projects_count: core.projects_count,
+        elapsed_ms: core.elapsed_ms,
+        top_categories,
+        metrics: core.metrics,
+        text_zh: core.text_zh,
+        text_en: core.text_en,
+        footer_url: core.footer_url,
+        redaction_verified: core.redaction_verified,
+    }
+}
+
+/// Generate a 100% locally redacted, allowlist-sanitized share receipt (5-line EN/ZH + Canvas metrics).
+#[tauri::command]
+pub fn build_redacted_receipt(
+    locale: Option<String>,
+    reclaimed_bytes: u64,
+    zombies_killed: usize,
+    projects_count: usize,
+    top_categories: Vec<ReceiptCategoryInputDto>,
+    elapsed_ms: u64,
+) -> Result<RedactedReceiptDto, String> {
+    Ok(build_redacted_receipt_dto(
+        locale,
+        reclaimed_bytes,
+        zombies_killed,
+        projects_count,
+        top_categories,
+        elapsed_ms,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zombie_filetime_survives_json_string_roundtrip_above_js_max_safe_integer() {
+        // Real 2026 Windows FILETIME (~1.34e17) exceeds JS Number.MAX_SAFE_INTEGER (9.007e15)!
+        let exact_ft: u64 = 134_162_893_123_456_789;
+        let payload = serde_json::json!({
+            "pid": 4242,
+            "expected_creation_ft": exact_ft.to_string(),
+            "expected_exe_name": "node.exe",
+            "kill_tree": true
+        });
+        let dto: ZombieKillTargetDto =
+            serde_json::from_value(payload).expect("deserialize string creation_ft");
+        let core: ZombieKillTarget = dto.into();
+        assert_eq!(core.expected_creation_ft, exact_ft);
+
+        // Numeric fallback also works seamlessly.
+        let payload_num = serde_json::json!({
+            "pid": 4242,
+            "expected_creation_ft": 9_000_000_000_000_001u64,
+            "kill_tree": false
+        });
+        let dto_num: ZombieKillTargetDto =
+            serde_json::from_value(payload_num).expect("deserialize numeric creation_ft");
+        assert_eq!(dto_num.expected_creation_ft, 9_000_000_000_000_001u64);
+        assert!(!dto_num.kill_tree);
+    }
+
+    #[test]
+    fn vscdb_target_validation_enforces_exact_filename_and_no_traversal() {
+        assert!(validate_vscdb_target_path(
+            r"C:\Users\Alice\AppData\Roaming\Cursor\User\globalStorage\state.vscdb"
+        )
+        .is_ok());
+        assert!(validate_vscdb_target_path(
+            r"C:\Users\Alice\AppData\Roaming\Code\User\globalStorage\STATE.VSCDB"
+        )
+        .is_ok());
+        assert!(validate_vscdb_target_path("").is_err());
+        assert!(validate_vscdb_target_path(r"C:\Users\Alice\settings.json").is_err());
+        assert!(validate_vscdb_target_path(r"C:\Users\Alice\state.vscdb.backup").is_err());
+        assert!(validate_vscdb_target_path(r"C:\Users\Alice\..\other\state.vscdb").is_err());
+    }
+
+    #[test]
+    fn redacted_receipt_dto_exposes_safe_category_and_blocks_pii_leaks() {
+        let dto = build_redacted_receipt_dto(
+            Some("en-US".to_string()),
+            12_884_901_888,
+            4,
+            19,
+            vec![
+                ReceiptCategoryInputDto {
+                    category: r"C:\Users\SecretAlice\Projects\super-secret-repo\target".to_string(),
+                    bytes: 8_000_000_000,
+                },
+                ReceiptCategoryInputDto {
+                    category: "Ollama blobs".to_string(),
+                    bytes: 4_884_901_888,
+                },
+            ],
+            312,
+        );
+        assert!(dto.redaction_verified);
+        assert_eq!(dto.text_en.lines().count(), 5);
+        assert_eq!(dto.text_zh.lines().count(), 5);
+        assert_eq!(dto.top_categories.len(), 2);
+        assert!(!dto.top_categories[0].category.is_empty());
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(!json.contains("SecretAlice"));
+        assert!(!json.contains("super-secret-repo"));
+    }
+
+    #[test]
+    fn ai_storage_dto_mapper_handles_ollama_tag_split_and_task_count() {
+        assert_eq!(
+            split_ollama_model_name_tag("qwen2.5-coder:32b-instruct-q4_K_M"),
+            ("qwen2.5-coder".to_string(), "32b-instruct-q4_K_M".to_string())
+        );
+        assert_eq!(
+            split_ollama_model_name_tag("nomic-embed-text"),
+            ("nomic-embed-text".to_string(), "latest".to_string())
+        );
+        assert_eq!(
+            parse_task_count_from_summary("3.8 GB across 148 task(s) (oldest 34d; 1.2 GB older than 30d)"),
+            148
+        );
+    }
 }

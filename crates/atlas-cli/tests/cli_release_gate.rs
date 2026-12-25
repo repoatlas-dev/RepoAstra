@@ -328,3 +328,140 @@ async fn cli_exec_failure_exits_1_and_emits_receipt_json() {
     );
     assert_eq!(v2["items_failed"], serde_json::json!(1));
 }
+
+/// v0.2.0 Release Gate: `--json zombies`, `--json ai-storage`, and `--json receipt` smoke tests,
+/// strict `state.vscdb` filename guard, and zero-privacy-leak verification.
+#[test]
+fn cli_v02_zombies_ai_storage_and_receipt_smoke_and_zero_privacy_leak() {
+    // 1. `--json zombies` (default dry-run read-only scan)
+    let z_out = Command::new(ATLAS_BIN)
+        .args(["--json", "zombies"])
+        .output()
+        .expect("run atlas --json zombies");
+    assert_eq!(
+        z_out.status.code(),
+        Some(0),
+        "zombies dry-run failed: {}",
+        String::from_utf8_lossy(&z_out.stderr)
+    );
+    let z_json: serde_json::Value =
+        serde_json::from_slice(&z_out.stdout).expect("zombies stdout must be valid JSON");
+    assert!(z_json["scanned_at_s"].is_i64());
+    assert!(z_json["scan_duration_ms"].is_u64());
+    assert!(z_json["confirmed_count"].is_u64());
+    assert!(z_json["review_count"].is_u64());
+    assert!(z_json["observe_count"].is_u64());
+    assert!(z_json["items"].is_array());
+
+    // 2. `--json ai-storage` (default dry-run read-only audit)
+    let ai_out = Command::new(ATLAS_BIN)
+        .args(["--json", "ai-storage"])
+        .output()
+        .expect("run atlas --json ai-storage");
+    assert_eq!(
+        ai_out.status.code(),
+        Some(0),
+        "ai-storage dry-run failed: {}",
+        String::from_utf8_lossy(&ai_out.stderr)
+    );
+    let ai_json: serde_json::Value =
+        serde_json::from_slice(&ai_out.stdout).expect("ai-storage stdout must be valid JSON");
+    assert!(ai_json["scanned_at_s"].is_i64());
+    assert!(ai_json["total_bytes"].is_u64());
+    assert!(ai_json["safe_reclaimable_bytes"].is_u64());
+    assert!(ai_json["vhdx_total_bytes"].is_u64());
+    assert!(ai_json["items"].is_array());
+    assert!(ai_json["wsl_vhdx"].is_array());
+
+    // 2b. `--compact-vscdb` MUST reject non-`state.vscdb` filenames with exit 1 + valid JSON error.
+    let bad_vscdb = Command::new(ATLAS_BIN)
+        .args([
+            "--json",
+            "ai-storage",
+            "--compact-vscdb",
+            r"C:\Temp\not_state.sqlite",
+        ])
+        .output()
+        .expect("run atlas ai-storage bad compact target");
+    assert_eq!(bad_vscdb.status.code(), Some(1));
+    let bad_v: serde_json::Value =
+        serde_json::from_slice(&bad_vscdb.stdout).expect("error stdout must be valid JSON");
+    assert_eq!(bad_v["ok"], serde_json::json!(false));
+
+    // 3. `--json receipt` (both `--lang en` and `--locale zh` alias + zero privacy leak check)
+    let r_en = Command::new(ATLAS_BIN)
+        .args([
+            "--json",
+            "receipt",
+            "--lang",
+            "en",
+            "--reclaimed-bytes",
+            "5368709120",
+            "--zombies",
+            "3",
+            "--projects",
+            "12",
+        ])
+        .output()
+        .expect("run atlas --json receipt en");
+    assert_eq!(
+        r_en.status.code(),
+        Some(0),
+        "receipt en failed: {}",
+        String::from_utf8_lossy(&r_en.stderr)
+    );
+    let r_en_str = String::from_utf8(r_en.stdout).expect("valid utf8");
+    let r_en_json: serde_json::Value =
+        serde_json::from_str(&r_en_str).expect("receipt en stdout must be valid JSON");
+    assert_eq!(r_en_json["locale"], serde_json::json!("en-US"));
+    assert_eq!(r_en_json["reclaimed_bytes"], serde_json::json!(5368709120u64));
+    assert_eq!(r_en_json["zombies_killed"], serde_json::json!(3));
+    assert_eq!(r_en_json["projects_count"], serde_json::json!(12));
+    assert_eq!(r_en_json["redaction_verified"], serde_json::json!(true));
+    assert_eq!(
+        r_en_json["text_en"].as_str().unwrap().lines().count(),
+        5,
+        "English receipt must be strictly 5 lines"
+    );
+    assert_eq!(
+        r_en_json["text_zh"].as_str().unwrap().lines().count(),
+        5,
+        "Chinese receipt must be strictly 5 lines"
+    );
+
+    // Zero privacy leak assertions on full JSON output
+    let lower_out = r_en_str.to_ascii_lowercase();
+    assert!(!lower_out.contains(r"c:\users\"));
+    assert!(!lower_out.contains("/users/"));
+    assert!(!lower_out.contains("/home/"));
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        assert!(
+            !lower_out.contains(&profile.to_ascii_lowercase()),
+            "receipt JSON leaked USERPROFILE"
+        );
+    }
+
+    // Verify `--locale zh` alias also succeeds cleanly.
+    let r_zh = Command::new(ATLAS_BIN)
+        .args([
+            "--json",
+            "receipt",
+            "--locale",
+            "zh",
+            "--reclaimed-bytes",
+            "2147483648",
+            "--zombies",
+            "1",
+            "--projects",
+            "7",
+        ])
+        .output()
+        .expect("run atlas --json receipt zh");
+    assert_eq!(r_zh.status.code(), Some(0));
+    let r_zh_json: serde_json::Value =
+        serde_json::from_slice(&r_zh.stdout).expect("receipt zh stdout must be valid JSON");
+    assert_eq!(r_zh_json["locale"], serde_json::json!("zh-CN"));
+    assert_eq!(r_zh_json["redaction_verified"], serde_json::json!(true));
+}

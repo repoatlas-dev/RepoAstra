@@ -612,11 +612,13 @@ export function App() {
                 ev.proposal?.visibility ?? ev.visibility ?? "private";
               const rName =
                 ev.proposal?.repo_name ?? ev.repo_name ?? null;
+              const warning = ev.proposal?.warning ?? null;
               patchAsst((turn) => ({
                 ...turn,
                 ghProposal: {
                   visibility: vis === "public" ? "public" : "private",
                   repo_name: rName,
+                  warning,
                 },
               }));
             } else if (ev.type === "gh_upload_started") {

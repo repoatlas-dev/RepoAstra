@@ -343,10 +343,14 @@ export interface AiAppPick {
 }
 
 export interface GhUploadProposal {
+  project_id?: string;
+  project_name?: string;
+  project_path?: string;
   visibility: "private" | "public";
   repo_name: string | null;
   allow_sensitive?: boolean;
   requires_confirmation?: boolean;
+  warning?: string | null;
 }
 
 export type ChatStreamEvent =
@@ -621,7 +625,7 @@ export type ZombieTier =
 export interface ZombieProcessItem {
   pid: number;
   ppid: number;
-  creation_ft: number;
+  creation_ft: string | number;
   exe_name: string;
   exe_path: string;
   cmdline_redacted: string;
@@ -674,14 +678,14 @@ export interface ZombieScanSnapshot {
 
 export interface ZombieKillTarget {
   pid: number;
-  expected_creation_ft: number;
+  expected_creation_ft: string | number;
   expected_exe_name?: string | null;
   kill_tree: boolean;
 }
 
 export interface ZombieKillOutcome {
   pid: number;
-  expected_creation_ft?: number;
+  expected_creation_ft?: string | number;
   exe_name: string;
   killed: boolean;
   terminated_pids: number[];

@@ -1,3 +1,6 @@
+use atlas_core::maintenance::ai_storage;
+use atlas_core::maintenance::receipt::{self, ReceiptInput};
+use atlas_core::maintenance::zombies::{self, ZombieKillTarget, ZombieTier};
 use atlas_core::model::{ProjectFilter, ProjectKind, ScanScope, TriageBucket, TriagePatch};
 use atlas_core::plan::{ActionKind, DigestFormat, PlanPolicy};
 use atlas_core::platform::QuotaPriority;
@@ -6,7 +9,7 @@ use atlas_core::state::repo::TriageUpdateOutcome;
 use atlas_core::{AtlasEngine, AtlasReadOnly, CancellationToken};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Distinct CLI exit codes:
 /// - `0`: success
@@ -152,6 +155,39 @@ enum Commands {
     Whitelist {
         #[command(subcommand)]
         action: WhitelistCmd,
+    },
+    /// Zero-UAC 5-signal scan for zombie MCP servers & orphaned agent processes (dry-run by default).
+    Zombies {
+        /// Terminate verified L1 (ConfirmedZombie) processes ONLY via TOCTOU triple-verification gate.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Lossless AI heavy storage audit (Ollama, Hugging Face, LM Studio, state.vscdb, Cline/Roo, WSL2 VHDX).
+    AiStorage {
+        /// Opt-in 4-gate freelist-only VACUUM INTO compaction for a closed IDE's `state.vscdb` (zero rows deleted).
+        #[arg(long = "compact-vscdb")]
+        compact_vscdb: Option<PathBuf>,
+        /// Optional staging temp directory on another drive (e.g., D:\Temp) when C:\ has <1.35x free space.
+        #[arg(long = "temp-dir")]
+        temp_dir: Option<PathBuf>,
+    },
+    /// Generate a 100% local, privacy-redacted 5-line shareable receipt (zero paths, usernames, or repo names).
+    Receipt {
+        /// Output language: en | zh (also accepts --locale).
+        #[arg(long, alias = "locale", default_value = "en")]
+        lang: String,
+        /// Reclaimed space in bytes to include in the receipt.
+        #[arg(long = "reclaimed-bytes", default_value_t = 0)]
+        reclaimed_bytes: u64,
+        /// Number of confirmed zombie MCP/agent processes cleared.
+        #[arg(long, default_value_t = 0)]
+        zombies: usize,
+        /// Number of local projects (defaults to SQLite project count if available).
+        #[arg(long)]
+        projects: Option<usize>,
+        /// Optional scan duration in milliseconds.
+        #[arg(long = "elapsed-ms", default_value_t = 0)]
+        elapsed_ms: u64,
     },
 }
 
@@ -1091,5 +1127,213 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Commands::Zombies { apply } => {
+            let known_project_paths: Vec<PathBuf> = AtlasReadOnly::open(cli.db)
+                .ok()
+                .and_then(|ro| ro.list_projects(&ProjectFilter::default()).ok())
+                .map(|resp| {
+                    resp.rows
+                        .into_iter()
+                        .filter(|r| !r.display_path.trim().is_empty())
+                        .map(|r| PathBuf::from(r.display_path))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let snap = zombies::scan_zombie_processes(&known_project_paths);
+            if apply {
+                // Safety invariant: `--apply` ONLY targets L1 (`ConfirmedZombie`), NEVER L2 or L3!
+                let targets: Vec<ZombieKillTarget> = snap
+                    .items
+                    .iter()
+                    .filter(|it| it.tier == ZombieTier::ConfirmedZombie)
+                    .map(|it| ZombieKillTarget {
+                        pid: it.pid,
+                        expected_creation_ft: it.creation_ft,
+                        expected_exe_name: Some(it.exe_name.clone()),
+                        kill_tree: true,
+                    })
+                    .collect();
+                let outcomes = zombies::kill_zombie_processes(&targets);
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "applied": true,
+                            "targeted_l1_count": targets.len(),
+                            "outcomes": outcomes,
+                        }))?
+                    );
+                } else if outcomes.is_empty() {
+                    println!("No verified L1 (ConfirmedZombie) processes to terminate.");
+                } else {
+                    for o in &outcomes {
+                        println!(
+                            "[{}] PID {} ({}) — {} (freed {} B)",
+                            if o.killed { "OK" } else { "SKIP" },
+                            o.pid,
+                            o.exe_name,
+                            o.reason_en,
+                            o.reclaimed_rss_bytes
+                        );
+                    }
+                }
+            } else if cli.json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "Zombie MCP & Agent dry-run ({}ms) | L1 confirmed={} ({} B) | L2 review={} | L3 observe={}",
+                    snap.scan_duration_ms,
+                    snap.confirmed_count,
+                    snap.confirmed_reclaimable_rss_bytes,
+                    snap.review_count,
+                    snap.observe_count
+                );
+                if !snap.reclaimable_ports.is_empty() {
+                    println!("  Reclaimable ports: {:?}", snap.reclaimable_ports);
+                }
+                for it in snap.items.iter().take(25) {
+                    println!(
+                        "  [{:?}] PID {:<6} {:<16} {:>10} B  {} — {}",
+                        it.tier,
+                        it.pid,
+                        it.exe_name,
+                        it.tree_rss_bytes,
+                        it.mcp_server_name.as_deref().unwrap_or("-"),
+                        it.reason_en
+                    );
+                }
+                println!("Pass `--apply` after human confirmation to terminate verified L1 zombies only.");
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::AiStorage {
+            compact_vscdb,
+            temp_dir,
+        } => {
+            if let Some(db_path) = compact_vscdb {
+                validate_cli_vscdb_path(&db_path)?;
+                if let Some(ref td) = temp_dir
+                    && td.components().any(|c| matches!(c, Component::ParentDir))
+                {
+                    return Err(atlas_core::error::AtlasError::InvalidArgument(
+                        "refusing `..` traversal in --temp-dir".to_string(),
+                    ));
+                }
+                let outcome = ai_storage::compact_state_vscdb_safe(&db_path, temp_dir.as_deref())?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else {
+                    println!(
+                        "[{}] {} | {} B -> {} B (freed {} B) | integrity_ok={}",
+                        if outcome.ok { "OK" } else { "ERR" },
+                        outcome.db_path,
+                        outcome.before_bytes,
+                        outcome.after_bytes,
+                        outcome.freed_bytes,
+                        outcome.integrity_check_ok
+                    );
+                    println!("  {}", outcome.message_en);
+                }
+                return Ok(if outcome.ok { EXIT_OK } else { EXIT_ERROR });
+            }
+
+            let snap = ai_storage::scan_ai_storage(&ctrl_c_token());
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "AI Storage audit ({}ms) | total={} B | safe_reclaimable={} B | review={} B | vhdx={} B",
+                    snap.scan_duration_ms,
+                    snap.total_bytes,
+                    snap.safe_reclaimable_bytes,
+                    snap.review_reclaimable_bytes,
+                    snap.vhdx_total_bytes
+                );
+                for it in &snap.items {
+                    println!(
+                        "  [{:<8}] {:>12} B (reclaim {:>10} B)  {} — {}",
+                        it.tier, it.bytes, it.reclaimable_bytes, it.label_en, it.summary_en
+                    );
+                }
+                println!(
+                    "Pass `--compact-vscdb <path-to-state.vscdb> [--temp-dir <dir>]` after closing the IDE for lossless VACUUM INTO."
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        Commands::Receipt {
+            lang,
+            reclaimed_bytes,
+            zombies,
+            projects,
+            elapsed_ms,
+        } => {
+            let lang_low = lang.trim().to_ascii_lowercase();
+            let normalized_locale = if lang_low == "zh" || lang_low.starts_with("zh-") || lang_low.starts_with("zh_") {
+                "zh-CN"
+            } else if lang_low == "en" || lang_low.starts_with("en-") || lang_low.starts_with("en_") {
+                "en-US"
+            } else {
+                return Err(atlas_core::error::AtlasError::InvalidArgument(format!(
+                    "invalid --lang '{lang}': expected 'en' or 'zh'"
+                )));
+            };
+
+            let projects_count = match projects {
+                Some(n) => n,
+                None => AtlasReadOnly::open(cli.db)
+                    .ok()
+                    .and_then(|ro| ro.list_projects(&ProjectFilter::default()).ok())
+                    .map(|r| r.total)
+                    .unwrap_or(0),
+            };
+
+            let input = ReceiptInput {
+                locale: Some(normalized_locale.to_string()),
+                reclaimed_bytes,
+                zombies_killed: zombies,
+                zombie_ram_freed_bytes: 0,
+                projects_count,
+                top_categories: Vec::new(),
+                elapsed_ms,
+                entries_scanned: None,
+                app_version: None,
+            };
+            let rec = receipt::build_redacted_receipt(&input);
+            if let Err(leaks) = receipt::verify_receipt_privacy(&rec, &[]) {
+                return Err(atlas_core::error::AtlasError::Platform(format!(
+                    "receipt privacy guard blocked output: {}",
+                    leaks.join(", ")
+                )));
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            } else if normalized_locale == "zh-CN" {
+                println!("{}", rec.text_zh);
+            } else {
+                println!("{}", rec.text_en);
+            }
+            Ok(EXIT_OK)
+        }
     }
+}
+
+fn validate_cli_vscdb_path(path: &Path) -> atlas_core::error::Result<()> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(atlas_core::error::AtlasError::InvalidArgument(
+            "refusing `..` traversal in --compact-vscdb path".to_string(),
+        ));
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !fname.eq_ignore_ascii_case("state.vscdb") {
+        return Err(atlas_core::error::AtlasError::InvalidArgument(format!(
+            "--compact-vscdb strictly requires target filename `state.vscdb`, got `{fname}`"
+        )));
+    }
+    Ok(())
 }

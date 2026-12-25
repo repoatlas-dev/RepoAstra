@@ -336,6 +336,18 @@ fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Non-destructive check whether the matching IDE for a `state.vscdb` path is running or holds a lock.
+/// Strictly read-only: NEVER kills or signals any editor process.
+pub fn is_vscdb_editor_running(db_path: &Path) -> bool {
+    !running_ide_processes_matching(db_path).is_empty() || is_file_currently_locked(db_path)
+}
+
+/// Non-destructive check whether a `.vhdx` virtual disk currently has an exclusive host handle open
+/// (indicating an active VM/WSL instance). NEVER invokes `wsl.exe` or wakes stopped distros.
+pub fn is_vhdx_currently_locked(vhdx_path: &Path) -> bool {
+    is_file_currently_locked(vhdx_path)
+}
+
 // ============================================================================
 // 1. Ollama Semantic DAG Parser (Fail-Closed!)
 // ============================================================================

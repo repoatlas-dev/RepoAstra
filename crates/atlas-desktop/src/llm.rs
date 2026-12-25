@@ -131,21 +131,30 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
         Err(_) => return LlmSettings::default(),
     };
 
-    if settings.api_key.is_empty() {
-        return settings;
+    let mut needs_rewrite = false;
+    // Security invariant: `permanent_delete` MUST NEVER remain sticky across sessions!
+    if settings.permanent_delete {
+        settings.permanent_delete = false;
+        needs_rewrite = true;
     }
 
-    if dpapi::is_dpapi_protected(&settings.api_key) {
-        match dpapi_unprotect_api_key(&settings.api_key) {
-            Ok(plain) => settings.api_key = plain,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to decrypt DPAPI api_key from settings.json");
-                settings.api_key.clear();
+    if !settings.api_key.is_empty() {
+        if dpapi::is_dpapi_protected(&settings.api_key) {
+            match dpapi_unprotect_api_key(&settings.api_key) {
+                Ok(plain) => settings.api_key = plain,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to decrypt DPAPI api_key from settings.json");
+                    settings.api_key.clear();
+                }
             }
+        } else {
+            // Backward-compatible transparent migration: immediately re-encrypt legacy plaintext key on disk
+            // so zero plaintext API key remains in `settings.json`!
+            needs_rewrite = true;
         }
-    } else {
-        // Backward-compatible transparent migration: immediately re-encrypt legacy plaintext key on disk
-        // so zero plaintext API key remains in `settings.json`!
+    }
+
+    if needs_rewrite {
         let _ = save_settings(db_path, &settings);
     }
 
@@ -159,6 +168,8 @@ pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), Strin
     }
 
     let mut disk_settings = settings.clone();
+    // Hard safety invariant: NEVER persist sticky `permanent_delete = true` to `settings.json`!
+    disk_settings.permanent_delete = false;
     if !disk_settings.api_key.is_empty() && !dpapi::is_dpapi_protected(&disk_settings.api_key) {
         // Fail-closed: NEVER silently fall back to writing plaintext `api_key` to disk!
         disk_settings.api_key = dpapi_protect_api_key(&disk_settings.api_key)
@@ -1128,6 +1139,52 @@ mod tests {
         let disk_after = std::fs::read_to_string(&settings_file).unwrap();
         assert!(!disk_after.contains(legacy_secret));
         assert!(disk_after.contains("dpapi:v1:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_never_persists_permanent_delete_true_and_scrubs_legacy() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "repoastra-perm-del-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("atlas.sqlite");
+        let settings_file = settings_path_for_db(&db_path);
+
+        let cfg = LlmSettings {
+            permanent_delete: true,
+            ..LlmSettings::default()
+        };
+        save_settings(&db_path, &cfg).expect("save_settings");
+
+        let disk_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(disk_val["permanent_delete"], serde_json::json!(false));
+        assert!(!load_settings(&db_path).permanent_delete);
+
+        // Legacy file with permanent_delete=true must be forced false & scrubbed on load!
+        let legacy = serde_json::json!({
+            "provider": "openai_compat",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+            "model": "gpt-4.1-mini",
+            "compact_model": "",
+            "permanent_delete": true,
+            "minimize_to_tray": false,
+            "auto_discover_projects": true
+        });
+        std::fs::write(&settings_file, legacy.to_string()).unwrap();
+
+        assert!(!load_settings(&db_path).permanent_delete);
+        let scrubbed_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(scrubbed_val["permanent_delete"], serde_json::json!(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

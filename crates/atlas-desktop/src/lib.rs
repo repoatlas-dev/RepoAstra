@@ -250,6 +250,11 @@ pub fn run() {
             commands::run_optimize_task,
             commands::set_startup_item_enabled,
             commands::get_default_user_home,
+            commands::scan_zombie_processes,
+            commands::kill_zombie_processes,
+            commands::scan_ai_storage,
+            commands::compact_state_vscdb_safe,
+            commands::build_redacted_receipt,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RepoAstra desktop application");
