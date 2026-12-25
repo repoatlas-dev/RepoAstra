@@ -3,7 +3,7 @@ name: project-atlas
 description: Discover, audit, triage, clean, analyze disk space, monitor dev ports, manage installed apps/startup items, and safely export AI-touched and local Git projects using the headless `atlas` CLI (`--json`, dry-run by default).
 ---
 
-# Project Atlas CLI Workflow
+# RepoAstra CLI Workflow
 
 Use this skill whenever the user wants to:
 - Discover local projects across Antigravity (`agy`), Codex, Claude Code, VS Code / Cursor / Windsurf recent workspaces, and auto-discovered developer roots; inspect Git & 3-state branch health; triage projects; or run verified non-destructive exports.

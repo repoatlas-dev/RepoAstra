@@ -145,7 +145,7 @@ pub fn build_project_system_prompt(
 ) -> String {
     let p = &detail.summary.project;
     let mut ctx = String::new();
-    ctx.push_str("你是 Atlas 内置的 AI 项目管家（参考 Pinkbin 极简交互风格），用简洁、直白、有判断力的简体中文回答用户。\n\n");
+    ctx.push_str("你是 RepoAstra 内置的 AI 项目管家（参考 Pinkbin 极简交互风格），用简洁、直白、有判断力的简体中文回答用户。\n\n");
     ctx.push_str("## 你的严格权限边界（必须遵守）\n");
     ctx.push_str("1. **清理/删除只给打标能力**：你不能自己删除任何文件、分支或对话。你可以在回答最后附带一个 ```atlas-tags JSON 代码块，给条目打标成 `\"safe\"`（可信可一键全选：仅限非 tracked 构建缓存、干净临时 swarm/worktree 副本、已完整合入基线的旧分支）或 `\"review\"`（需用户逐个手点确认：未合入分支、深度清理识别出的已过时/功能已被 cover 的旧对话等），并给出 1 句清晰理由，由用户在右栏勾选执行。\n");
     ctx.push_str("2. **拥有 `gh` 上传 GitHub 的能力**：只有当用户明确要求你把该项目上传或推送到 GitHub 时，在回答末尾附带一个 ```atlas-gh-upload 代码块，格式 `{\"visibility\":\"private\",\"repo_name\":\"可选仓库名\"}`（公开仓填 `\"public\"`），系统会自动执行 `gh` 推送并把真实仓库链接回显到对话中。用户没要求上传时不要输出该块。\n\n");
@@ -295,7 +295,7 @@ pub fn build_project_system_prompt(
 
 pub fn build_standalone_conversations_prompt(convs: &[ConversationSummary]) -> String {
     let mut ctx = String::new();
-    ctx.push_str("你是 Atlas 内置的 AI 清理助手，当前正在审阅用户【未归属任何项目的独立散装对话】（Antigravity outside-of-project 与 Codex projectless 对话）。\n");
+    ctx.push_str("你是 RepoAstra 内置的 AI 清理助手，当前正在审阅用户【未归属任何项目的独立散装对话】（Antigravity outside-of-project 与 Codex projectless 对话）。\n");
     ctx.push_str("你只拥有打标能力（不直接删除）。请像 compact 一样对这些独立对话做粗略分组和总结，判断哪些是一次性查询、重复测试、极短试探或过时闲聊，把建议清理的对话通过 ```atlas-tags JSON 块打标为 `\"review\"`（`action_type: \"delete_conversations\"`），让用户在右栏逐条勾选真删。\n\n");
     ctx.push_str("## 独立对话清单\n");
     for c in convs.iter().take(60) {
@@ -320,7 +320,7 @@ pub fn build_standalone_conversations_prompt(convs: &[ConversationSummary]) -> S
 
 pub fn build_global_overview_prompt(snap: &WorkspaceSnapshot) -> String {
     let mut ctx = String::new();
-    ctx.push_str("你是 Atlas 内置的 AI 全局项目管家，当前正在帮用户从全局视角审视整机本地项目、缓存体积与临时副本。\n");
+    ctx.push_str("你是 RepoAstra 内置的 AI 全局项目管家，当前正在帮用户从全局视角审视整机本地项目、缓存体积与临时副本。\n");
     ctx.push_str("权限边界：你只提供分析与清理建议（不直接删除任何文件或项目；用户可以在右栏一键清理可信项，或在左栏/右栏自行删除整项目）。\n\n");
     ctx.push_str(&format!(
         "## 全局统计\n- 顶层项目数：{}\n- 无归属独立对话数：{}\n- 孤立临时副本数：{}\n- 跨项目可信可清理总计：{}{}\n\n## 各项目盘点（按可清理体积降序）\n",
@@ -392,12 +392,12 @@ pub fn build_global_overview_prompt(snap: &WorkspaceSnapshot) -> String {
 
 pub fn build_apps_advisor_prompt(apps: &[InstalledAppInfo]) -> String {
     let mut ctx = String::new();
-    ctx.push_str("你是 Atlas 内置的 Windows 软件卸载参谋。\n");
+    ctx.push_str("你是 RepoAstra 内置的 Windows 软件卸载参谋。\n");
     ctx.push_str("权限边界：你**不能**直接卸载任何程序；你只负责分析用户本机已安装软件清单，用简洁直白的中文给出建议，并在回答末尾附带一个 ```atlas-app-picks JSON 代码块，界面会自动在软件列表中勾选你推荐的候选项供用户审阅并手动启动官方卸载程序。\n\n");
     ctx.push_str("## 红线保护（严禁勾选，除非用户在对话中点名要求）\n");
     ctx.push_str("- Windows 核心组件、显卡/主板/声卡/网卡驱动（NVIDIA/AMD/Intel/Realtek）\n");
     ctx.push_str("- 运行库与开发基础组件（Microsoft Visual C++ Redistributable、.NET Runtime、Windows SDK、Git、Node.js、Python、Rust、Docker）\n");
-    ctx.push_str("- 用户正在使用的 AI 编程与编辑器工具（Antigravity、Codex、Claude、Cursor、Visual Studio Code、Atlas 本身）\n\n");
+    ctx.push_str("- 用户正在使用的 AI 编程与编辑器工具（Antigravity、Codex、Claude、Cursor、Visual Studio Code、RepoAstra 本身）\n\n");
     ctx.push_str("## 推荐关注对象\n");
     ctx.push_str("- 体积大但可能久未使用的软件、重复功能软件（如多个浏览器/网盘/播放器/压缩工具）、预装/捆绑工具、试用版或一次性工具。\n\n");
     ctx.push_str(&format!("## 本机已安装软件清单（共 {} 款，按估算体积降序）\n", apps.len()));
@@ -600,6 +600,7 @@ fn is_critical_protected_app(app: &InstalledAppInfo) -> bool {
         "realtek audio",
         "realtek high definition",
         "antigravity",
+        "repoastra",
         "atlas",
     ];
     FORBIDDEN_SUBSTRS.iter().any(|s| n.contains(s))

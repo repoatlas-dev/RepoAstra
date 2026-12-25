@@ -396,7 +396,7 @@ export function ChatPane({
               data-tauri-drag-region
               className="text-[15px] font-semibold tracking-tight"
             >
-              Atlas
+              RepoAstra
             </h1>
           )}
         </div>

@@ -22,7 +22,7 @@ const EXIT_CAS_CONFLICT: i32 = 3;
 #[command(
     name = "atlas",
     version,
-    about = "Atlas AI project tree discovery, diagnostics, and non-destructive export CLI"
+    about = "RepoAstra AI project tree discovery, diagnostics, and non-destructive export CLI"
 )]
 struct Cli {
     /// Override SQLite database path (defaults to %LOCALAPPDATA%\Atlas\atlas.sqlite).

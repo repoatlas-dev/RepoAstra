@@ -872,7 +872,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                       color: "var(--muted)",
                     }}
                   >
-                    该路径处于红线保护区，禁止在 Atlas 中删除。
+                    该路径处于红线保护区，禁止在 RepoAstra 中删除。
                   </div>
                 ) : confirming ? (
                   <div className="space-y-2 pt-1">

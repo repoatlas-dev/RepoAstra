@@ -1211,7 +1211,7 @@ pub async fn chat_agent_turn(
         (build_apps_advisor_prompt(apps), None)
     } else if let Some(maint_ctx) = maintenance_context {
         let prompt = format!(
-            "你是 Atlas 本机系统与开发环境清理顾问（Windows 专家）。\n\
+            "你是 RepoAstra 本机系统与开发环境清理顾问（Windows 专家）。\n\
             用户正在审查本机磁盘缓存、AI 工具残留、残余安装包、大目录、开机自启项或已安装应用。\n\
             请基于下列上下文用简洁、直白的中文给出专业判断：\n\
             1. 这个目录/文件/程序具体是什么用途？\n\

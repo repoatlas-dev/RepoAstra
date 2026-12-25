@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/atlas-mark.svg" alt="Atlas" width="68" height="68" />
+<img src="docs/assets/atlas-mark.svg" alt="RepoAstra" width="68" height="68" />
 
-# Atlas
+# RepoAstra
 
 **The AI-Native Windows Project Workbench & High-Speed Developer Disk Cleaner**
 
@@ -14,8 +14,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/releases/latest"><img src="https://img.shields.io/badge/Download-v0.1.0%20Windows%20x64-c26d0a?style=flat-square" alt="Download v0.1.0" /></a>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/repoatlas-dev/RepoAtlas/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="https://github.com/repoastra/RepoAstra/releases/latest"><img src="https://img.shields.io/badge/Download-v0.1.0%20Windows%20x64-c26d0a?style=flat-square" alt="Download v0.1.0" /></a>
+  <a href="https://github.com/repoastra/RepoAstra/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/repoastra/RepoAstra/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010-1c1917?style=flat-square" alt="Windows" />
   <img src="https://img.shields.io/badge/Core-Rust%202024%20%2B%20Win32%20NT-1c1917?style=flat-square" alt="Rust + Win32 NT" />
   <img src="https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%2019-1c1917?style=flat-square" alt="Tauri v2" />
@@ -24,24 +24,24 @@
 </p>
 
 <p>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/releases/latest"><strong>Download Portable Release (.exe / .zip)</strong></a> ·
+  <a href="https://github.com/repoastra/RepoAstra/releases/latest"><strong>Download Portable Release (.exe / .zip)</strong></a> ·
   <a href="#build-from-source">Build From Source</a> ·
   <a href="#headless-cli--ai-agent-skill">CLI &amp; Agent Skill</a>
 </p>
 
 <br />
 
-<img src="docs/assets/preview-workspace-dark.png" alt="Atlas AI Project Workbench" width="100%" />
+<img src="docs/assets/preview-workspace-dark.png" alt="RepoAstra AI Project Workbench" width="100%" />
 
 </div>
 
 ---
 
-## Why Atlas?
+## Why RepoAstra?
 
 Modern AI-assisted development leaves gigabytes of scattered build artifacts (`target/`, `node_modules/`, `.venv/`), orphaned agent worktrees/clones, stale LLM debug logs, global package caches, and zombie local dev servers across your Windows machine.
 
-Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mole) and crafted in a **sharp-cornered, frameless Quiet Optical Restraint** desktop aesthetic, **Atlas** brings your **AI Project Workbench**, **Mole-class Windows System Cleaner**, **SpaceSniffer-style Treemap**, **AI-Assisted Uninstaller**, and **Headless Agent CLI** into one ultra-fast native binary.
+Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mole) and crafted in a **sharp-cornered, frameless Quiet Optical Restraint** desktop aesthetic, **RepoAstra** brings your **AI Project Workbench**, **Mole-class Windows System Cleaner**, **SpaceSniffer-style Treemap**, **AI-Assisted Uninstaller**, and **Headless Agent CLI** into one ultra-fast native binary.
 
 ---
 
@@ -58,7 +58,7 @@ Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mol
 - **Ask AI Before Deleting**: Collapsible right-pane advisor explains what any directory or installer is and whether it is safe to remove.
 
 <p align="center">
-  <img src="docs/assets/preview-deep-clean-dark.png" alt="Atlas Deep Clean" width="100%" />
+  <img src="docs/assets/preview-deep-clean-dark.png" alt="RepoAstra Deep Clean" width="100%" />
 </p>
 
 ### 3. Space Analyzer — Squarified Treemap + 0ms Drill-Down + Optional `$MFT` Turbo
@@ -68,7 +68,7 @@ Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mol
 - **Opt-In NTFS `$MFT` Turbo**: Click `C: MFT Turbo` on any NTFS folder to launch a single one-shot UAC helper that reads `$MFT` sequentially (~1s for an entire drive) while keeping `atlas-desktop.exe` 100% non-elevated.
 
 <p align="center">
-  <img src="docs/assets/preview-treemap-dark.png" alt="Atlas Space Analyzer Treemap" width="100%" />
+  <img src="docs/assets/preview-treemap-dark.png" alt="RepoAstra Space Analyzer Treemap" width="100%" />
 </p>
 
 ### 4. Smart App Uninstaller — AI Auto-Check Sidebar & Leftover Scanner
@@ -77,7 +77,7 @@ Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mol
 - **Safe Official Uninstaller + Leftover Sweep**: Launches the app's official uninstaller and scans `%APPDATA%`, `%LOCALAPPDATA%`, `ProgramData`, Start Menu, and install directories for leftover files.
 
 <p align="center">
-  <img src="docs/assets/preview-apps-ai-dark.png" alt="Atlas AI App Uninstaller" width="100%" />
+  <img src="docs/assets/preview-apps-ai-dark.png" alt="RepoAstra AI App Uninstaller" width="100%" />
 </p>
 
 ### 5. Live System Vitals, Dev Port Killer & Safe Optimizer (Dark + Light Themes)
@@ -85,7 +85,7 @@ Inspired by the developer-first philosophy of [Mole](https://github.com/tw93/Mol
 - **Safe Reversible Optimizer**: Flush DNS, rebuild Explorer icon/thumbnail cache, empty Recycle Bin, clean broken `.lnk` shortcuts (COM `IShellLinkW`), and toggle Windows Task Manager `StartupApproved` startup entries — never touches Windows Defender or dangerous registry tweaks.
 
 <p align="center">
-  <img src="docs/assets/preview-status-light.png" alt="Atlas Live Status Light Mode" width="100%" />
+  <img src="docs/assets/preview-status-light.png" alt="RepoAstra Live Status Light Mode" width="100%" />
 </p>
 
 ---
@@ -106,14 +106,14 @@ Measured on a real Windows 11 developer workstation (16 threads, NVMe SSD, zero 
 
 ## Hardcoded Safety Red-Lines
 
-Atlas is engineered to be **impossible to brick your machine or wipe your secrets with**:
+RepoAstra is engineered to be **impossible to brick your machine or wipe your secrets with**:
 
 - **Zero UAC by default**: Main desktop binary always runs non-elevated.
 - **Recycle Bin by default**: All deletions route through single-session Windows `IFileOperation` Recycle Bin unless you explicitly opt into permanent deletion.
 - **Hardcoded immutable red-lines** (enforced in Rust core across GUI, CLI, and AI):
   - Credentials: `~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `.npmrc`, `.pypirc`, `.git-credentials`, `id_rsa`, `id_ed25519`
   - AI Core Configs & Memories: `.claude/settings.json`, `CLAUDE.md`, `projects/*/memory`, `.codex/config.toml`, `auth.json`, `.gemini/config`, `antigravity/knowledge`, `skills`, `rules`, `AGENTS.md`, `SKILL.md`
-  - System & Container Roots: Drive roots, `C:\Windows`, `Program Files`, `%USERPROFILE%`, `AppData`, `Documents`, `Desktop`, `Downloads`, `NTUSER.DAT`, and the running `atlas-desktop.exe` directory
+  - System & Container Roots: Drive roots, `C:\Windows`, `Program Files`, `%USERPROFILE%`, `AppData`, `Documents`, `Desktop`, `Downloads`, `NTUSER.DAT`, and the running executable directory
 - **User Whitelist**: One-click whitelist from any row or Settings; always re-evaluated live even on cached snapshots.
 - **Cloud & WSL Safe**: Never hydrates OneDrive/iCloud online-only placeholders and never wakes stopped WSL distros.
 
@@ -121,7 +121,7 @@ Atlas is engineered to be **impossible to brick your machine or wipe your secret
 
 ## Headless CLI & AI Agent Skill
 
-Every core workflow is available via the single-binary `atlas` CLI — **strictly dry-run by default** with machine-readable `--json` output and a ready-to-use Agent Skill in [`skills/project-atlas/SKILL.md`](skills/project-atlas/SKILL.md):
+Every core workflow is available via the single-binary `atlas` CLI shipped with RepoAstra — **strictly dry-run by default** with machine-readable `--json` output and a ready-to-use Agent Skill in [`skills/project-atlas/SKILL.md`](skills/project-atlas/SKILL.md):
 
 ```powershell
 # Auto-discover projects across AI tools, IDEs, and dev directories
@@ -154,7 +154,7 @@ atlas whitelist add "C:\Projects\Important" --label "Keep"
 ## Architecture & Build From Source
 
 ```text
-RepoAtlas/
+RepoAstra/
 ├── crates/
 │   ├── atlas-core/      # Win32 NT walker, pure-Rust Git/MFT parsers, SQLite state, maintenance engines
 │   ├── atlas-desktop/   # Tauri v2 frameless desktop host, LLM streaming & safety gates, tray HUD
@@ -173,7 +173,7 @@ RepoAtlas/
 ### Build & Run
 ```powershell
 # 1. Install and build the frontend UI
-pnpm --dir apps/desktop-ui install
+pnpm install
 pnpm --dir apps/desktop-ui run build
 
 # 2. Run all 66 unit & integration safety-gate tests
@@ -191,10 +191,10 @@ Release binaries will be emitted to:
 
 ## Acknowledgments & Inspirations
 
-Atlas stands on the shoulders of outstanding open-source & Windows utility pioneers:
+RepoAstra stands on the shoulders of outstanding open-source & Windows utility pioneers:
 
-- **[Mole](https://github.com/tw93/Mole)** by [@tw93](https://github.com/tw93) — The primary inspiration behind Atlas's developer-first Deep Clean, AI Tools Care, Smart App Uninstaller, Safe System Optimizer, Live Status HUD, and dry-run CLI philosophy. Huge respect to Mole for setting the gold standard on macOS; Atlas aims to bring that same restraint and speed natively to Windows.
-- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** — Classic Windows disk-analysis benchmarks that inspired Atlas's proportional Squarified Treemap visualization and opt-in NTFS `$MFT` turbo scanning.
+- **[Mole](https://github.com/tw93/Mole)** by [@tw93](https://github.com/tw93) — The primary inspiration behind RepoAstra's developer-first Deep Clean, AI Tools Care, Smart App Uninstaller, Safe System Optimizer, Live Status HUD, and dry-run CLI philosophy. Huge respect to Mole for setting the gold standard on macOS; RepoAstra aims to bring that same restraint and speed natively to Windows.
+- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** — Classic Windows disk-analysis benchmarks that inspired RepoAstra's proportional Squarified Treemap visualization and opt-in NTFS `$MFT` turbo scanning.
 - **[Tauri](https://github.com/tauri-apps/tauri)**, **[Rust](https://www.rust-lang.org/)**, and **[windows-rs](https://github.com/microsoft/windows-rs)** — For making a native, low-overhead, zero-UAC Windows desktop workbench with direct Win32 NT performance possible.
 
 ---

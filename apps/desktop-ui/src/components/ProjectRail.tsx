@@ -260,7 +260,7 @@ export const ProjectRail = forwardRef<HTMLElement, ProjectRailProps>(
               data-tauri-drag-region
               className="text-[13.5px] font-semibold tracking-tight"
             >
-              Atlas
+              RepoAstra
             </span>
           </div>
 

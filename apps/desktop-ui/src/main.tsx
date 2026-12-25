@@ -14,7 +14,7 @@ class RootErrorBoundary extends Component<
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Atlas UI uncaught error:", error, info.componentStack);
+    console.error("RepoAstra UI uncaught error:", error, info.componentStack);
   }
 
   render() {
@@ -32,7 +32,7 @@ class RootErrorBoundary extends Component<
           }}
         >
           <h1 style={{ fontSize: 16, fontWeight: 600 }}>
-            Atlas encountered a UI error
+            RepoAstra encountered a UI error
           </h1>
           <pre
             style={{
@@ -60,7 +60,7 @@ class RootErrorBoundary extends Component<
               cursor: "pointer",
             }}
           >
-            Reload Atlas
+            Reload RepoAstra
           </button>
         </div>
       );

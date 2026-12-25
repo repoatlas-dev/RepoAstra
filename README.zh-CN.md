@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/atlas-mark.svg" alt="Atlas" width="68" height="68" />
+<img src="docs/assets/atlas-mark.svg" alt="RepoAstra" width="68" height="68" />
 
-# Atlas
+# RepoAstra
 
 **面向 Windows 开发者的 AI 原生项目工作台 & Mole 级高速磁盘清理工具**
 
@@ -14,8 +14,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/releases/latest"><img src="https://img.shields.io/badge/下载-v0.1.0%20Windows%20x64-c26d0a?style=flat-square" alt="下载 v0.1.0" /></a>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/repoatlas-dev/RepoAtlas/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
+  <a href="https://github.com/repoastra/RepoAstra/releases/latest"><img src="https://img.shields.io/badge/下载-v0.1.0%20Windows%20x64-c26d0a?style=flat-square" alt="下载 v0.1.0" /></a>
+  <a href="https://github.com/repoastra/RepoAstra/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/repoastra/RepoAstra/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
   <img src="https://img.shields.io/badge/系统-Windows%2011%20%2F%2010-1c1917?style=flat-square" alt="Windows" />
   <img src="https://img.shields.io/badge/内核-Rust%202024%20%2B%20Win32%20NT-1c1917?style=flat-square" alt="Rust + Win32 NT" />
   <img src="https://img.shields.io/badge/界面-Tauri%20v2%20%2B%20React%2019-1c1917?style=flat-square" alt="Tauri v2" />
@@ -24,24 +24,24 @@
 </p>
 
 <p>
-  <a href="https://github.com/repoatlas-dev/RepoAtlas/releases/latest"><strong>下载绿色免安装包 (.exe / .zip)</strong></a> ·
+  <a href="https://github.com/repoastra/RepoAstra/releases/latest"><strong>下载绿色免安装包 (.exe / .zip)</strong></a> ·
   <a href="#从源码构建">从源码构建</a> ·
   <a href="#命令行-cliatlas与-ai-agent-skill">CLI 与 Agent Skill</a>
 </p>
 
 <br />
 
-<img src="docs/assets/preview-workspace-dark.png" alt="Atlas AI 项目工作台" width="100%" />
+<img src="docs/assets/preview-workspace-dark.png" alt="RepoAstra AI 项目工作台" width="100%" />
 
 </div>
 
 ---
 
-## 为什么做 Atlas？
+## 为什么做 RepoAstra？
 
 日常使用 **Antigravity、Claude Code、Codex、Cursor、VS Code** 写代码，很快会在 Windows 硬盘上堆出几十 GB 的 `target/`、`node_modules/`、孤立 Agent 临时副本、过时调试日志、全局包缓存，以及各种占着 `:3000` / `:5173` / `:8080` 不放的僵尸开发进程。
 
-受 macOS 神器 [Mole](https://github.com/tw93/Mole) 启发，**Atlas** 采用克制的**直角无边框三栏工作台**设计，把 **AI 项目管家**、**深度清理**、**比例空间块图**、**AI 辅助软件卸载**、**系统优化与实时状态监控**，以及 **无头 CLI + Agent Skill** 收束进同一个极速原生应用里。
+受 macOS 神器 [Mole](https://github.com/tw93/Mole) 启发，**RepoAstra** 采用克制的**直角无边框三栏工作台**设计，把 **AI 项目管家**、**深度清理**、**比例空间块图**、**AI 辅助软件卸载**、**系统优化与实时状态监控**，以及 **无头 CLI + Agent Skill** 收束进同一个极速原生应用里。
 
 ---
 
@@ -62,7 +62,7 @@
 - **右栏随问 AI**：拿不准某项缓存或文件能不能删？点行内 `?` 直接让 AI 结合路径与体积给出明确结论。
 
 <p align="center">
-  <img src="docs/assets/preview-deep-clean-dark.png" alt="Atlas 深度清理" width="100%" />
+  <img src="docs/assets/preview-deep-clean-dark.png" alt="RepoAstra 深度清理" width="100%" />
 </p>
 
 ### 3. 空间分析 —— Squarified Treemap 块图 + 0ms 秒钻取 + 可选 `$MFT` 极速全盘
@@ -72,7 +72,7 @@
 - **按需 NTFS `$MFT` 极速扫描**：任意 NTFS 路径下点击顶部 `C: 盘 MFT 极速`，按需弹一次 UAC 启动独立一次性辅助进程直读 `$MFT` 秒扫全盘，主程序始终保持 100% 非提权。
 
 <p align="center">
-  <img src="docs/assets/preview-treemap-dark.png" alt="Atlas 空间分析 Treemap 块图" width="100%" />
+  <img src="docs/assets/preview-treemap-dark.png" alt="RepoAstra 空间分析 Treemap 块图" width="100%" />
 </p>
 
 ### 4. 应用卸载 —— 侧边栏 AI 自动勾选 + 残留扫净
@@ -81,7 +81,7 @@
 - **官方卸载器 + 隐藏残留扫净**：由你亲自点击启动官方卸载程序，再一键扫描 `%APPDATA%`、`%LOCALAPPDATA%`、`ProgramData`、开始菜单与安装目录残留。
 
 <p align="center">
-  <img src="docs/assets/preview-apps-ai-dark.png" alt="Atlas 应用卸载与 AI 自动勾选" width="100%" />
+  <img src="docs/assets/preview-apps-ai-dark.png" alt="RepoAstra 应用卸载与 AI 自动勾选" width="100%" />
 </p>
 
 ### 5. 实时状态、开发端口一键释放 & 安全系统优化（深/浅双主题）
@@ -89,7 +89,7 @@
 - **仅保留安全可逆优化**：刷新 DNS、重建图标与缩略图缓存、清空回收站、清理失效 `.lnk` 死链，以及与 Windows 任务管理器 `StartupApproved` 完全同步的开机自启开关——**绝不触碰 Defender 与危险注册表清理**。
 
 <p align="center">
-  <img src="docs/assets/preview-status-light.png" alt="Atlas 浅色模式实时状态与端口释放" width="100%" />
+  <img src="docs/assets/preview-status-light.png" alt="RepoAstra 浅色模式实时状态与端口释放" width="100%" />
 </p>
 
 ---
@@ -114,7 +114,7 @@
 - **Rust 内核级硬编码红线**（桌面端、CLI、AI 全部强制生效，不可绕过）：
   - 密钥与凭据：`~/.ssh`、`~/.aws`、`~/.kube`、`~/.gnupg`、`.npmrc`、`.pypirc`、`.git-credentials`、`id_rsa`、`id_ed25519`
   - AI 核心配置与记忆：`.claude/settings.json`、`CLAUDE.md`、`projects/*/memory`、`.codex/config.toml`、`auth.json`、`.gemini/config`、`antigravity/knowledge`、`skills`、`rules`、`AGENTS.md`、`SKILL.md`
-  - 系统与用户顶层容器目录：盘符根、`C:\Windows`、`Program Files`、`%USERPROFILE%`、`AppData`、`Documents`、`Desktop`、`Downloads`、`NTUSER.DAT` 及当前运行的 `atlas-desktop.exe` 目录
+  - 系统与用户顶层容器目录：盘符根、`C:\Windows`、`Program Files`、`%USERPROFILE%`、`AppData`、`Documents`、`Desktop`、`Downloads`、`NTUSER.DAT` 及当前运行程序所在目录
 - **自定义白名单**：任意清理项或目录一键加白名单，即使读取缓存快照也实时重算保护状态。
 - **不触发云盘回源、不唤醒 WSL**：全面绕过 OneDrive/iCloud 在线占位符与休眠 WSL 发行版。
 
@@ -122,7 +122,7 @@
 
 ## 命令行 CLI（`atlas`）与 AI Agent Skill
 
-除桌面端外，内置同名无头 CLI（默认严格 `--dry-run`，支持 `--json` 给 AI Agent 直接调用），仓库内附开箱即用的 [`skills/project-atlas/SKILL.md`](skills/project-atlas/SKILL.md)：
+除桌面端外，RepoAstra 随包内置无头 CLI `atlas.exe`（默认严格 `--dry-run`，支持 `--json` 给 AI Agent 直接调用），仓库内附开箱即用的 [`skills/project-atlas/SKILL.md`](skills/project-atlas/SKILL.md)：
 
 ```powershell
 # 自动发现本机全部项目（AI 工具 + IDE 近期工作区 + 常见代码目录）
@@ -162,7 +162,7 @@ atlas whitelist add "C:\Projects\Important" --label "核心项目"
 ### 编译与测试
 ```powershell
 # 1. 安装依赖并构建前端
-pnpm --dir apps/desktop-ui install
+pnpm install
 pnpm --dir apps/desktop-ui run build
 
 # 2. 运行全部 66 项单元与安全门禁集成测试
@@ -180,10 +180,10 @@ cargo build --release -p atlas-desktop -p atlas-cli
 
 ## 致敬与灵感来源
 
-Atlas 的设计与实现受益于以下极具标杆意义的开源项目与经典工具，谨此致敬：
+RepoAstra 的设计与实现受益于以下极具标杆意义的开源项目与经典工具，谨此致敬：
 
-- **[Mole](https://github.com/tw93/Mole)**（by [@tw93](https://github.com/tw93)）—— Atlas 在深度清理、AI 工具护理、软件卸载、安全系统优化、实时状态与 dry-run CLI 理念上的核心灵感来源。致敬 Mole 在 macOS 上为开发者清理工具树立的克制与高效标杆，Atlas 希望把这份体验原生带到 Windows。
-- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** —— Windows 磁盘空间分析领域的经典标杆，直接启发了 Atlas 的 Squarified Treemap 比例空间块图交互与按需 NTFS `$MFT` 极速扫描方案。
+- **[Mole](https://github.com/tw93/Mole)**（by [@tw93](https://github.com/tw93)）—— RepoAstra 在深度清理、AI 工具护理、软件卸载、安全系统优化、实时状态与 dry-run CLI 理念上的核心灵感来源。致敬 Mole 在 macOS 上为开发者清理工具树立的克制与高效标杆，RepoAstra 希望把这份体验原生带到 Windows。
+- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** —— Windows 磁盘空间分析领域的经典标杆，直接启发了 RepoAstra 的 Squarified Treemap 比例空间块图交互与按需 NTFS `$MFT` 极速扫描方案。
 - **[Tauri](https://github.com/tauri-apps/tauri)** / **[Rust](https://www.rust-lang.org/)** / **[windows-rs](https://github.com/microsoft/windows-rs)** —— 感谢优秀的底层开源生态，让单文件轻量桌面端与直接调用 Win32 NT 原生 API 的高速内核成为可能。
 
 ---

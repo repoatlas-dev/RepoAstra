@@ -83,12 +83,12 @@ pub fn run() {
 
             // Optional System Tray HUD (Q7: strictly honors `settings.minimize_to_tray`, default false!)
             if let (Ok(show_i), Ok(quit_i)) = (
-                MenuItem::with_id(app, "tray_show", "显示 Atlas", true, None::<&str>),
-                MenuItem::with_id(app, "tray_quit", "彻底退出 Atlas", true, None::<&str>),
+                MenuItem::with_id(app, "tray_show", "显示 RepoAstra", true, None::<&str>),
+                MenuItem::with_id(app, "tray_quit", "彻底退出 RepoAstra", true, None::<&str>),
             ) {
                 if let Ok(menu) = Menu::with_items(app, &[&show_i, &quit_i]) {
                     let mut tb = TrayIconBuilder::new()
-                        .tooltip("Atlas · 本地项目与系统清理工作台")
+                        .tooltip("RepoAstra · 本地项目与系统清理工作台")
                         .menu(&menu)
                         .show_menu_on_left_click(false)
                         .on_menu_event(|app_h, ev| match ev.id.as_ref() {
@@ -252,5 +252,5 @@ pub fn run() {
             commands::get_default_user_home,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Atlas desktop application");
+        .expect("error while running RepoAstra desktop application");
 }

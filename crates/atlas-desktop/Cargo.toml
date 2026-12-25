@@ -3,7 +3,7 @@ name = "atlas-desktop"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
-description = "Atlas v0.1.0 native Windows Tauri 2 desktop workbench"
+description = "RepoAstra v0.1.0 native Windows Tauri 2 desktop workbench"
 
 [lib]
 name = "atlas_desktop_lib"

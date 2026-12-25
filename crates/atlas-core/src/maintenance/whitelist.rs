@@ -202,22 +202,22 @@ mod tests {
     #[test]
     fn whitelist_matches_exact_and_descendants() {
         let entries = vec![WhitelistEntry {
-            path_key: norm_cache_path_key(r"C:\Users\Dev\Documents\RepoAtlas"),
-            display_path: r"C:\Users\Dev\Documents\RepoAtlas".to_string(),
-            label: "RepoAtlas".to_string(),
+            path_key: norm_cache_path_key(r"C:\Users\Dev\Documents\RepoAstra"),
+            display_path: r"C:\Users\Dev\Documents\RepoAstra".to_string(),
+            label: "RepoAstra".to_string(),
             added_s: 1,
         }];
         assert!(is_whitelisted_in_slice(
             &entries,
-            r"C:\Users\Dev\Documents\RepoAtlas"
+            r"C:\Users\Dev\Documents\RepoAstra"
         ));
         assert!(is_whitelisted_in_slice(
             &entries,
-            r"C:\Users\Dev\Documents\RepoAtlas\target"
+            r"C:\Users\Dev\Documents\RepoAstra\target"
         ));
         assert!(!is_whitelisted_in_slice(
             &entries,
-            r"C:\Users\Dev\Documents\RepoAtlas2"
+            r"C:\Users\Dev\Documents\RepoAstra2"
         ));
     }
 }
