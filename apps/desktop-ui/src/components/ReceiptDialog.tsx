@@ -52,15 +52,17 @@ function drawReceiptCanvas(
   const bg = isDark ? "#141312" : "#F7F6F3";
   const surface = isDark ? "#1A1917" : "#FFFFFF";
   const ink = isDark ? "#ECE8E0" : "#1C1917";
-  const muted = isDark ? "#9C958C" : "#68615A";
+  const muted = isDark ? "#B5AEA4" : "#524B45";
   const accent = isDark ? "#E6A245" : "#C26D0A";
   const safe = isDark ? "#7CD6A2" : "#146C42";
-  const hairline = isDark ? "rgba(255,248,238,0.12)" : "rgba(28,25,23,0.12)";
-  const track = isDark ? "rgba(255,248,238,0.08)" : "rgba(28,25,23,0.08)";
+  const hairline = isDark ? "rgba(255,248,238,0.14)" : "rgba(28,25,23,0.14)";
+  const track = isDark ? "rgba(255,248,238,0.10)" : "rgba(28,25,23,0.09)";
 
   const sans =
     '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
-  const mono = '"Cascadia Code", "JetBrains Mono", Consolas, monospace';
+  const mono =
+    '"Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace';
+  const labelFont = zh ? sans : mono;
 
   // Background (sharp 0px)
   ctx.fillStyle = bg;
@@ -99,21 +101,25 @@ function drawReceiptCanvas(
   ctx.stroke();
 
   ctx.fillStyle = ink;
-  ctx.font = `600 20px ${sans}`;
+  ctx.font = `700 21px ${sans}`;
   ctx.fillText("RepoAstra", hx + 40, hy + 21);
 
   ctx.fillStyle = muted;
-  ctx.font = `500 14px ${mono}`;
+  ctx.font = `600 15px ${labelFont}`;
   ctx.fillText(
-    zh
-      ? "WINDOWS AI 开发者工作台 · 脱敏战绩卡"
-      : "WINDOWS AI WORKBENCH · REDACTED RECEIPT",
-    hx + 158,
+    fitCanvasText(
+      ctx,
+      zh
+        ? "WINDOWS AI 开发者工作台 · 脱敏战绩卡"
+        : "WINDOWS AI WORKBENCH · REDACTED RECEIPT",
+      W - 76 - (hx + 164) - 210,
+    ),
+    hx + 164,
     hy + 20,
   );
 
   ctx.fillStyle = accent;
-  ctx.font = `600 13px ${mono}`;
+  ctx.font = `700 14.5px ${mono}`;
   ctx.textAlign = "right";
   const versionBadge = (receipt.app_version || "v0.2.0").trim();
   ctx.fillText(`${versionBadge} · ZERO UAC`, W - 76, hy + 20);
@@ -125,29 +131,34 @@ function drawReceiptCanvas(
 
   // Hero Metric Block
   ctx.fillStyle = muted;
-  ctx.font = `500 14px ${sans}`;
+  ctx.font = `600 16px ${sans}`;
   ctx.fillText(
     zh ? "本次安全释放空间" : "SAFELY RECLAIMED SPACE",
     76,
-    172,
+    170,
   );
 
   ctx.fillStyle = safe;
   ctx.font = `700 66px ${mono}`;
-  ctx.fillText(formatBytes(receipt.reclaimed_bytes), 76, 246);
-
-  ctx.fillStyle = muted;
-  ctx.font = `400 14px ${sans}`;
-  ctx.fillText(
-    zh
-      ? "默认移入回收站 · 0 密钥触碰 · 0 真实路径泄露"
-      : "Recycle Bin default · 0 credentials touched · 0 private paths leaked",
-    76,
-    278,
-  );
+  ctx.fillText(formatBytes(receipt.reclaimed_bytes), 76, 244);
 
   // Right-side 3 Stat Tiles (flat hairline grid)
   const statX = 680;
+
+  ctx.fillStyle = muted;
+  ctx.font = `500 15px ${sans}`;
+  ctx.fillText(
+    fitCanvasText(
+      ctx,
+      zh
+        ? "默认移入回收站 · 0 密钥触碰 · 0 真实路径泄露"
+        : "Recycle Bin default · 0 credentials touched · 0 private paths leaked",
+      statX - 96,
+    ),
+    76,
+    279,
+  );
+
   const stats = [
     {
       label: zh ? "清理僵尸 MCP" : "ZOMBIE MCPS CLEARED",
@@ -167,14 +178,14 @@ function drawReceiptCanvas(
   ];
 
   stats.forEach((st, idx) => {
-    const sy = 154 + idx * 46;
+    const sy = 152 + idx * 48;
     ctx.fillStyle = hairline;
-    ctx.fillRect(statX, sy + 36, W - 76 - statX, 1);
+    ctx.fillRect(statX, sy + 38, W - 76 - statX, 1);
     ctx.fillStyle = muted;
-    ctx.font = `500 13.5px ${mono}`;
-    ctx.fillText(st.label, statX, sy + 22);
+    ctx.font = `600 15.5px ${labelFont}`;
+    ctx.fillText(st.label, statX, sy + 23);
     ctx.fillStyle = st.color;
-    ctx.font = `700 23px ${mono}`;
+    ctx.font = `700 24px ${mono}`;
     ctx.textAlign = "right";
     ctx.fillText(st.val, W - 76, sy + 24);
     ctx.textAlign = "left";
@@ -186,7 +197,7 @@ function drawReceiptCanvas(
 
   // Top 3 Redacted Categories with 0px horizontal bars
   ctx.fillStyle = muted;
-  ctx.font = `600 13px ${mono}`;
+  ctx.font = `600 15px ${labelFont}`;
   ctx.fillText(
     zh ? "空间吞噬 TOP 类别（已脱敏）" : "TOP RECLAIMED CATEGORIES (REDACTED)",
     76,
@@ -200,7 +211,7 @@ function drawReceiptCanvas(
 
   if (cats.length === 0) {
     ctx.fillStyle = muted;
-    ctx.font = `400 15px ${sans}`;
+    ctx.font = `500 16px ${sans}`;
     ctx.fillText(
       zh ? "本次会话尚无已执行分类明细" : "No category breakdown recorded in this session yet",
       76,
@@ -220,11 +231,11 @@ function drawReceiptCanvas(
         : cat.label_en || cat.category;
 
       ctx.fillStyle = ink;
-      ctx.font = `500 15px ${sans}`;
+      ctx.font = `600 16.5px ${sans}`;
       ctx.fillText(fitCanvasText(ctx, labelText, barW - 180), 76, cy + 16);
 
       ctx.fillStyle = accent;
-      ctx.font = `600 15px ${mono}`;
+      ctx.font = `700 16.5px ${mono}`;
       ctx.textAlign = "right";
       ctx.fillText(formatBytes(safeBytes), W - 76, cy + 16);
       ctx.textAlign = "left";
@@ -245,18 +256,18 @@ function drawReceiptCanvas(
   ctx.fillRect(76, H - 96, W - 152, 1);
 
   ctx.fillStyle = ink;
-  ctx.font = `500 14px ${mono}`;
-  ctx.fillText("github.com/repoastra/RepoAstra", 76, H - 62);
+  ctx.font = `600 15px ${mono}`;
+  ctx.fillText("github.com/repoastra/RepoAstra", 76, H - 60);
 
   ctx.fillStyle = muted;
-  ctx.font = `400 13px ${mono}`;
+  ctx.font = `600 14.5px ${labelFont}`;
   ctx.textAlign = "right";
   ctx.fillText(
     zh
       ? "纯本地生成 · Rust + Win32 NT 原生引擎"
       : "100% LOCAL · RUST + WIN32 NT ENGINE",
     W - 76,
-    H - 62,
+    H - 60,
   );
   ctx.textAlign = "left";
 
