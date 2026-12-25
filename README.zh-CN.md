@@ -51,7 +51,7 @@ scoop install repoastra
 winget install RepoAstra.RepoAstra
 ```
 
-- **绿色便携 ZIP（免安装、零 UAC）**：前往 [GitHub Releases](https://github.com/repoastra/RepoAstra/releases/latest) 下载 `RepoAstra-v*-windows-x64.zip`，内含 `RepoAstra.exe`、无头 CLI `astra.exe`、`atlas.exe`（保留至 v0.4 的过渡兼容别名）、`SHA256SUMS.txt` 与 GitHub SLSA 透明构建证明。
+- **绿色便携 ZIP（免安装、零 UAC）**：前往 [GitHub Releases](https://github.com/repoastra/RepoAstra/releases/latest) 下载 `RepoAstra-v*-windows-x64.zip`，内含 `RepoAstra.exe`、无头 CLI `astra.exe`、`atlas.exe`（保留至 v0.4 的过渡兼容别名）、`README` 与 `LICENSE`；每次发布同步随附 `SHA256SUMS.txt` 与 GitHub SLSA 透明构建证明。
 - **打包清单模板**：[`packaging/scoop/repoastra.json`](packaging/scoop/repoastra.json) · [`packaging/winget/RepoAstra.RepoAstra.yaml`](packaging/winget/RepoAstra.RepoAstra.yaml)。
 
 ---
@@ -168,7 +168,7 @@ RepoAstra 与秒级文件搜索神器 **Everything** 天然互补，专注于补
    - 所有官方 Release 均由公开 GitHub Actions（`windows-latest`，见 [`.github/workflows/release.yml`](.github/workflows/release.yml)）从 Tag 源码全自动编译产出，绝不从个人电脑上传黑盒包；随版附带 `SHA256SUMS.txt` 与 GitHub 官方 **`actions/attest-build-provenance`** 不可篡改构建溯源证明。
    - 早期未签名的独立 `.exe` 经浏览器下载可能触发 Windows SmartScreen 提示；建议通过 Scoop/WinGet 安装、先做以下独立校验，或直接从源码 `cargo build --release` 自编译：
      ```powershell
-     gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra
+     gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra --signer-workflow repoastra/RepoAstra/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
      Get-FileHash .\RepoAstra-v0.2.0-windows-x64.zip -Algorithm SHA256
      ```
 2. **100% 离线可用、零遥测、零强制 AI**：
@@ -236,7 +236,7 @@ RepoAstra/
 
 ### 环境要求
 - Windows 10 / 11 (x64)
-- Rust 工具链（`edition = 2024`，Rust 1.85+）
+- Rust 工具链（`edition = 2024` + `let` chains，Rust 1.88+）
 - Node.js 22+ 与 `pnpm`
 
 ### 编译与测试
@@ -247,10 +247,10 @@ pnpm --dir apps/desktop-ui exec tsc --noEmit
 pnpm --dir apps/desktop-ui run build
 
 # 2. 运行全部单元与安全门禁集成测试
-cargo test --workspace
+cargo test --workspace --locked
 
 # 3. 编译桌面端与 CLI Release 版本
-cargo build --release -p atlas-desktop -p atlas-cli
+cargo build --release --locked -p atlas-desktop -p atlas-cli
 ```
 
 构建产物位于 `target\release\`。

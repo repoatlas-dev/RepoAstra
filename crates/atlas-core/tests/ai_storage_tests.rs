@@ -801,3 +801,97 @@ fn wsl_and_docker_vhdx_discovery_and_receipt_camelcase_ipc_compat() {
     assert_eq!(receipt.text_en.lines().count(), 5);
     assert_eq!(receipt.text_zh.lines().count(), 5);
 }
+
+#[test]
+fn audit_r2_deep_clean_reverify_ollama_blobs_and_receipt_keys() {
+    use atlas_core::maintenance::deep_clean::{DeepCleanItem, execute_deep_clean_items};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("atlas.sqlite");
+    let ollama_root = dir.path().join("ollama_models");
+
+    let live_hex = "a".repeat(64);
+    let orphan_hex = "b".repeat(64);
+    let manifest_json = format!(
+        r#"{{"schemaVersion":2,"config":{{"digest":"sha256:{live_hex}"}},"layers":[]}}"#
+    );
+    write_bytes(
+        &ollama_root.join("manifests/registry.ollama.ai/library/demo/latest"),
+        manifest_json.as_bytes(),
+    );
+    let live_blob = ollama_root.join("blobs").join(format!("sha256-{live_hex}"));
+    let orphan_blob = ollama_root.join("blobs").join(format!("sha256-{orphan_hex}"));
+    write_bytes(&live_blob, &vec![1u8; 4096]);
+    write_bytes(&orphan_blob, &vec![2u8; 4096]);
+
+    let make_item = |id: &str, path: &Path, action_kind: &str| DeepCleanItem {
+        id: id.to_string(),
+        category: "ai_care".to_string(),
+        group: "Ollama".to_string(),
+        title: "Ollama test".to_string(),
+        path: path.to_string_lossy().into_owned(),
+        bytes: 4096,
+        file_count: 1,
+        capped: false,
+        tier: "safe".to_string(),
+        default_checked: true,
+        action_kind: action_kind.to_string(),
+        reason: "test".to_string(),
+        risk_note: None,
+        last_modified_s: 0,
+        stale_days: 0,
+        is_stale_highlight: false,
+        whitelisted: false,
+    };
+
+    // 1. Live manifest-referenced blob MUST be blocked by live Ollama DAG re-verification even with
+    //    real UI payload (`ollama-orphan:0`, `delete_path`) AND with a spoofed arbitrary item ID!
+    let blocked_items = vec![
+        make_item("ollama-orphan:0", &live_blob, "delete_path"),
+        make_item("spoofed-id", &live_blob, "delete_path"),
+        make_item(
+            "wholesale-blobs",
+            &ollama_root.join("blobs"),
+            "delete_dir_contents",
+        ),
+    ];
+    let outcomes =
+        execute_deep_clean_items(&db_path, &blocked_items, true, &CancellationToken::new());
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(|o| !o.ok), "expected all 3 blocked: {outcomes:?}");
+    assert!(
+        outcomes[0].message.contains("安全复核拦截"),
+        "expected live Ollama DAG reverify block, got: {}",
+        outcomes[0].message
+    );
+    assert!(
+        outcomes[1].message.contains("安全复核拦截"),
+        "expected spoofed-id Ollama DAG reverify block, got: {}",
+        outcomes[1].message
+    );
+    assert!(
+        outcomes[2].message.contains("禁止整目录清空 Ollama blobs"),
+        "expected wholesale blobs dir block, got: {}",
+        outcomes[2].message
+    );
+    assert!(live_blob.is_file(), "live Ollama blob must NEVER be deleted");
+
+    // 2. Genuine DAG-verified orphan blob with real UI payload (`ollama-orphan:0`, `delete_path`) succeeds!
+    let ok_outcomes = execute_deep_clean_items(
+        &db_path,
+        &[make_item("ollama-orphan:0", &orphan_blob, "delete_path")],
+        true,
+        &CancellationToken::new(),
+    );
+    assert_eq!(ok_outcomes.len(), 1);
+    assert!(ok_outcomes[0].ok, "verified orphan should clean: {:?}", ok_outcomes[0]);
+    assert!(!orphan_blob.exists());
+
+    // 3. Receipt allowlist recognizes frontend session keys `ai_storage` and `project_caches`.
+    let (k1, en1, _) = atlas_core::maintenance::receipt::sanitize_category_label("ai_storage");
+    let (k2, en2, _) = atlas_core::maintenance::receipt::sanitize_category_label("project_caches");
+    assert_eq!(k1, "vscdb_cursor");
+    assert!(en1.contains("AI Storage"));
+    assert_eq!(k2, "project_caches");
+    assert_eq!(en2, "Project Build Caches");
+}

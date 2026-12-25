@@ -168,7 +168,7 @@ Disk cleaners and process managers demand verifiable proof, not marketing claims
    - Every official release is built exclusively on GitHub Actions (`windows-latest`, see [`.github/workflows/release.yml`](.github/workflows/release.yml)) — never uploaded from a developer laptop — and ships with `SHA256SUMS.txt` and GitHub **`actions/attest-build-provenance`** attestations.
    - Early unsigned releases may trigger a Windows SmartScreen prompt when downloaded via a browser. Verify any artifact independently before running, install via Scoop/WinGet, or build from source:
      ```powershell
-     gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra
+     gh attestation verify RepoAstra-v0.2.0-windows-x64.zip --repo repoastra/RepoAstra --signer-workflow repoastra/RepoAstra/.github/workflows/release.yml --source-ref refs/tags/v0.2.0
      Get-FileHash .\RepoAstra-v0.2.0-windows-x64.zip -Algorithm SHA256
      ```
 2. **100% Offline, Zero Telemetry, Zero Required AI**:
@@ -236,7 +236,7 @@ RepoAstra/
 
 ### Prerequisites
 - Windows 10 / 11 (x64)
-- Rust toolchain (`edition = 2024`, Rust 1.85+)
+- Rust toolchain (`edition = 2024` + `let` chains, Rust 1.88+)
 - Node.js 22+ & `pnpm`
 
 ### Build & Run
@@ -247,10 +247,10 @@ pnpm --dir apps/desktop-ui exec tsc --noEmit
 pnpm --dir apps/desktop-ui run build
 
 # 2. Run all unit & integration safety-gate tests
-cargo test --workspace
+cargo test --workspace --locked
 
 # 3. Build optimized release binaries
-cargo build --release -p atlas-desktop -p atlas-cli
+cargo build --release --locked -p atlas-desktop -p atlas-cli
 ```
 
 Release binaries are emitted to `target\release\`.

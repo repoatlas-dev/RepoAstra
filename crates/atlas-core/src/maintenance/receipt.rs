@@ -170,12 +170,15 @@ pub fn sanitize_category_label(raw: &str) -> (&'static str, &'static str, &'stat
     if low.contains("lmstudio") || low.contains("lm studio") || low.contains("lm-studio") {
         return ("lmstudio", "LM Studio Model Cache", "LM Studio 模型缓存");
     }
-    if low.contains("vscdb") || low.contains("cursor") {
+    if low.contains("vscdb") || low.contains("cursor") || low == "ai_storage" || low.contains("ai storage") {
         return (
             "vscdb_cursor",
-            "Cursor / IDE State DB & Cache",
-            "Cursor / IDE 状态库与缓存",
+            "AI Storage & state.vscdb",
+            "AI 模型与状态库 (state.vscdb)",
         );
+    }
+    if low == "project_caches" || low.contains("project build") || low.contains("项目构建") {
+        return ("project_caches", "Project Build Caches", "项目构建缓存");
     }
     if low.contains("cline") || low.contains("roo") || low.contains("shadow git") || low.contains("影子") {
         return (

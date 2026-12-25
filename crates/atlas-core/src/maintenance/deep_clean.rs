@@ -1305,7 +1305,34 @@ pub fn execute_deep_clean_items(
             continue;
         }
 
+        let is_ollama_blobs_dir = |p: &Path| -> bool {
+            let is_blobs = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("blobs"));
+            if !is_blobs {
+                return false;
+            }
+            p.parent().is_some_and(|root| {
+                root.join("manifests").is_dir() || root.join("manifests-v2").is_dir()
+            })
+        };
+        let is_ollama_blob_file = |p: &Path| -> bool {
+            p.parent().is_some_and(is_ollama_blobs_dir)
+        };
+
         let res = if it.action_kind == "delete_dir_contents" {
+            if is_ollama_blobs_dir(&target) {
+                outcomes.push(DeepCleanOutcome {
+                    id: it.id.clone(),
+                    title: it.title.clone(),
+                    ok: false,
+                    message: "安全拦截：禁止整目录清空 Ollama blobs，请仅清理经清单 DAG 核验的孤儿/断传分片".to_string(),
+                    freed_bytes: 0,
+                    retry_permanent_eligible: false,
+                });
+                continue;
+            }
             clean_dir_contents_safe(atlas_db_path, &target, permanent, &whitelist).map(
                 |(ok_n, skip_n, actual_freed)| {
                     let verb = if permanent { "永久清理" } else { "移入回收站" };
@@ -1323,8 +1350,14 @@ pub fn execute_deep_clean_items(
                 },
             )
         } else {
-            // Re-verify Ollama orphan blobs against a live manifest DAG before deleting (AIS-P0-11)!
-            if it.id.starts_with("ai-ollama-") && it.action_kind == "delete_file" {
+            // Re-verify Ollama blobs against a live manifest DAG before deleting (AIS-P0-11)!
+            // Enforced by BOTH item ID prefix (`ollama-` / `ai-ollama-`) AND structural `<ollama>/blobs/*` path check
+            // across all single-target action kinds (`delete_path`, `delete_file`, `delete_dir`) so callers cannot bypass.
+            let needs_ollama_reverify = it.id.starts_with("ai-ollama-")
+                || it.id.starts_with("ollama-")
+                || is_ollama_blob_file(&target)
+                || is_ollama_blobs_dir(&target);
+            if needs_ollama_reverify {
                 if let Err(reason) =
                     crate::maintenance::ai_storage::reverify_ollama_cleanup_file(&target)
                 {
