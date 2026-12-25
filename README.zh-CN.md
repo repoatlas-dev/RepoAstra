@@ -178,6 +178,16 @@ cargo build --release -p atlas-desktop -p atlas-cli
 
 ---
 
+## 致敬与灵感来源
+
+Atlas 的设计与实现受益于以下极具标杆意义的开源项目与经典工具，谨此致敬：
+
+- **[Mole](https://github.com/tw93/Mole)**（by [@tw93](https://github.com/tw93)）—— Atlas 在深度清理、AI 工具护理、软件卸载、安全系统优化、实时状态与 dry-run CLI 理念上的核心灵感来源。致敬 Mole 在 macOS 上为开发者清理工具树立的克制与高效标杆，Atlas 希望把这份体验原生带到 Windows。
+- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** —— Windows 磁盘空间分析领域的经典标杆，直接启发了 Atlas 的 Squarified Treemap 比例空间块图交互与按需 NTFS `$MFT` 极速扫描方案。
+- **[Tauri](https://github.com/tauri-apps/tauri)** / **[Rust](https://www.rust-lang.org/)** / **[windows-rs](https://github.com/microsoft/windows-rs)** —— 感谢优秀的底层开源生态，让单文件轻量桌面端与直接调用 Win32 NT 原生 API 的高速内核成为可能。
+
+---
+
 ## 开源协议
 
 基于 [MIT License](LICENSE) 开源。

@@ -189,6 +189,16 @@ Release binaries will be emitted to:
 
 ---
 
+## Acknowledgments & Inspirations
+
+Atlas stands on the shoulders of outstanding open-source & Windows utility pioneers:
+
+- **[Mole](https://github.com/tw93/Mole)** by [@tw93](https://github.com/tw93) — The primary inspiration behind Atlas's developer-first Deep Clean, AI Tools Care, Smart App Uninstaller, Safe System Optimizer, Live Status HUD, and dry-run CLI philosophy. Huge respect to Mole for setting the gold standard on macOS; Atlas aims to bring that same restraint and speed natively to Windows.
+- **[SpaceSniffer](http://www.uderzo.it/main_products/space_sniffer/)** & **[WizTree](https://diskanalyzer.com/)** — Classic Windows disk-analysis benchmarks that inspired Atlas's proportional Squarified Treemap visualization and opt-in NTFS `$MFT` turbo scanning.
+- **[Tauri](https://github.com/tauri-apps/tauri)**, **[Rust](https://www.rust-lang.org/)**, and **[windows-rs](https://github.com/microsoft/windows-rs)** — For making a native, low-overhead, zero-UAC Windows desktop workbench with direct Win32 NT performance possible.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).
