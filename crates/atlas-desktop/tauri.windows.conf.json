@@ -1,0 +1,15 @@
+{
+  "build": {
+    "beforeDevCommand": {
+      "cwd": "../../apps/desktop-ui",
+      "script": "pnpm.cmd run dev --host 127.0.0.1 --port 1420 --strictPort",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "cwd": "../../apps/desktop-ui",
+      "script": "pnpm.cmd run build"
+    },
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../../apps/desktop-ui/dist"
+  }
+}

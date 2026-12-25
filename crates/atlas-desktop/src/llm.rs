@@ -1,0 +1,894 @@
+use atlas_core::actions::{GhUploadResult, gh_upload_project};
+use atlas_core::maintenance::apps::InstalledAppInfo;
+use atlas_core::workspace::{
+    ConversationRef, ConversationSummary, ProjectWorkspaceDetail, WorkspaceSnapshot, which_in_path,
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tauri::ipc::Channel;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmSettings {
+    /// `"openai_compat"` | `"codex_cli"`
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// Optional faster/cheaper model used for Deep Clean compact conversation analysis.
+    pub compact_model: String,
+    /// Default `false` (move to Windows Recycle Bin). When `true`, permanently deletes confirmed items.
+    pub permanent_delete: bool,
+    /// Optional system tray HUD behavior (Q7): default `false` (clicking × exits completely).
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Auto-discover local projects (IDE recent workspaces + well-known/inferred dev roots) on startup and scan.
+    #[serde(default = "default_true")]
+    pub auto_discover_projects: bool,
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        let has_codex = find_codex_exe().is_some();
+        Self {
+            provider: if has_codex {
+                "codex_cli".to_string()
+            } else {
+                "openai_compat".to_string()
+            },
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: String::new(),
+            model: "gpt-4.1-mini".to_string(),
+            compact_model: String::new(),
+            permanent_delete: false,
+            minimize_to_tray: false,
+            auto_discover_projects: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String, // "user" | "assistant"
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiTagProposal {
+    /// Matches an existing `ActionItem.id` OR creates a tagged conversation/action entry.
+    pub id: String,
+    /// `"safe"` | `"review"` (strictly re-validated by backend safety gates!)
+    pub tier: String,
+    /// `"clean_cache_dir"` | `"clean_ephemeral_clone"` | `"delete_branch"` | `"delete_conversations"` | `"push_github"`
+    pub action_type: String,
+    pub title: String,
+    pub reason: String,
+    #[serde(default)]
+    pub conversation_ids: Vec<ConversationRef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhUploadDirective {
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    repo_name: Option<String>,
+    #[serde(default)]
+    allow_sensitive: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiAppPick {
+    /// Exact `InstalledAppInfo.id` (or fallback name remapped by backend safety gate).
+    pub app_id: String,
+    /// `"safe"` (bloat/trial/duplicate/clearly optional) | `"review"` (large/unused candidate needing user decision)
+    #[serde(default = "default_review_tier")]
+    pub tier: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_review_tier() -> String {
+    "review".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatStreamEvent {
+    Delta { text: String },
+    TagsProposed { tags: Vec<AiTagProposal> },
+    AppPicksProposed { picks: Vec<AiAppPick> },
+    GhUploadStarted { visibility: String, repo_name: Option<String> },
+    GhUploadFinished { result: GhUploadResult },
+    Done,
+    Error { message: String },
+}
+
+pub fn settings_path_for_db(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("settings.json")
+}
+
+pub fn load_settings(db_path: &Path) -> LlmSettings {
+    let p = settings_path_for_db(db_path);
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        Err(_) => LlmSettings::default(),
+    }
+}
+
+pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), String> {
+    let p = settings_path_for_db(db_path);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create settings dir failed: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(&p, json).map_err(|e| format!("write settings failed: {e}"))
+}
+
+pub fn find_codex_exe() -> Option<PathBuf> {
+    which_in_path("codex.exe").or_else(|| which_in_path("codex.cmd"))
+}
+
+pub fn build_project_system_prompt(
+    detail: &ProjectWorkspaceDetail,
+    deep_clean: bool,
+) -> String {
+    let p = &detail.summary.project;
+    let mut ctx = String::new();
+    ctx.push_str("你是 Atlas 内置的 AI 项目管家（参考 Pinkbin 极简交互风格），用简洁、直白、有判断力的简体中文回答用户。\n\n");
+    ctx.push_str("## 你的严格权限边界（必须遵守）\n");
+    ctx.push_str("1. **清理/删除只给打标能力**：你不能自己删除任何文件、分支或对话。你可以在回答最后附带一个 ```atlas-tags JSON 代码块，给条目打标成 `\"safe\"`（可信可一键全选：仅限非 tracked 构建缓存、干净临时 swarm/worktree 副本、已完整合入基线的旧分支）或 `\"review\"`（需用户逐个手点确认：未合入分支、深度清理识别出的已过时/功能已被 cover 的旧对话等），并给出 1 句清晰理由，由用户在右栏勾选执行。\n");
+    ctx.push_str("2. **拥有 `gh` 上传 GitHub 的能力**：只有当用户明确要求你把该项目上传或推送到 GitHub 时，在回答末尾附带一个 ```atlas-gh-upload 代码块，格式 `{\"visibility\":\"private\",\"repo_name\":\"可选仓库名\"}`（公开仓填 `\"public\"`），系统会自动执行 `gh` 推送并把真实仓库链接回显到对话中。用户没要求上传时不要输出该块。\n\n");
+
+    ctx.push_str(&format!(
+        "## 当前项目信息\n- 名称：{}\n- 路径：{}\n- 类型：{:?}（来源：{}）\n",
+        p.name,
+        p.display_path,
+        p.kind,
+        p.sources.join(", ")
+    ));
+    if !detail.manifests.is_empty() {
+        ctx.push_str(&format!("- 工程清单：{}\n", detail.manifests.join(", ")));
+    }
+    if let Some(readme) = &detail.readme_excerpt {
+        let clipped: String = readme.chars().take(1800).collect();
+        ctx.push_str(&format!("\n### README 节选\n{}\n", clipped));
+    }
+    if !detail.top_entries.is_empty() {
+        let names: Vec<String> = detail
+            .top_entries
+            .iter()
+            .take(20)
+            .map(|e| {
+                if e.is_dir {
+                    format!("{}/ ({})", e.name, fmt_mb(e.bytes))
+                } else {
+                    e.name.clone()
+                }
+            })
+            .collect();
+        ctx.push_str(&format!("\n### 顶层目录与文件\n{}\n", names.join(", ")));
+    }
+
+    if let Some(co) = &detail.health.checkout_health {
+        ctx.push_str(&format!(
+            "\n### Git 工作区\n- HEAD: {} | 脏文件: {} | 未跟踪: {} | 远端: {}\n",
+            co.head_branch.as_deref().unwrap_or("detached"),
+            co.dirty_tracked_count,
+            co.untracked_count,
+            detail
+                .gh_status
+                .origin_url
+                .as_deref()
+                .unwrap_or("无远端 (未上 GitHub)")
+        ));
+        if !co.recent_commits.is_empty() {
+            ctx.push_str("- 最近提交：\n");
+            for c in co.recent_commits.iter().take(6) {
+                ctx.push_str(&format!("  - {} {}\n", &c.oid[..c.oid.len().min(7)], c.subject));
+            }
+        }
+    }
+
+    if let Some(repo) = &detail.health.repo_health {
+        if !repo.branches.is_empty() {
+            ctx.push_str(&format!(
+                "\n### Git 分支（基线：{}）\n",
+                repo.base_ref.as_deref().unwrap_or("unknown")
+            ));
+            for br in repo.branches.iter().take(20) {
+                ctx.push_str(&format!(
+                    "- id=`branch:{}` | {} | head={} | protected={} | reachable_from_base={:?} | upstream={:?} (missing={:?}, +{:?}/-{:?})\n",
+                    br.refname,
+                    br.short_name,
+                    br.is_head,
+                    br.is_protected,
+                    br.reachable_from_base,
+                    br.upstream,
+                    br.upstream_missing,
+                    br.upstream_ahead,
+                    br.upstream_behind
+                ));
+            }
+        }
+    }
+
+    if !detail.caches.is_empty() {
+        ctx.push_str("\n### 检测到的构建缓存 / 依赖目录\n");
+        for c in &detail.caches {
+            ctx.push_str(&format!(
+                "- id=`cache:{}` | {}/ | {} | tracked_by_git={}\n",
+                c.rel_path,
+                c.rel_path,
+                fmt_mb(c.bytes),
+                c.tracked_by_git
+            ));
+        }
+    }
+
+    if !detail.clones.is_empty() {
+        ctx.push_str("\n### 附属临时副本 / Worktree / Swarm 克隆\n");
+        for (i, cl) in detail.clones.iter().enumerate() {
+            ctx.push_str(&format!(
+                "- id=`clone:{}:{}` | {} | {} | clean={:?} (dirty={}, untracked={}) | path={}\n",
+                i,
+                cl.project_row_id,
+                cl.clone_kind,
+                fmt_mb(cl.bytes),
+                cl.is_clean_git,
+                cl.dirty_count,
+                cl.untracked_count,
+                cl.display_path
+            ));
+        }
+    }
+
+    ctx.push_str(&format!(
+        "\n### GitHub CLI 状态\n- gh_installed={} | gh_authenticated={} (account={:?}) | sensitive_files={:?}\n",
+        detail.gh_status.gh_installed,
+        detail.gh_status.gh_authenticated,
+        detail.gh_status.gh_account,
+        detail.gh_status.sensitive_files
+    ));
+
+    if !detail.conversations.is_empty() {
+        ctx.push_str(&format!(
+            "\n### 关联顶层 AI 对话（共 {} 条，子会话 {} 条）\n",
+            detail.summary.top_conversation_count, detail.summary.subagent_count
+        ));
+        let limit = if deep_clean { 50 } else { 12 };
+        for c in detail.conversations.iter().take(limit) {
+            let preview_short: String = c.preview.chars().take(120).collect();
+            ctx.push_str(&format!(
+                "- id=`conv:{}:{}` | source={} | raw_id=`{}` | {}天前 | steps={} | subs={} | active={} | 标题：{} | 摘要：{}\n",
+                c.source,
+                c.id,
+                c.source,
+                c.id,
+                c.stale_days,
+                c.step_count,
+                c.subagent_count,
+                c.is_active_recent,
+                c.title,
+                preview_short
+            ));
+        }
+    }
+
+    if deep_clean {
+        ctx.push_str("\n## 当前已开启【深度清理模式】\n请对上述历史对话做类似 compact 机制的粗略总结：判断哪些对话讨论的功能已被后续迭代/主线 cover、对应基线分支已废弃或合并、或属于过时/极短试探性对话（结合距今天数）。把建议清理的对话按条打标为 `\"review\"`（`action_type: \"delete_conversations\"`，带上精确的 `conversation_ids` 数组）放进 ```atlas-tags 块中，让用户在右栏逐条勾选真删。\n");
+    }
+
+    ctx.push_str("\n## 可选打标块格式（仅当有具体清理/处置建议时附在回答末尾）\n```atlas-tags\n[\n  {\n    \"id\": \"使用上面列表中的 id，例如 cache:target 或 branch:refs/heads/old 或 conv:agy:<raw_id>\",\n    \"tier\": \"safe 或 review\",\n    \"action_type\": \"clean_cache_dir | clean_ephemeral_clone | delete_branch | delete_conversations | push_github\",\n    \"title\": \"简短标题\",\n    \"reason\": \"一句话说明为什么建议这样处理\",\n    \"conversation_ids\": [{\"source\":\"agy\",\"id\":\"raw_id\",\"title\":\"标题\",\"workspace_path\":null}]\n  }\n]\n```\n");
+    ctx
+}
+
+pub fn build_standalone_conversations_prompt(convs: &[ConversationSummary]) -> String {
+    let mut ctx = String::new();
+    ctx.push_str("你是 Atlas 内置的 AI 清理助手，当前正在审阅用户【未归属任何项目的独立散装对话】（Antigravity outside-of-project 与 Codex projectless 对话）。\n");
+    ctx.push_str("你只拥有打标能力（不直接删除）。请像 compact 一样对这些独立对话做粗略分组和总结，判断哪些是一次性查询、重复测试、极短试探或过时闲聊，把建议清理的对话通过 ```atlas-tags JSON 块打标为 `\"review\"`（`action_type: \"delete_conversations\"`），让用户在右栏逐条勾选真删。\n\n");
+    ctx.push_str("## 独立对话清单\n");
+    for c in convs.iter().take(60) {
+        let prev: String = c.preview.chars().take(120).collect();
+        ctx.push_str(&format!(
+            "- id=`conv:{}:{}` | source={} | raw_id=`{}` | {}天前 | steps={} | subs={} | active={} | 标题：{} | 摘要：{}\n",
+            c.source,
+            c.id,
+            c.source,
+            c.id,
+            c.stale_days,
+            c.step_count,
+            c.subagent_count,
+            c.is_active_recent,
+            c.title,
+            prev
+        ));
+    }
+    ctx.push_str("\n请输出简明总结，并在末尾附带 ```atlas-tags JSON 数组。\n");
+    ctx
+}
+
+pub fn build_global_overview_prompt(snap: &WorkspaceSnapshot) -> String {
+    let mut ctx = String::new();
+    ctx.push_str("你是 Atlas 内置的 AI 全局项目管家，当前正在帮用户从全局视角审视整机本地项目、缓存体积与临时副本。\n");
+    ctx.push_str("权限边界：你只提供分析与清理建议（不直接删除任何文件或项目；用户可以在右栏一键清理可信项，或在左栏/右栏自行删除整项目）。\n\n");
+    ctx.push_str(&format!(
+        "## 全局统计\n- 顶层项目数：{}\n- 无归属独立对话数：{}\n- 孤立临时副本数：{}\n- 跨项目可信可清理总计：{}{}\n\n## 各项目盘点（按可清理体积降序）\n",
+        snap.projects.len(),
+        snap.standalone_conversations.len(),
+        snap.orphan_clones.len(),
+        fmt_mb(snap.global_reclaimable_bytes),
+        if snap.global_reclaimable_capped { "+" } else { "" }
+    ));
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut sorted = snap.projects.clone();
+    sorted.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .unwrap_or(0)
+            .cmp(&a.reclaimable_bytes.unwrap_or(0))
+            .then_with(|| a.project.name.cmp(&b.project.name))
+    });
+    for p in sorted.iter().take(40) {
+        let last_ts = p
+            .top_conversations
+            .first()
+            .map(|c| c.seen_s)
+            .or(p.project.last_seen_s)
+            .unwrap_or(0);
+        let stale_days = if last_ts > 0 {
+            ((now_s - last_ts).max(0)) / 86_400
+        } else {
+            -1
+        };
+        let rec_str = match p.reclaimable_bytes {
+            Some(b) => format!("{}{}", fmt_mb(b), if p.reclaimable_capped { "+" } else { "" }),
+            None => "待扫描".to_string(),
+        };
+        ctx.push_str(&format!(
+            "- {} | 可清={} | 分支={:?} | 脏文件={:?} | 附属副本={} | 对话={} | 距今={}天 | 路径={}\n",
+            p.project.name,
+            rec_str,
+            p.branch_count,
+            p.dirty_count,
+            p.attached_clone_count,
+            p.top_conversation_count,
+            stale_days,
+            p.project.display_path
+        ));
+    }
+
+    let clean_orphans = snap
+        .orphan_clones
+        .iter()
+        .filter(|c| c.safe_to_auto_select)
+        .count();
+    let orphan_bytes: u64 = snap.orphan_clones.iter().filter_map(|c| c.bytes).sum();
+    if !snap.orphan_clones.is_empty() {
+        ctx.push_str(&format!(
+            "\n## 孤立临时副本\n- 共 {} 个（已确认干净可一键清 {} 个），已知体积约 {}\n",
+            snap.orphan_clones.len(),
+            clean_orphans,
+            fmt_mb(orphan_bytes)
+        ));
+    }
+
+    ctx.push_str("\n请用简洁、有判断力的中文直接回答用户问题，给出明确优先级。\n");
+    ctx
+}
+
+pub fn build_apps_advisor_prompt(apps: &[InstalledAppInfo]) -> String {
+    let mut ctx = String::new();
+    ctx.push_str("你是 Atlas 内置的 Windows 软件卸载参谋。\n");
+    ctx.push_str("权限边界：你**不能**直接卸载任何程序；你只负责分析用户本机已安装软件清单，用简洁直白的中文给出建议，并在回答末尾附带一个 ```atlas-app-picks JSON 代码块，界面会自动在软件列表中勾选你推荐的候选项供用户审阅并手动启动官方卸载程序。\n\n");
+    ctx.push_str("## 红线保护（严禁勾选，除非用户在对话中点名要求）\n");
+    ctx.push_str("- Windows 核心组件、显卡/主板/声卡/网卡驱动（NVIDIA/AMD/Intel/Realtek）\n");
+    ctx.push_str("- 运行库与开发基础组件（Microsoft Visual C++ Redistributable、.NET Runtime、Windows SDK、Git、Node.js、Python、Rust、Docker）\n");
+    ctx.push_str("- 用户正在使用的 AI 编程与编辑器工具（Antigravity、Codex、Claude、Cursor、Visual Studio Code、Atlas 本身）\n\n");
+    ctx.push_str("## 推荐关注对象\n");
+    ctx.push_str("- 体积大但可能久未使用的软件、重复功能软件（如多个浏览器/网盘/播放器/压缩工具）、预装/捆绑工具、试用版或一次性工具。\n\n");
+    ctx.push_str(&format!("## 本机已安装软件清单（共 {} 款，按估算体积降序）\n", apps.len()));
+    for app in apps.iter().take(110) {
+        let size_s = if app.estimated_bytes > 0 {
+            fmt_mb(app.estimated_bytes)
+        } else {
+            "未知体积".to_string()
+        };
+        ctx.push_str(&format!(
+            "- id=`{}` | 名称={} | 发布者={} | 版本={} | 体积={} | 作用域={}\n",
+            app.id,
+            app.name,
+            if app.publisher.is_empty() {
+                "未知"
+            } else {
+                app.publisher.as_str()
+            },
+            if app.version.is_empty() {
+                "-"
+            } else {
+                app.version.as_str()
+            },
+            size_s,
+            app.scope
+        ));
+    }
+    ctx.push_str("\n## 结构化自动勾选块格式（把你建议勾选的软件附在回答末尾）\n```atlas-app-picks\n[\n  {\n    \"app_id\": \"原样复制上面清单中的 id\",\n    \"tier\": \"safe 或 review\",\n    \"reason\": \"18字以内中文理由，如：体积大且与主力工具重复\"\n  }\n]\n```\n");
+    ctx
+}
+
+fn fmt_mb(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Stream a chat turn through either OpenAI-compatible HTTP SSE or local `codex exec`,
+/// parse any `atlas-tags` (tagging only) and `atlas-gh-upload` (executable `gh` upload) blocks,
+/// enforce safety invariants, and stream events back to the UI.
+pub async fn run_agent_chat(
+    settings: LlmSettings,
+    system_prompt: String,
+    messages: Vec<ChatMessage>,
+    project_detail: Option<&ProjectWorkspaceDetail>,
+    apps_context: Option<&[InstalledAppInfo]>,
+    deep_clean: bool,
+    on_event: Channel<ChatStreamEvent>,
+    cancel: CancellationToken,
+) {
+    let full_text = if settings.provider == "codex_cli" {
+        match stream_codex_cli(&system_prompt, &messages, &on_event, &cancel).await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = on_event.send(ChatStreamEvent::Error { message: e });
+                return;
+            }
+        }
+    } else {
+        match stream_openai_compat(&settings, &system_prompt, &messages, deep_clean, &on_event, &cancel).await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = on_event.send(ChatStreamEvent::Error { message: e });
+                return;
+            }
+        }
+    };
+
+    if cancel.is_cancelled() {
+        let _ = on_event.send(ChatStreamEvent::Done);
+        return;
+    }
+
+    // 1. Parse AI tagging proposals (` ```atlas-tags ... ``` `) and enforce safety invariants!
+    if let Some(raw_tags) = extract_fenced_block(&full_text, "atlas-tags") {
+        if let Ok(mut parsed) = serde_json::from_str::<Vec<AiTagProposal>>(&raw_tags) {
+            enforce_tag_safety(&mut parsed, project_detail);
+            if !parsed.is_empty() {
+                let _ = on_event.send(ChatStreamEvent::TagsProposed { tags: parsed });
+            }
+        }
+    }
+
+    // 1b. Parse AI software uninstall picks (` ```atlas-app-picks ... ``` `) and validate IDs + safety!
+    if let Some(apps) = apps_context {
+        if let Some(raw_picks) = extract_fenced_block(&full_text, "atlas-app-picks") {
+            if let Ok(mut parsed) = serde_json::from_str::<Vec<AiAppPick>>(&raw_picks) {
+                enforce_app_pick_safety(&mut parsed, apps);
+                if !parsed.is_empty() {
+                    let _ = on_event.send(ChatStreamEvent::AppPicksProposed { picks: parsed });
+                }
+            }
+        }
+    }
+
+    // 2. Execute `gh` GitHub upload ONLY if AI emitted ` ```atlas-gh-upload ... ``` ` on a real project!
+    if let Some(raw_gh) = extract_fenced_block(&full_text, "atlas-gh-upload") {
+        if let (Ok(directive), Some(det)) = (
+            serde_json::from_str::<GhUploadDirective>(&raw_gh),
+            project_detail,
+        ) {
+            let vis = directive
+                .visibility
+                .unwrap_or_else(|| "private".to_string());
+            let _ = on_event.send(ChatStreamEvent::GhUploadStarted {
+                visibility: vis.clone(),
+                repo_name: directive.repo_name.clone(),
+            });
+            let dir = PathBuf::from(&det.summary.project.display_path);
+            let res = match gh_upload_project(
+                &dir,
+                &vis,
+                directive.repo_name.as_deref(),
+                directive.allow_sensitive.unwrap_or(false),
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => GhUploadResult {
+                    ok: false,
+                    repo_url: None,
+                    message: e.to_string(),
+                    command_output: String::new(),
+                },
+            };
+            let _ = on_event.send(ChatStreamEvent::GhUploadFinished { result: res });
+        }
+    }
+
+    let _ = on_event.send(ChatStreamEvent::Done);
+}
+
+/// Hard backend safety invariant: AI can NEVER promote an unmerged branch, dirty clone,
+/// tracked cache, or conversation deletion into `"safe"` (1-click auto-select).
+fn enforce_tag_safety(tags: &mut [AiTagProposal], detail: Option<&ProjectWorkspaceDetail>) {
+    for tag in tags.iter_mut() {
+        match tag.action_type.as_str() {
+            "delete_conversations" | "push_github" => {
+                tag.tier = "review".to_string();
+            }
+            "clean_cache_dir" => {
+                let verified_safe = detail.is_some_and(|d| {
+                    d.caches
+                        .iter()
+                        .any(|c| format!("cache:{}", c.rel_path) == tag.id && c.safe_to_auto_select)
+                });
+                if !verified_safe {
+                    tag.tier = "review".to_string();
+                }
+            }
+            "clean_ephemeral_clone" => {
+                let verified_safe = detail.is_some_and(|d| {
+                    d.clones.iter().enumerate().any(|(i, c)| {
+                        format!("clone:{i}:{}", c.project_row_id) == tag.id && c.safe_to_auto_select
+                    })
+                });
+                if !verified_safe {
+                    tag.tier = "review".to_string();
+                }
+            }
+            "delete_branch" => {
+                let verified_merged = detail.is_some_and(|d| {
+                    d.health.repo_health.as_ref().is_some_and(|r| {
+                        r.branches.iter().any(|b| {
+                            format!("branch:{}", b.refname) == tag.id
+                                && !b.is_head
+                                && !b.is_protected
+                                && b.reachable_from_base == atlas_core::git::health::TriState::Yes
+                        })
+                    })
+                });
+                if !verified_merged {
+                    tag.tier = "review".to_string();
+                }
+            }
+            _ => {
+                tag.tier = "review".to_string();
+            }
+        }
+    }
+}
+
+fn is_critical_protected_app(app: &InstalledAppInfo) -> bool {
+    let n = app.name.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRS: &[&str] = &[
+        "visual c++",
+        "microsoft .net",
+        "windows software development kit",
+        "windows sdk",
+        "nvidia graphics driver",
+        "amd chipset",
+        "intel(r) chipset",
+        "realtek audio",
+        "realtek high definition",
+        "antigravity",
+        "atlas",
+    ];
+    FORBIDDEN_SUBSTRS.iter().any(|s| n.contains(s))
+}
+
+/// Validate AI app picks against the real installed-app snapshot:
+/// - Remap exact/case-insensitive app name fallback to canonical `app.id`.
+/// - Drop hallucinated IDs, duplicates, and core system runtimes/drivers.
+fn enforce_app_pick_safety(picks: &mut Vec<AiAppPick>, apps: &[InstalledAppInfo]) {
+    let mut seen = std::collections::HashSet::new();
+    let mut cleaned = Vec::with_capacity(picks.len());
+    for mut p in picks.drain(..) {
+        let key = p.app_id.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let matched = apps
+            .iter()
+            .find(|a| a.id == key)
+            .or_else(|| apps.iter().find(|a| a.id.eq_ignore_ascii_case(&key)))
+            .or_else(|| apps.iter().find(|a| a.name.eq_ignore_ascii_case(&key)));
+        let Some(app) = matched else {
+            continue;
+        };
+        if is_critical_protected_app(app) {
+            continue;
+        }
+        if !seen.insert(app.id.clone()) {
+            continue;
+        }
+        p.app_id = app.id.clone();
+        if p.tier != "safe" && p.tier != "review" {
+            p.tier = "review".to_string();
+        }
+        if p.reason.trim().is_empty() {
+            p.reason = "AI 建议审阅卸载".to_string();
+        }
+        cleaned.push(p);
+    }
+    *picks = cleaned;
+}
+
+fn extract_fenced_block(text: &str, fence_lang: &str) -> Option<String> {
+    let marker = format!("```{fence_lang}");
+    let start_idx = text.rfind(&marker)?;
+    let after_marker = &text[start_idx + marker.len()..];
+    let body_start = after_marker.find('\n')? + 1;
+    let body = &after_marker[body_start..];
+    let end_idx = body.find("```")?;
+    Some(body[..end_idx].trim().to_string())
+}
+
+async fn stream_openai_compat(
+    settings: &LlmSettings,
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    deep_clean: bool,
+    on_event: &Channel<ChatStreamEvent>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let api_key = settings.api_key.trim();
+    if api_key.is_empty() {
+        return Err(
+            "尚未配置 API Key。请点击左下角「设置」填入 OpenAI 兼容接口（Base URL + Key + 模型），或切换为免 Key 的本机 `codex` CLI。"
+                .to_string(),
+        );
+    }
+    let base = settings.base_url.trim().trim_end_matches('/');
+    let endpoint = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+
+    let model = if deep_clean && !settings.compact_model.trim().is_empty() {
+        settings.compact_model.trim()
+    } else {
+        settings.model.trim()
+    };
+    if model.is_empty() {
+        return Err("模型名称不能为空，请在「设置」中填写模型名。".to_string());
+    }
+
+    let mut api_msgs = Vec::with_capacity(messages.len() + 1);
+    api_msgs.push(serde_json::json!({
+        "role": "system",
+        "content": system_prompt,
+    }));
+    for m in messages {
+        api_msgs.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content,
+        }));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
+
+    let resp = client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": api_msgs,
+            "stream": true,
+            "temperature": 0.3,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("请求模型接口失败 ({endpoint}): {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "模型接口返回 HTTP {code}: {}",
+            err_body.chars().take(400).collect::<String>()
+        ));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut full = String::new();
+
+    while let Some(chunk_res) = tokio::select! {
+        _ = cancel.cancelled() => None,
+        next = stream.next() => next,
+    } {
+        let chunk = chunk_res.map_err(|e| format!("流式读取中断: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if line.is_empty() || !line.starts_with("data:") {
+                continue;
+            }
+            let payload = line.trim_start_matches("data:").trim();
+            if payload == "[DONE]" {
+                return Ok(full);
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(delta) = val
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str())
+                {
+                    if !delta.is_empty() {
+                        full.push_str(delta);
+                        let _ = on_event.send(ChatStreamEvent::Delta {
+                            text: delta.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(full)
+}
+
+async fn stream_codex_cli(
+    system_prompt: &str,
+    messages: &[ChatMessage],
+    on_event: &Channel<ChatStreamEvent>,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let codex_exe = find_codex_exe().ok_or_else(|| {
+        "未检测到本机 `codex` CLI。请点击左下角「设置」改用 OpenAI 兼容 API。".to_string()
+    })?;
+
+    // Combine system context + conversation into a clean prompt fed to `codex exec -`
+    let mut prompt = String::new();
+    prompt.push_str(system_prompt);
+    prompt.push_str("\n\n## 对话记录\n");
+    for m in messages {
+        let role_label = if m.role == "user" { "用户" } else { "助手" };
+        prompt.push_str(&format!("【{role_label}】\n{}\n\n", m.content));
+    }
+    prompt.push_str("请直接回复用户最后一条消息（保持简洁、不要执行任何写文件或删除命令）：\n");
+
+    let mut cmd = tokio::process::Command::new(&codex_exe);
+    cmd.args(["exec", "--skip-git-repo-check", "-"]);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW so no console box flashes when launching codex CLI from GUI
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex CLI 失败: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 codex CLI 输出".to_string())?;
+    let mut reader = BufReader::new(stdout).lines();
+    let mut full = String::new();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                break;
+            }
+            line_res = reader.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let piece = format!("{line}\n");
+                        full.push_str(&piece);
+                        let _ = on_event.send(ChatStreamEvent::Delta { text: piece });
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("读取 codex CLI 输出失败: {e}")),
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if !status.success() && full.trim().is_empty() {
+        return Err(format!("codex CLI 退出码异常: {status}"));
+    }
+    Ok(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_app(id: &str, name: &str) -> InstalledAppInfo {
+        InstalledAppInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            publisher: "Test".to_string(),
+            version: "1.0".to_string(),
+            install_location: String::new(),
+            uninstall_string: "msiexec /x".to_string(),
+            quiet_uninstall_string: String::new(),
+            registry_key: String::new(),
+            estimated_bytes: 100_000_000,
+            scope: "machine".to_string(),
+            install_date: String::new(),
+        }
+    }
+
+    #[test]
+    fn app_pick_safety_remaps_names_and_blocks_system_runtimes() {
+        let apps = vec![
+            mk_app("hklm:bloat", "Random Bloatware"),
+            mk_app("hklm:vcpp", "Microsoft Visual C++ 2022 Redistributable"),
+            mk_app("hkcu:antigravity", "Antigravity 2.38.0"),
+        ];
+        let mut picks = vec![
+            AiAppPick {
+                app_id: "Random Bloatware".to_string(), // fallback by name
+                tier: "safe".to_string(),
+                reason: "捆绑工具".to_string(),
+            },
+            AiAppPick {
+                app_id: "hklm:vcpp".to_string(), // must be blocked!
+                tier: "safe".to_string(),
+                reason: "test".to_string(),
+            },
+            AiAppPick {
+                app_id: "hkcu:antigravity".to_string(), // must be blocked!
+                tier: "review".to_string(),
+                reason: "test".to_string(),
+            },
+            AiAppPick {
+                app_id: "nonexistent:id".to_string(), // hallucinated ID
+                tier: "safe".to_string(),
+                reason: "test".to_string(),
+            },
+        ];
+        enforce_app_pick_safety(&mut picks, &apps);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].app_id, "hklm:bloat");
+    }
+}

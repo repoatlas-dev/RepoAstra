@@ -1,0 +1,720 @@
+@import "tailwindcss";
+
+/*
+ * Atlas v0.3 — Quiet Optical Restraint (95/5 Warm Stone Light & Warm Obsidian Dark)
+ * Paired with Modern Web Guidance:
+ * - dark-mode & dark-mode-toggle (<meta name="color-scheme"> reflection + light-dark() + fallback)
+ * - browser-ui-theming (::selection, caret-color, accent-color, accessible scrollbar-color)
+ * - form-fields-automatically-fit-contents (field-sizing: content on auto-growing composer)
+ * - accordion (native <details>/<summary> with ::before mask chevron & ::details-content)
+ * - size-aware-styling (container-type: inline-size on resizable panes)
+ * - dialog (native modal overscroll-behavior containment)
+ * - single-line-overflow (overflow: hidden + min-inline-size: 0)
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Reflect <meta name="color-scheme"> override back into CSS cascade */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Calibrated 95/5 Warm Neutrals + Singular Warm Amber Accent */
+  --bg-light: rgb(247 246 243);
+  --surface-light: rgb(255 255 255);
+  --raised-light: rgb(251 250 248);
+  --ink-light: rgb(28 25 23);
+  --muted-light: rgb(104 97 90);
+  --accent-light: rgb(194 109 10);
+  --accent-text-light: rgb(148 79 6);
+  --accent-tint-light: rgb(194 109 10 / 0.1);
+  --cta-bg-light: rgb(28 25 23);
+  --cta-ink-light: rgb(252 250 246);
+  --hairline-light: rgb(28 25 23 / 0.09);
+  --hairline-strong-light: rgb(28 25 23 / 0.16);
+  --hover-light: rgb(28 25 23 / 0.045);
+  --selected-light: rgb(28 25 23 / 0.065);
+  --shadow-light: 0 0 0 1px rgb(28 25 23 / 0.09), 0 10px 26px rgb(28 25 23 / 0.06);
+
+  /* Warm Obsidian Dark (never pure #000 or cold slate) */
+  --bg-dark: rgb(20 19 18);
+  --surface-dark: rgb(26 25 23);
+  --raised-dark: rgb(33 31 29);
+  --ink-dark: rgb(236 232 224);
+  --muted-dark: rgb(156 149 140);
+  --accent-dark: rgb(230 162 69);
+  --accent-text-dark: rgb(238 186 112);
+  --accent-tint-dark: rgb(230 162 69 / 0.13);
+  /* Off-white primary CTA on dark ground — deliberate & calm */
+  --cta-bg-dark: rgb(236 232 224);
+  --cta-ink-dark: rgb(20 19 18);
+  --hairline-dark: rgb(255 248 238 / 0.09);
+  --hairline-strong-dark: rgb(255 248 238 / 0.16);
+  --hover-dark: rgb(255 248 238 / 0.055);
+  --selected-dark: rgb(255 248 238 / 0.075);
+  --shadow-dark: inset 0 1px 0 rgb(255 250 242 / 0.06), 0 10px 30px rgb(0 0 0 / 0.36);
+
+  /* Semantic status colors (all text >= 4.8:1 AA) */
+  --safe-text-light: rgb(20 108 66);
+  --safe-text-dark: rgb(124 214 162);
+  --safe-bg-light: rgb(20 108 66 / 0.085);
+  --safe-bg-dark: rgb(124 214 162 / 0.11);
+
+  --review-text-light: var(--accent-text-light);
+  --review-text-dark: var(--accent-text-dark);
+  --review-bg-light: var(--accent-tint-light);
+  --review-bg-dark: var(--accent-tint-dark);
+
+  --danger-text-light: rgb(172 40 34);
+  --danger-text-dark: rgb(244 138 130);
+  --danger-bg-light: rgb(172 40 34 / 0.085);
+  --danger-bg-dark: rgb(244 138 130 / 0.12);
+  --danger-solid-light: rgb(172 40 34);
+  --danger-solid-dark: rgb(206 72 64);
+
+  /* Scrollbar colors (>= 3:1 thumb contrast against ground) */
+  --sb-track-light: rgb(247 246 243);
+  --sb-track-dark: rgb(20 19 18);
+  --sb-thumb-light: rgb(146 139 131);
+  --sb-thumb-dark: rgb(116 110 103);
+
+  /* Quiet Optical Restraint Treemap block tones (muted architectural tints, zero neon) */
+  --tm-0-light: rgb(232 212 184);
+  --tm-1-light: rgb(206 218 228);
+  --tm-2-light: rgb(206 224 211);
+  --tm-3-light: rgb(233 210 202);
+  --tm-4-light: rgb(222 216 208);
+  --tm-5-light: rgb(228 222 198);
+  --tm-file-light: rgb(238 235 230);
+
+  --tm-0-dark: rgb(74 56 34);
+  --tm-1-dark: rgb(42 56 70);
+  --tm-2-dark: rgb(39 61 48);
+  --tm-3-dark: rgb(74 47 42);
+  --tm-4-dark: rgb(58 53 47);
+  --tm-5-dark: rgb(66 61 40);
+  --tm-file-dark: rgb(44 41 38);
+
+  /* Motion physics tokens (no ease-in, no transition: all) */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+
+  /* Fallback defaults for browsers without light-dark() */
+  --bg: var(--bg-light);
+  --surface: var(--surface-light);
+  --raised: var(--raised-light);
+  --ink: var(--ink-light);
+  --muted: var(--muted-light);
+  --accent: var(--accent-light);
+  --accent-text: var(--accent-text-light);
+  --accent-tint: var(--accent-tint-light);
+  --cta-bg: var(--cta-bg-light);
+  --cta-ink: var(--cta-ink-light);
+  --hairline: var(--hairline-light);
+  --hairline-strong: var(--hairline-strong-light);
+  --hover: var(--hover-light);
+  --selected: var(--selected-light);
+  --card-shadow: var(--shadow-light);
+  --safe-text: var(--safe-text-light);
+  --safe-bg: var(--safe-bg-light);
+  --review-text: var(--review-text-light);
+  --review-bg: var(--review-bg-light);
+  --danger-text: var(--danger-text-light);
+  --danger-bg: var(--danger-bg-light);
+  --danger-solid: var(--danger-solid-light);
+  --sb-track: var(--sb-track-light);
+  --sb-thumb: var(--sb-thumb-light);
+  --tm-0: var(--tm-0-light);
+  --tm-1: var(--tm-1-light);
+  --tm-2: var(--tm-2-light);
+  --tm-3: var(--tm-3-light);
+  --tm-4: var(--tm-4-light);
+  --tm-5: var(--tm-5-light);
+  --tm-file: var(--tm-file-light);
+
+  @media (prefers-color-scheme: dark) {
+    --bg: var(--bg-dark);
+    --surface: var(--surface-dark);
+    --raised: var(--raised-dark);
+    --ink: var(--ink-dark);
+    --muted: var(--muted-dark);
+    --accent: var(--accent-dark);
+    --accent-text: var(--accent-text-dark);
+    --accent-tint: var(--accent-tint-dark);
+    --cta-bg: var(--cta-bg-dark);
+    --cta-ink: var(--cta-ink-dark);
+    --hairline: var(--hairline-dark);
+    --hairline-strong: var(--hairline-strong-dark);
+    --hover: var(--hover-dark);
+    --selected: var(--selected-dark);
+    --card-shadow: var(--shadow-dark);
+    --safe-text: var(--safe-text-dark);
+    --safe-bg: var(--safe-bg-dark);
+    --review-text: var(--review-text-dark);
+    --review-bg: var(--review-bg-dark);
+    --danger-text: var(--danger-text-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --danger-solid: var(--danger-solid-dark);
+    --sb-track: var(--sb-track-dark);
+    --sb-thumb: var(--sb-thumb-dark);
+    --tm-0: var(--tm-0-dark);
+    --tm-1: var(--tm-1-dark);
+    --tm-2: var(--tm-2-dark);
+    --tm-3: var(--tm-3-dark);
+    --tm-4: var(--tm-4-dark);
+    --tm-5: var(--tm-5-dark);
+    --tm-file: var(--tm-file-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg: light-dark(var(--bg-light), var(--bg-dark));
+    --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --raised: light-dark(var(--raised-light), var(--raised-dark));
+    --ink: light-dark(var(--ink-light), var(--ink-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
+    --accent-tint: light-dark(var(--accent-tint-light), var(--accent-tint-dark));
+    --cta-bg: light-dark(var(--cta-bg-light), var(--cta-bg-dark));
+    --cta-ink: light-dark(var(--cta-ink-light), var(--cta-ink-dark));
+    --hairline: light-dark(var(--hairline-light), var(--hairline-dark));
+    --hairline-strong: light-dark(var(--hairline-strong-light), var(--hairline-strong-dark));
+    --hover: light-dark(var(--hover-light), var(--hover-dark));
+    --selected: light-dark(var(--selected-light), var(--selected-dark));
+    --safe-text: light-dark(var(--safe-text-light), var(--safe-text-dark));
+    --safe-bg: light-dark(var(--safe-bg-light), var(--safe-bg-dark));
+    --review-text: light-dark(var(--review-text-light), var(--review-text-dark));
+    --review-bg: light-dark(var(--review-bg-light), var(--review-bg-dark));
+    --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
+    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --danger-solid: light-dark(var(--danger-solid-light), var(--danger-solid-dark));
+    --sb-track: light-dark(var(--sb-track-light), var(--sb-track-dark));
+    --sb-thumb: light-dark(var(--sb-thumb-light), var(--sb-thumb-dark));
+    --tm-0: light-dark(var(--tm-0-light), var(--tm-0-dark));
+    --tm-1: light-dark(var(--tm-1-light), var(--tm-1-dark));
+    --tm-2: light-dark(var(--tm-2-light), var(--tm-2-dark));
+    --tm-3: light-dark(var(--tm-3-light), var(--tm-3-dark));
+    --tm-4: light-dark(var(--tm-4-light), var(--tm-4-dark));
+    --tm-5: light-dark(var(--tm-5-light), var(--tm-5-dark));
+    --tm-file: light-dark(var(--tm-file-light), var(--tm-file-dark));
+  }
+
+  /* Match shadow token to pinned <meta> override as well */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    --card-shadow: var(--shadow-dark);
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    --card-shadow: var(--shadow-light);
+  }
+
+  accent-color: var(--accent);
+  scrollbar-color: var(--sb-thumb) var(--sb-track);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overflow-x: clip;
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background-color: var(--accent-tint);
+  color: var(--ink);
+}
+
+::placeholder {
+  color: var(--muted);
+  opacity: 0.78;
+}
+
+.font-mono-code {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Single-line overflow per modern-web-guidance */
+.truncate-cell {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+
+/* Accessible themed scrollbars (keep native width so drag target stays usable) */
+.atlas-scroll {
+  scrollbar-color: var(--sb-thumb) transparent;
+}
+
+@supports not (scrollbar-color: auto) {
+  .atlas-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .atlas-scroll::-webkit-scrollbar-thumb {
+    background: var(--sb-thumb);
+    border-radius: 0;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  .atlas-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* Frameless window close button: crisp danger fill on hover */
+.atlas-win-close:hover {
+  background-color: var(--danger-solid);
+  color: #fff !important;
+}
+
+/* Sharp 0px architectural composer with focus bottom hairline */
+.atlas-composer-box {
+  background-color: var(--raised);
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+  transition: border-color 140ms var(--ease-out);
+}
+
+.atlas-composer-box:focus-within {
+  border-bottom-color: var(--accent);
+}
+
+/* Native <dialog> modal: sharp 0px square borderless architecture */
+dialog.atlas-dialog {
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 0;
+  background-color: var(--surface);
+  color: var(--ink);
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  box-shadow: var(--card-shadow);
+  margin: auto;
+  transform-origin: center;
+}
+
+/* Independent focus ring that never vanishes under shadows */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Container-driven resizable panes (size-aware-styling) */
+.atlas-pane {
+  container-type: inline-size;
+}
+
+@container (max-width: 480px) {
+  .pane-hide-narrow {
+    display: none;
+  }
+}
+
+@container (max-width: 280px) {
+  .studio-hide-narrow {
+    display: none;
+  }
+}
+
+/* Active left-rail indicator: border-inline-start survives forced-colors */
+.rail-item {
+  border-inline-start: 2px solid transparent;
+}
+
+.rail-item[data-active="true"] {
+  border-inline-start-color: var(--accent);
+  background-color: var(--selected);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* Whisper 1px scan progress line (zero extra layout height) */
+.scan-line-host {
+  position: relative;
+}
+
+.scan-line-host::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%);
+  background-size: 200% 100%;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-out);
+}
+
+.scan-line-host[data-scanning="true"]::after {
+  opacity: 1;
+  animation: atlas-scan-sweep 1.2s var(--ease-in-out) infinite;
+}
+
+@keyframes atlas-scan-sweep {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-line-host[data-scanning="true"]::after {
+    animation: none;
+    background: var(--accent);
+  }
+}
+
+/* Direct-DOM 60fps resizable splitter (6px hit area, 1px hairline) */
+.atlas-splitter {
+  position: relative;
+  width: 6px;
+  margin-inline: -3px;
+  cursor: col-resize;
+  flex-shrink: 0;
+  z-index: 15;
+  touch-action: none;
+  user-select: none;
+}
+
+.atlas-splitter::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 2.5px;
+  width: 1px;
+  background-color: var(--hairline);
+  transition: background-color 140ms var(--ease-out), width 140ms var(--ease-out);
+}
+
+.atlas-splitter:hover::after,
+.atlas-splitter[data-dragging="true"]::after {
+  left: 2px;
+  width: 2px;
+  background-color: var(--accent);
+}
+
+/* Auto-growing chat composer textarea (form-fields-automatically-fit-contents) */
+.atlas-composer-input {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 2.5lh;
+  max-block-size: 9lh;
+  resize: none;
+}
+
+@supports not (field-sizing: content) {
+  .atlas-composer-input {
+    resize: vertical;
+    min-block-size: 56px;
+  }
+}
+
+/* Native <details> accordion per modern-web-guidance `accordion` */
+details.atlas-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  padding-block: 4px;
+}
+
+details.atlas-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.atlas-disclosure > summary::before {
+  content: "";
+  inline-size: 14px;
+  block-size: 14px;
+  flex-shrink: 0;
+  background-color: var(--muted);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  rotate: -90deg;
+}
+
+details.atlas-disclosure[open] > summary::before {
+  rotate: 0deg;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.atlas-disclosure > summary::before {
+    transition: rotate 180ms var(--ease-out);
+  }
+}
+
+details.atlas-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.atlas-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.atlas-disclosure::details-content {
+    transition: block-size 220ms var(--ease-out), content-visibility 220ms var(--ease-out);
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Native <dialog> modal scroll containment (dialog guide) */
+dialog.atlas-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+dialog.atlas-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.atlas-dialog::backdrop {
+  background: rgb(14 13 12 / 0.56);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Raised surface helper with subtle 1px top highlight in dark mode */
+.atlas-raised-card {
+  background-color: var(--raised);
+  box-shadow: var(--card-shadow);
+}
+
+/* Reading prose inside Center Chat (65-72ch calm column) */
+.atlas-md {
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.atlas-md > *:first-child {
+  margin-top: 0;
+}
+
+.atlas-md > *:last-child {
+  margin-bottom: 0;
+}
+
+.atlas-md p {
+  margin: 0.6em 0;
+}
+
+.atlas-md h1,
+.atlas-md h2,
+.atlas-md h3 {
+  font-weight: 600;
+  margin: 1.15em 0 0.4em;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+}
+
+.atlas-md h2 {
+  font-size: 14.5px;
+}
+
+.atlas-md h3 {
+  font-size: 13.5px;
+}
+
+.atlas-md ul,
+.atlas-md ol {
+  margin: 0.5em 0;
+  padding-left: 1.35em;
+}
+
+.atlas-md ul {
+  list-style: disc;
+}
+
+.atlas-md ol {
+  list-style: decimal;
+}
+
+.atlas-md li {
+  margin: 0.25em 0;
+}
+
+.atlas-md code {
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  font-size: 12px;
+  padding: 0.1em 0.35em;
+  border-radius: 0;
+  background-color: var(--raised);
+}
+
+.atlas-md pre {
+  margin: 0.7em 0;
+  padding: 12px;
+  border-radius: 0;
+  background-color: var(--bg);
+  overflow-x: auto;
+}
+
+.atlas-md pre code {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.atlas-md a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.atlas-md blockquote {
+  margin: 0.6em 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--hairline-strong);
+  color: var(--muted);
+}
+
+/* Accessible single-row tablist per modern-web-guidance `tabs` (WCAG 1.4.1 + forced-colors safe) */
+.atlas-tablist {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.atlas-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.atlas-tab {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding-inline: 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+
+.atlas-tab:hover {
+  background-color: var(--hover);
+  color: var(--ink);
+}
+
+.atlas-tab[aria-selected="true"] {
+  color: var(--ink);
+}
+
+/* Underline drawn via border on pseudo-element so forced-colors preserves indicator with zero layout shift */
+.atlas-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--accent);
+}
+
+/* Primary action button (obsidian on light / warm ivory on dark) */
+.atlas-btn-primary {
+  background-color: var(--cta-bg);
+  color: var(--cta-ink);
+  transition: opacity 140ms var(--ease-out);
+}
+
+.atlas-btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.atlas-btn-primary:disabled {
+  opacity: 0.38;
+}
+
+/* Child-state-based row highlight using :has(:checked) + @supports fallback (modern-web-guidance) */
+.atlas-check-row {
+  --row-bg: transparent;
+  background-color: var(--row-bg);
+  transition: background-color 140ms var(--ease-out);
+}
+
+.atlas-check-row:hover {
+  --row-bg: var(--hover);
+}
+
+.atlas-check-row:has(.atlas-row-checkbox:checked) {
+  --row-bg: var(--accent-tint);
+}
+
+@supports not selector(:has(*)) {
+  .atlas-check-row.is-checked {
+    --row-bg: var(--accent-tint);
+  }
+}
+
+.atlas-row-checkbox {
+  accent-color: var(--accent);
+  inline-size: 1.05em;
+  aspect-ratio: 1;
+  margin: 0;
+  cursor: pointer;
+}
+
+.atlas-row-checkbox:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Treemap block interactive styling (sharp 0px blocks, crisp seam) */
+.atlas-tm-block {
+  position: absolute;
+  overflow: hidden;
+  text-align: left;
+  border: 1px solid var(--surface);
+  transition: filter 120ms var(--ease-out), outline-color 120ms var(--ease-out);
+}
+
+.atlas-tm-block:hover {
+  filter: brightness(1.06);
+  z-index: 2;
+  outline: 1px solid var(--ink);
+  outline-offset: -1px;
+}
+
+.atlas-tm-block[data-selected="true"] {
+  z-index: 3;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.atlas-tm-block:focus-visible {
+  z-index: 4;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
