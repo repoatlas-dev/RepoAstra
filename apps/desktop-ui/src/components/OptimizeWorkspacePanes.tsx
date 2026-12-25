@@ -8,6 +8,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
   OptimizeOverview,
   OptimizeRunResult,
@@ -39,11 +40,12 @@ export function OptimizeCenterPane({
   onToggleStartup,
   onAskAiStartup,
 }: OptimizeCenterPaneProps) {
+  const { t } = useI18n();
   const [confirmTaskId, setConfirmTaskId] = useState<string | null>(null);
 
   return (
     <section
-      aria-label="系统安全维护与开机自启"
+      aria-label={t("opt.aria")}
       className="atlas-pane flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--surface)" }}
     >
@@ -58,14 +60,14 @@ export function OptimizeCenterPane({
             data-tauri-drag-region
             className="text-[14px] font-semibold tracking-tight"
           >
-            系统优化
+            {t("opt.title")}
           </h1>
           <span
             data-tauri-drag-region
             className="pane-hide-narrow text-[11.5px]"
             style={{ color: "var(--muted)" }}
           >
-            仅执行安全可逆维护，不触碰 Defender 与核心服务
+            {t("opt.subtitle")}
           </span>
         </div>
 
@@ -85,7 +87,7 @@ export function OptimizeCenterPane({
             className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
             aria-hidden="true"
           />
-          <span>刷新状态</span>
+          <span>{t("common.refresh")}</span>
         </button>
       </header>
 
@@ -96,7 +98,7 @@ export function OptimizeCenterPane({
             style={{ color: "var(--muted)" }}
           >
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            <span>正在检查维护状态与开机启动项…</span>
+            <span>{t("opt.loading")}</span>
           </div>
         ) : (
           <div className="mx-auto max-w-[760px] space-y-6">
@@ -106,54 +108,56 @@ export function OptimizeCenterPane({
                 className="flex items-center justify-between pb-1.5"
                 style={{ borderBottom: "1px solid var(--hairline)" }}
               >
-                <span className="text-[12px] font-semibold">日常安全维护</span>
+                <span className="text-[12px] font-semibold">
+                  {t("opt.tasksTitle")}
+                </span>
                 <span
                   className="inline-flex items-center gap-1 text-[11px]"
                   style={{ color: "var(--safe-text)" }}
                 >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>零系统破坏风险</span>
+                  <span>{t("opt.zeroRisk")}</span>
                 </span>
               </div>
 
-              {overview.tasks.map((t) => {
-                const isRunning = runningTaskId === t.id;
-                const needsConfirm = t.id === "empty_recycle_bin";
+              {overview.tasks.map((task) => {
+                const isRunning = runningTaskId === task.id;
+                const needsConfirm = task.id === "empty_recycle_bin";
                 return (
                   <div
-                    key={t.id}
+                    key={task.id}
                     className="flex items-start justify-between gap-4 px-2 py-3 transition-colors hover:bg-[var(--hover)]"
                     style={{ borderBottom: "1px solid var(--hairline)" }}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="text-[12.5px] font-medium">
-                          {t.title}
+                          {task.title}
                         </span>
                         <span
                           className="text-[11px] tabular-nums"
                           style={{ color: "var(--accent-text)" }}
                         >
-                          {t.metric_label}
-                          {t.bytes > 0 ? ` · ${formatBytes(t.bytes)}` : ""}
+                          {task.metric_label}
+                          {task.bytes > 0 ? ` · ${formatBytes(task.bytes)}` : ""}
                         </span>
                       </div>
                       <div
                         className="mt-0.5 text-[11.5px]"
                         style={{ color: "var(--muted)" }}
                       >
-                        {t.description}
+                        {task.description}
                       </div>
                       <div
                         className="mt-0.5 text-[11px] opacity-80"
                         style={{ color: "var(--muted)" }}
                       >
-                        {t.reversible_note}
+                        {task.reversible_note}
                       </div>
                     </div>
 
                     <div className="shrink-0">
-                      {needsConfirm && confirmTaskId === t.id ? (
+                      {needsConfirm && confirmTaskId === task.id ? (
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
@@ -164,14 +168,14 @@ export function OptimizeCenterPane({
                               color: "var(--muted)",
                             }}
                           >
-                            取消
+                            {t("common.cancel")}
                           </button>
                           <button
                             type="button"
                             disabled={isRunning}
                             onClick={() => {
                               setConfirmTaskId(null);
-                              onRunTask(t.id);
+                              onRunTask(task.id);
                             }}
                             className="h-7 px-2.5 text-[11.5px] font-medium"
                             style={{
@@ -179,7 +183,7 @@ export function OptimizeCenterPane({
                               color: "#fff",
                             }}
                           >
-                            确认清空
+                            {t("opt.confirmEmpty")}
                           </button>
                         </div>
                       ) : (
@@ -187,8 +191,8 @@ export function OptimizeCenterPane({
                           type="button"
                           disabled={runningTaskId !== null}
                           onClick={() => {
-                            if (needsConfirm) setConfirmTaskId(t.id);
-                            else onRunTask(t.id);
+                            if (needsConfirm) setConfirmTaskId(task.id);
+                            else onRunTask(task.id);
                           }}
                           className="flex h-7 items-center gap-1 px-2.5 text-[12px] font-medium hover:bg-[var(--selected)] disabled:opacity-45"
                           style={{
@@ -204,7 +208,9 @@ export function OptimizeCenterPane({
                           ) : (
                             <Play className="h-3 w-3" aria-hidden="true" />
                           )}
-                          <span>{isRunning ? "执行中" : "执行"}</span>
+                          <span>
+                            {isRunning ? t("opt.running") : t("opt.run")}
+                          </span>
                         </button>
                       )}
                     </div>
@@ -213,17 +219,19 @@ export function OptimizeCenterPane({
               })}
             </div>
 
-            {/* Section 2: Windows Startup Manager (Task Manager StartupApproved Parity) */}
+            {/* Section 2: Windows Startup Manager */}
             <div className="space-y-1">
               <div
                 className="flex items-center justify-between pb-1.5"
                 style={{ borderBottom: "1px solid var(--hairline)" }}
               >
                 <span className="text-[12px] font-semibold">
-                  Windows 开机自启项（{overview.startup_items.length}）
+                  {t("opt.startupTitle", {
+                    count: overview.startup_items.length,
+                  })}
                 </span>
                 <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  同步 Windows 任务管理器 StartupApproved，随时可还原
+                  {t("opt.startupSyncNote")}
                 </span>
               </div>
 
@@ -232,7 +240,7 @@ export function OptimizeCenterPane({
                   className="py-6 text-center text-[12px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  未检测到开机自启项
+                  {t("opt.noStartup")}
                 </div>
               ) : (
                 overview.startup_items.map((item) => {
@@ -259,10 +267,10 @@ export function OptimizeCenterPane({
                             }}
                           >
                             {item.scope === "hkcu_run"
-                              ? "用户注册表"
+                              ? t("opt.scopeUserReg")
                               : item.scope === "startup_folder"
-                                ? "启动文件夹"
-                                : "系统级只读"}
+                                ? t("opt.scopeStartupDir")
+                                : t("opt.scopeSystemRo")}
                           </span>
                         </div>
                         <div
@@ -278,12 +286,15 @@ export function OptimizeCenterPane({
                         <button
                           type="button"
                           onClick={() => onAskAiStartup(item)}
-                          title="问 AI 这个自启项能不能禁用"
-                          aria-label={`问 AI ${item.name}`}
+                          title={t("common.askAi")}
+                          aria-label={`${t("common.askAi")} ${item.name}`}
                           className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--selected)]"
                           style={{ color: "var(--accent-text)" }}
                         >
-                          <MessageCircleQuestion className="h-3.5 w-3.5" aria-hidden="true" />
+                          <MessageCircleQuestion
+                            className="h-3.5 w-3.5"
+                            aria-hidden="true"
+                          />
                         </button>
 
                         {item.editable ? (
@@ -303,14 +314,18 @@ export function OptimizeCenterPane({
                               border: "1px solid var(--hairline)",
                             }}
                           >
-                            {busy ? "…" : item.enabled ? "已启用" : "已禁用"}
+                            {busy
+                              ? "…"
+                              : item.enabled
+                                ? t("opt.enabled")
+                                : t("opt.disabled")}
                           </button>
                         ) : (
                           <span
                             className="px-2 text-[11px]"
                             style={{ color: "var(--muted)" }}
                           >
-                            {item.enabled ? "已启用" : "已禁用"}
+                            {item.enabled ? t("opt.enabled") : t("opt.disabled")}
                           </span>
                         )}
                       </div>
@@ -355,10 +370,12 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
     },
     ref,
   ) {
+    const { t } = useI18n();
+
     return (
       <aside
         ref={ref}
-        aria-label="维护记录与 AI 系统参谋"
+        aria-label={t("opt.rightAria")}
         style={{ width: `${width}px`, backgroundColor: "var(--bg)" }}
         className="atlas-pane flex shrink-0 flex-col overflow-hidden"
       >
@@ -371,7 +388,7 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
             data-tauri-drag-region
             className="truncate-cell text-[13px] font-semibold"
           >
-            维护回执
+            {t("opt.rightTitle")}
           </span>
           <div data-tauri-drag-region className="flex-1 self-stretch" />
           <WindowControls />
@@ -379,13 +396,14 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
 
         <div className="atlas-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 text-[12px]">
           {runLog.length === 0 ? (
-            <div style={{ color: "var(--muted)" }}>
-              遇到不认识的 Windows 开机启动项，点行内「?」让 AI 结合命令路径帮你判断是否可以安全关闭。
-            </div>
+            <div style={{ color: "var(--muted)" }}>{t("opt.rightEmpty")}</div>
           ) : (
             <div className="space-y-1.5">
-              <div className="text-[11px] font-medium" style={{ color: "var(--muted)" }}>
-                本次执行日志
+              <div
+                className="text-[11px] font-medium"
+                style={{ color: "var(--muted)" }}
+              >
+                {t("opt.runLogTitle")}
               </div>
               {runLog.map((r, i) => (
                 <div
@@ -400,9 +418,15 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
                 >
                   <div className="flex items-start gap-1.5 font-medium">
                     {r.ok ? (
-                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <CheckCircle2
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
                     ) : (
-                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
                     )}
                     <span>{r.message}</span>
                   </div>
@@ -417,7 +441,9 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
               style={{ borderTop: "1px solid var(--hairline)" }}
             >
               <div className="text-[11.5px] font-semibold">
-                检测到的失效快捷方式（{overview.broken_shortcuts.length}）
+                {t("opt.brokenShortcuts", {
+                  count: overview.broken_shortcuts.length,
+                })}
               </div>
               <ul className="space-y-1">
                 {overview.broken_shortcuts.slice(0, 15).map((p) => (
@@ -439,7 +465,7 @@ export const OptimizeRightPane = forwardRef<HTMLElement, OptimizeRightPaneProps>
           open={advisorOpen}
           onToggle={onToggleAdvisor}
           label={advisorLabel}
-          placeholder="问 AI 某个开机自启项能不能禁用…"
+          placeholder={t("opt.advisorPlaceholder")}
           turns={advisorTurns}
           busy={advisorBusy}
           onSend={onSendAdvisor}

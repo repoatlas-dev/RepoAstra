@@ -2,6 +2,8 @@ import { forwardRef, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
+  Eye,
+  EyeOff,
   File,
   Folder,
   FolderOpen,
@@ -9,17 +11,28 @@ import {
   Loader2,
   MessageCircleQuestion,
   RefreshCw,
+  Share2,
   ShieldOff,
   Trash2,
   Zap,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
   AnalyzeEntry,
   AnalyzeLargeFile,
   AnalyzeSnapshot,
   DriveInfo,
 } from "../types/atlas";
-import { formatBytes, formatBytesCapped, formatObservedTime } from "../utils/format";
+import {
+  formatBytes,
+  formatBytesCapped,
+  formatObservedTime,
+} from "../utils/format";
+import {
+  createEntryMasker,
+  maskFileSystemPath,
+  maskLargeFile,
+} from "../utils/privacyMask";
 import type { UiChatTurn } from "./ChatPane";
 import { RightAdvisorSection } from "./RightAdvisorSection";
 import { SpaceTreemap } from "./SpaceTreemap";
@@ -54,12 +67,15 @@ interface AnalyzeCenterPaneProps {
   snapshot: AnalyzeSnapshot | null;
   scanning: boolean;
   mftScanning: boolean;
+  privacyMask: boolean;
   selectedTarget: AnalyzeSelectedTarget | null;
+  onTogglePrivacyMask: () => void;
   onSelectRoot: (path: string) => void;
   onPickCustomDir: () => void;
   onRescan: () => void;
   onRunMftTurbo: (driveLetter: string) => void;
   onSelectTarget: (target: AnalyzeSelectedTarget) => void;
+  onOpenReceipt: () => void;
   onOpenPath: (path: string) => void;
   onAskAiTarget: (target: AnalyzeSelectedTarget) => void;
   onWhitelistPath: (path: string, label: string) => void;
@@ -72,16 +88,20 @@ export function AnalyzeCenterPane({
   snapshot,
   scanning,
   mftScanning,
+  privacyMask,
   selectedTarget,
+  onTogglePrivacyMask,
   onSelectRoot,
   onPickCustomDir,
   onRescan,
   onRunMftTurbo,
   onSelectTarget,
+  onOpenReceipt,
   onOpenPath,
   onAskAiTarget,
   onWhitelistPath,
 }: AnalyzeCenterPaneProps) {
+  const { locale, t } = useI18n();
   const [activeTab, setActiveTab] = useState<"split" | "blocks" | "files">(
     "split",
   );
@@ -90,35 +110,45 @@ export function AnalyzeCenterPane({
   const blocksTabRef = useRef<HTMLButtonElement>(null);
   const filesTabRef = useRef<HTMLButtonElement>(null);
 
-  // Detect the NTFS drive backing `currentRoot` (`C:\...`) so opt-in MFT Turbo is reachable from any folder!
   const activeNtfsDrive = useMemo(() => {
     const clean = currentRoot.replace(/\//g, "\\").trim();
     const m = /^([A-Za-z]):/.exec(clean);
     if (!m) return null;
     const letter = m[1].toUpperCase();
-    return drives.find((d) => d.letter.toUpperCase() === letter && d.is_ntfs) ?? null;
+    return (
+      drives.find((d) => d.letter.toUpperCase() === letter && d.is_ntfs) ?? null
+    );
   }, [currentRoot, drives]);
 
   const breadcrumbs = useMemo(() => {
-    const clean = currentRoot.replace(/\//g, "\\").replace(/\\+$/, "");
-    if (!clean) return [];
-    const parts = clean.split("\\").filter(Boolean);
+    const rawClean = currentRoot.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (!rawClean) return [];
+    const maskedFull = privacyMask ? maskFileSystemPath(rawClean) : rawClean;
+    const rawParts = rawClean.split("\\").filter(Boolean);
+    const maskedParts = maskedFull.split("\\").filter(Boolean);
     const crumbs: { label: string; path: string }[] = [];
     let acc = "";
-    for (let i = 0; i < parts.length; i++) {
-      if (i === 0 && parts[0].endsWith(":")) {
-        acc = `${parts[0]}\\`;
+    for (let i = 0; i < rawParts.length; i++) {
+      if (i === 0 && rawParts[0].endsWith(":")) {
+        acc = `${rawParts[0]}\\`;
         crumbs.push({ label: acc, path: acc });
       } else {
-        acc = acc.endsWith("\\") ? `${acc}${parts[i]}` : `${acc}\\${parts[i]}`;
-        crumbs.push({ label: parts[i], path: acc });
+        acc = acc.endsWith("\\")
+          ? `${acc}${rawParts[i]}`
+          : `${acc}\\${rawParts[i]}`;
+        crumbs.push({ label: maskedParts[i] ?? rawParts[i], path: acc });
       }
     }
     return crumbs;
-  }, [currentRoot]);
+  }, [currentRoot, privacyMask]);
 
   const parentPath =
     breadcrumbs.length > 1 ? breadcrumbs[breadcrumbs.length - 2].path : null;
+
+  const entryMasker = useMemo(
+    () => createEntryMasker(snapshot?.entries ?? []),
+    [snapshot?.entries],
+  );
 
   const entryToTarget = (e: AnalyzeEntry): AnalyzeSelectedTarget => ({
     kind: "entry",
@@ -146,7 +176,7 @@ export function AnalyzeCenterPane({
 
   return (
     <section
-      aria-label="磁盘空间分析工作区"
+      aria-label={t("space.aria")}
       className="atlas-pane flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--surface)" }}
     >
@@ -157,12 +187,15 @@ export function AnalyzeCenterPane({
         data-scanning={busy ? "true" : "false"}
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
-        <div data-tauri-drag-region className="flex min-w-0 items-baseline gap-2.5">
+        <div
+          data-tauri-drag-region
+          className="flex min-w-0 items-baseline gap-2.5"
+        >
           <h1
             data-tauri-drag-region
             className="truncate-cell text-[14px] font-semibold tracking-tight"
           >
-            空间分析
+            {t("space.title")}
           </h1>
           {snapshot ? (
             <span
@@ -170,10 +203,13 @@ export function AnalyzeCenterPane({
               className="pane-hide-narrow text-[11.5px] tabular-nums"
               style={{ color: "var(--muted)" }}
             >
-              {snapshot.engine_mode === "mft_turbo" ? "MFT 极速" : "Win32 并行"} ·{" "}
+              {snapshot.engine_mode === "mft_turbo"
+                ? t("space.engineMft")
+                : t("space.engineNt")}{" "}
+              ·{" "}
               {snapshot.from_cache && snapshot.scan_duration_ms === 0
-                ? "内存树秒开 (<1ms)"
-                : `${formatObservedTime(snapshot.scanned_at_s)} · ${snapshot.scan_duration_ms}ms`}
+                ? t("space.memCache")
+                : `${formatObservedTime(snapshot.scanned_at_s, locale)} · ${snapshot.scan_duration_ms}ms`}
             </span>
           ) : null}
         </div>
@@ -181,12 +217,54 @@ export function AnalyzeCenterPane({
         <div data-tauri-drag-region className="flex-1 self-stretch" />
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Privacy Mask One-Click Toggle for Screen Recordings */}
+          <button
+            type="button"
+            data-privacy-mask="true"
+            aria-pressed={privacyMask}
+            onClick={onTogglePrivacyMask}
+            title={t("space.privacyMaskTitle")}
+            className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover)]"
+            style={{
+              backgroundColor: privacyMask
+                ? "var(--accent-tint)"
+                : "transparent",
+              border: privacyMask
+                ? "1px solid var(--accent)"
+                : "1px solid var(--hairline-strong)",
+              color: privacyMask ? "var(--accent-text)" : "var(--ink)",
+            }}
+          >
+            {privacyMask ? (
+              <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{t("space.privacyMask")}</span>
+          </button>
+
+          {snapshot ? (
+            <button
+              type="button"
+              onClick={onOpenReceipt}
+              title={t("common.shareReceipt")}
+              aria-label={t("common.shareReceipt")}
+              className="flex h-7 w-7 items-center justify-center transition-colors hover:bg-[var(--hover)]"
+              style={{
+                border: "1px solid var(--hairline-strong)",
+                color: "var(--ink)",
+              }}
+            >
+              <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+
           {activeNtfsDrive ? (
             <button
               type="button"
               disabled={busy}
               onClick={() => onRunMftTurbo(activeNtfsDrive.letter)}
-              title="按需申请一次 UAC 管理员权限，直接读取 NTFS $MFT 秒扫全盘"
+              title={t("space.mftTitle")}
               className="flex h-7 items-center gap-1 px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
               style={{
                 border: "1px solid var(--accent)",
@@ -196,8 +274,8 @@ export function AnalyzeCenterPane({
               <Zap className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {mftScanning
-                  ? "MFT 扫描中"
-                  : `${activeNtfsDrive.letter}: 盘 MFT 极速`}
+                  ? t("space.mftScanning")
+                  : t("space.mftBtn", { letter: activeNtfsDrive.letter })}
               </span>
             </button>
           ) : null}
@@ -216,10 +294,25 @@ export function AnalyzeCenterPane({
               className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
               aria-hidden="true"
             />
-            <span>{scanning ? "扫描中" : "重新扫描"}</span>
+            <span>{scanning ? t("common.scanning") : t("common.rescan")}</span>
           </button>
         </div>
       </header>
+
+      {/* Privacy Mask Active Notice Strip */}
+      {privacyMask ? (
+        <div
+          className="flex shrink-0 items-center gap-2 px-4 py-1 text-[11.5px]"
+          style={{
+            backgroundColor: "var(--accent-tint)",
+            borderBottom: "1px solid var(--hairline)",
+            color: "var(--accent-text)",
+          }}
+        >
+          <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{t("space.privacyActiveBanner")}</span>
+        </div>
+      ) : null}
 
       {/* Drive & Quick Root Strip */}
       <div
@@ -231,7 +324,9 @@ export function AnalyzeCenterPane({
       >
         {drives.map((d) => {
           const active =
-            currentRoot.toUpperCase().startsWith(`${d.letter.toUpperCase()}:\\`) &&
+            currentRoot
+              .toUpperCase()
+              .startsWith(`${d.letter.toUpperCase()}:\\`) &&
             currentRoot.length <= 3;
           const pct =
             d.total_bytes > 0
@@ -256,7 +351,10 @@ export function AnalyzeCenterPane({
                 {d.letter}:
               </span>
               <span className="text-[11px] tabular-nums">
-                余 {formatBytes(d.free_bytes)} ({pct}%)
+                {t("space.freePct", {
+                  free: formatBytes(d.free_bytes),
+                  pct,
+                })}
               </span>
             </button>
           );
@@ -275,7 +373,7 @@ export function AnalyzeCenterPane({
             color: "var(--ink)",
           }}
         >
-          <span>用户主目录</span>
+          <span>{t("space.userHome")}</span>
         </button>
 
         <button
@@ -288,11 +386,11 @@ export function AnalyzeCenterPane({
           }}
         >
           <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>选择目录…</span>
+          <span>{t("space.pickDir")}</span>
         </button>
       </div>
 
-      {/* Breadcrumb Bar + Tabs */}
+      {/* Breadcrumb Bar */}
       <div
         className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
@@ -304,8 +402,8 @@ export function AnalyzeCenterPane({
             onClick={() => {
               if (parentPath) onSelectRoot(parentPath);
             }}
-            title="返回上一级目录"
-            aria-label="返回上一级目录"
+            title={t("space.parentDir")}
+            aria-label={t("space.parentDir")}
             className="flex h-6 w-6 shrink-0 items-center justify-center hover:bg-[var(--hover)] disabled:opacity-30"
             style={{ color: "var(--muted)" }}
           >
@@ -343,14 +441,17 @@ export function AnalyzeCenterPane({
             className="shrink-0 text-[12px] font-medium tabular-nums"
             style={{ color: "var(--ink)" }}
           >
-            合计 {formatBytesCapped(snapshot.total_bytes, snapshot.capped)}
+            {t("space.total", {
+              size: formatBytesCapped(snapshot.total_bytes, snapshot.capped),
+            })}
           </span>
         ) : null}
       </div>
 
+      {/* View Mode Tabs */}
       <div
         role="tablist"
-        aria-label="空间分析视图"
+        aria-label={t("space.viewsAria")}
         className="atlas-tablist shrink-0 px-3 select-none"
       >
         <button
@@ -374,9 +475,12 @@ export function AnalyzeCenterPane({
           }}
           className="atlas-tab"
         >
-          <span>空间块图</span>
+          <span>{t("space.tab.split")}</span>
           {snapshot ? (
-            <span className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+            <span
+              className="text-[11px] tabular-nums"
+              style={{ color: "var(--muted)" }}
+            >
               {snapshot.entries.length}
             </span>
           ) : null}
@@ -403,7 +507,7 @@ export function AnalyzeCenterPane({
           }}
           className="atlas-tab"
         >
-          <span>全屏块图</span>
+          <span>{t("space.tab.blocks")}</span>
         </button>
 
         <button
@@ -427,9 +531,12 @@ export function AnalyzeCenterPane({
           }}
           className="atlas-tab"
         >
-          <span>Top 大文件</span>
+          <span>{t("space.tab.files")}</span>
           {snapshot ? (
-            <span className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+            <span
+              className="text-[11px] tabular-nums"
+              style={{ color: "var(--muted)" }}
+            >
               {snapshot.large_files.length}
             </span>
           ) : null}
@@ -458,8 +565,12 @@ export function AnalyzeCenterPane({
             <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
             <div>
               {mftScanning
-                ? "正在通过 NTFS $MFT 极速解析全盘空间…"
-                : `正在 16 线程并行分析 ${currentRoot} …`}
+                ? t("space.scanningMft")
+                : t("space.scanningNt", {
+                    root: privacyMask
+                      ? maskFileSystemPath(currentRoot)
+                      : currentRoot,
+                  })}
             </div>
           </div>
         ) : !snapshot ? (
@@ -467,7 +578,7 @@ export function AnalyzeCenterPane({
             className="flex h-48 flex-col items-center justify-center gap-2 text-[12.5px]"
             style={{ color: "var(--muted)" }}
           >
-            选择顶部磁盘或目录开始空间分析
+            {t("space.emptyPrompt")}
           </div>
         ) : activeTab === "blocks" ? (
           <div className="flex min-h-0 flex-1 flex-col">
@@ -475,6 +586,7 @@ export function AnalyzeCenterPane({
               entries={snapshot.entries}
               totalBytes={snapshot.total_bytes}
               selectedPath={selectedTarget?.path ?? null}
+              privacyMask={privacyMask}
               fillHeight
               onSelectEntry={(e) => onSelectTarget(entryToTarget(e))}
               onDrillDir={(p) => onSelectRoot(p)}
@@ -487,6 +599,7 @@ export function AnalyzeCenterPane({
                 entries={snapshot.entries}
                 totalBytes={snapshot.total_bytes}
                 selectedPath={selectedTarget?.path ?? null}
+                privacyMask={privacyMask}
                 height={252}
                 onSelectEntry={(e) => onSelectTarget(entryToTarget(e))}
                 onDrillDir={(p) => onSelectRoot(p)}
@@ -494,151 +607,173 @@ export function AnalyzeCenterPane({
             ) : null}
 
             <div>
-            {snapshot.entries.length === 0 ? (
-              <div className="py-10 text-center text-[12.5px]" style={{ color: "var(--muted)" }}>
-                该目录为空或无法读取子项。
-              </div>
-            ) : (
-              snapshot.entries.map((e) => {
-                const isSel = selectedTarget?.path === e.path;
-                const barW = Math.max(0.5, Math.min(100, e.share_pct));
-                const tgt = entryToTarget(e);
-                return (
-                  <div
-                    key={e.path}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectTarget(tgt)}
-                    onKeyDown={(ev) => {
-                      if (ev.key === "Enter" || ev.key === " ") {
-                        ev.preventDefault();
-                        onSelectTarget(tgt);
-                      }
-                    }}
-                    onDoubleClick={() => {
-                      if (e.is_dir) onSelectRoot(e.path);
-                    }}
-                    className="group relative cursor-pointer px-2.5 py-2 transition-colors hover:bg-[var(--hover)]"
-                    style={{
-                      borderBottom: "1px solid var(--hairline)",
-                      backgroundColor: isSel ? "var(--selected)" : undefined,
-                    }}
-                  >
-                    {/* Quiet optical proportion fill behind row */}
+              {snapshot.entries.length === 0 ? (
+                <div
+                  className="py-10 text-center text-[12.5px]"
+                  style={{ color: "var(--muted)" }}
+                >
+                  {t("space.emptyDir")}
+                </div>
+              ) : (
+                snapshot.entries.map((e) => {
+                  const isSel = selectedTarget?.path === e.path;
+                  const barW = Math.max(0.5, Math.min(100, e.share_pct));
+                  const tgt = entryToTarget(e);
+                  const displayName = privacyMask
+                    ? entryMasker.labelForEntry(e)
+                    : e.name;
+
+                  return (
                     <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-y-0 left-0"
-                      style={{
-                        width: `${barW}%`,
-                        backgroundColor: "var(--accent-tint)",
-                        opacity: 0.65,
+                      key={e.path}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onSelectTarget(tgt)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          onSelectTarget(tgt);
+                        }
                       }}
-                    />
+                      onDoubleClick={() => {
+                        if (e.is_dir) onSelectRoot(e.path);
+                      }}
+                      className="group relative cursor-pointer px-2.5 py-2 transition-colors hover:bg-[var(--hover)]"
+                      style={{
+                        borderBottom: "1px solid var(--hairline)",
+                        backgroundColor: isSel ? "var(--selected)" : undefined,
+                      }}
+                    >
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-y-0 left-0"
+                        style={{
+                          width: `${barW}%`,
+                          backgroundColor: "var(--accent-tint)",
+                          opacity: 0.65,
+                        }}
+                      />
 
-                    <div className="relative flex items-center justify-between gap-3">
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        {e.is_dir ? (
-                          <Folder
-                            className="h-3.5 w-3.5 shrink-0"
-                            style={{ color: "var(--accent-text)" }}
-                            aria-hidden="true"
-                          />
-                        ) : (
-                          <File
-                            className="h-3.5 w-3.5 shrink-0"
-                            style={{ color: "var(--muted)" }}
-                            aria-hidden="true"
-                          />
-                        )}
-                        <span className="truncate-cell text-[12.5px] font-medium">
-                          {e.name}
-                        </span>
-                        {e.is_dir ? (
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onSelectRoot(e.path);
-                            }}
-                            className="shrink-0 px-1.5 py-0.5 text-[10.5px] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--selected)]"
-                            style={{ color: "var(--accent-text)" }}
-                          >
-                            进入
-                          </button>
-                        ) : null}
-                      </div>
+                      <div className="relative flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {e.is_dir ? (
+                            <Folder
+                              className="h-3.5 w-3.5 shrink-0"
+                              style={{ color: "var(--accent-text)" }}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <File
+                              className="h-3.5 w-3.5 shrink-0"
+                              style={{ color: "var(--muted)" }}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="truncate-cell text-[12.5px] font-medium">
+                            {displayName}
+                          </span>
+                          {e.is_dir ? (
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onSelectRoot(e.path);
+                              }}
+                              className="shrink-0 px-1.5 py-0.5 text-[10.5px] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--selected)]"
+                              style={{ color: "var(--accent-text)" }}
+                            >
+                              {t("space.enterDir")}
+                            </button>
+                          ) : null}
+                        </div>
 
-                      <div className="flex shrink-0 items-center gap-3">
-                        <span
-                          className="pane-hide-narrow text-[11px] tabular-nums"
-                          style={{ color: "var(--muted)" }}
-                        >
-                          {e.share_pct.toFixed(1)}%
-                        </span>
-                        <span className="w-20 text-right text-[12.5px] font-medium tabular-nums">
-                          {formatBytesCapped(e.bytes, e.capped)}
-                        </span>
-
-                        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onOpenPath(e.path);
-                            }}
-                            title="打开目录"
-                            aria-label={`打开 ${e.name}`}
-                            className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
-                            style={{ color: "var(--muted)" }}
-                          >
-                            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onSelectTarget(tgt);
-                              onAskAiTarget(tgt);
-                            }}
-                            title="问 AI 这个目录/文件能不能删"
-                            aria-label={`问 AI ${e.name}`}
-                            className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
-                            style={{ color: "var(--accent-text)" }}
-                          >
-                            <MessageCircleQuestion className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              onWhitelistPath(e.path, e.name);
-                            }}
-                            title="加入白名单"
-                            aria-label={`将 ${e.name} 加入白名单`}
-                            className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
+                        <div className="flex shrink-0 items-center gap-3">
+                          <span
+                            className="pane-hide-narrow text-[11px] tabular-nums"
                             style={{ color: "var(--muted)" }}
                           >
-                            <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
+                            {e.share_pct.toFixed(1)}%
+                          </span>
+                          <span className="w-20 text-right text-[12.5px] font-medium tabular-nums">
+                            {formatBytesCapped(e.bytes, e.capped)}
+                          </span>
+
+                          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onOpenPath(e.path);
+                              }}
+                              title={t("common.openFolder")}
+                              aria-label={`${t("common.openFolder")} ${displayName}`}
+                              className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
+                              style={{ color: "var(--muted)" }}
+                            >
+                              <FolderOpen
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onSelectTarget(tgt);
+                                onAskAiTarget(tgt);
+                              }}
+                              title={t("common.askAi")}
+                              aria-label={`${t("common.askAi")} ${displayName}`}
+                              className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
+                              style={{ color: "var(--accent-text)" }}
+                            >
+                              <MessageCircleQuestion
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                onWhitelistPath(e.path, e.name);
+                              }}
+                              title={t("common.whitelist")}
+                              aria-label={`${t("common.whitelist")} ${displayName}`}
+                              className="flex h-6 w-6 items-center justify-center hover:bg-[var(--selected)]"
+                              style={{ color: "var(--muted)" }}
+                            >
+                              <ShieldOff
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
+                  );
+                })
+              )}
             </div>
           </div>
         ) : (
           <div className="mx-auto w-full max-w-[860px]">
             {snapshot.large_files.length === 0 ? (
-              <div className="py-10 text-center text-[12.5px]" style={{ color: "var(--muted)" }}>
-                当前目录下未发现超过 10 MB 的大型单文件。
+              <div
+                className="py-10 text-center text-[12.5px]"
+                style={{ color: "var(--muted)" }}
+              >
+                {t("space.noLargeFiles")}
               </div>
             ) : (
-              snapshot.large_files.map((f) => {
+              snapshot.large_files.map((f, idx) => {
                 const isSel = selectedTarget?.path === f.path;
                 const tgt = fileToTarget(f);
+                const masked = privacyMask ? maskLargeFile(f, idx) : null;
+                const displayName = masked ? masked.name : f.name;
+                const displayPath = masked ? masked.path : f.path;
+
                 return (
                   <div
                     key={f.path}
@@ -659,14 +794,14 @@ export function AnalyzeCenterPane({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="truncate-cell text-[12.5px] font-medium">
-                        {f.name}
+                        {displayName}
                       </div>
                       <div
                         className="truncate-cell font-mono-code text-[11px]"
                         style={{ color: "var(--muted)" }}
-                        title={f.path}
+                        title={displayPath}
                       >
-                        {f.path}
+                        {displayPath}
                       </div>
                     </div>
 
@@ -683,12 +818,15 @@ export function AnalyzeCenterPane({
                           ev.stopPropagation();
                           onOpenPath(f.path);
                         }}
-                        title="在资源管理器中定位"
-                        aria-label={`定位 ${f.name}`}
+                        title={t("space.openLocation")}
+                        aria-label={`${t("space.openLocation")} ${displayName}`}
                         className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--selected)]"
                         style={{ color: "var(--muted)" }}
                       >
-                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        <FolderOpen
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        />
                       </button>
                       <button
                         type="button"
@@ -697,12 +835,15 @@ export function AnalyzeCenterPane({
                           onSelectTarget(tgt);
                           onAskAiTarget(tgt);
                         }}
-                        title="问 AI 这个大文件能不能删"
-                        aria-label={`问 AI ${f.name}`}
+                        title={t("common.askAi")}
+                        aria-label={`${t("common.askAi")} ${displayName}`}
                         className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--selected)]"
                         style={{ color: "var(--accent-text)" }}
                       >
-                        <MessageCircleQuestion className="h-3.5 w-3.5" aria-hidden="true" />
+                        <MessageCircleQuestion
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        />
                       </button>
                     </div>
                   </div>
@@ -719,11 +860,11 @@ export function AnalyzeCenterPane({
 interface AnalyzeRightPaneProps {
   width: number;
   target: AnalyzeSelectedTarget | null;
-  permanentDelete: boolean;
+  privacyMask: boolean;
   deleting: boolean;
   onDrillIn: (path: string) => void;
   onOpenPath: (path: string) => void;
-  onDeleteTarget: (path: string) => void;
+  onDeleteTarget: (path: string, permanent: boolean) => void;
   onWhitelistTarget: (path: string, label: string) => void;
   advisorOpen: boolean;
   onToggleAdvisor: () => void;
@@ -739,7 +880,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
     {
       width,
       target,
-      permanentDelete,
+      privacyMask,
       deleting,
       onDrillIn,
       onOpenPath,
@@ -755,16 +896,30 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
     },
     ref,
   ) {
+    const { locale, t } = useI18n();
     const [confirming, setConfirming] = useState(false);
+    const [oneTimePermanent, setOneTimePermanent] = useState(false);
 
     useEffect(() => {
       setConfirming(false);
+      setOneTimePermanent(false);
     }, [target?.path]);
+
+    const displayPath = target
+      ? privacyMask
+        ? maskFileSystemPath(target.path)
+        : target.path
+      : "";
+    const displayName = target
+      ? privacyMask
+        ? displayPath.split("\\").filter(Boolean).pop() ?? target.name
+        : target.name
+      : "";
 
     return (
       <aside
         ref={ref}
-        aria-label="空间项详情与 AI 参谋"
+        aria-label={t("space.rightAria")}
         style={{ width: `${width}px`, backgroundColor: "var(--bg)" }}
         className="atlas-pane flex shrink-0 flex-col overflow-hidden"
       >
@@ -777,7 +932,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
             data-tauri-drag-region
             className="truncate-cell text-[13px] font-semibold"
           >
-            路径详情
+            {t("space.rightTitle")}
           </span>
           <div data-tauri-drag-region className="flex-1 self-stretch" />
           <WindowControls />
@@ -785,18 +940,16 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
 
         <div className="atlas-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 text-[12.5px]">
           {!target ? (
-            <div style={{ color: "var(--muted)" }}>
-              点击左侧任意目录或大文件查看详情、定位目录、问 AI 用途，或安全移入回收站。双击文件夹可直接钻取。
-            </div>
+            <div style={{ color: "var(--muted)" }}>{t("space.rightEmpty")}</div>
           ) : (
             <div className="space-y-4">
               <div>
-                <div className="text-[14px] font-semibold">{target.name}</div>
+                <div className="text-[14px] font-semibold">{displayName}</div>
                 <div
                   className="font-mono-code mt-1 break-all text-[11px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  {target.path}
+                  {displayPath}
                 </div>
               </div>
 
@@ -809,7 +962,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
               >
                 <div>
                   <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-                    占用空间
+                    {t("space.sizeLabel")}
                   </div>
                   <div className="mt-0.5 text-[15px] font-semibold tabular-nums">
                     {formatBytes(target.bytes)}
@@ -817,10 +970,10 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                 </div>
                 <div>
                   <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-                    最近修改
+                    {t("space.mtimeLabel")}
                   </div>
                   <div className="mt-0.5 text-[13px] tabular-nums">
-                    {formatObservedTime(target.mtimeS)}
+                    {formatObservedTime(target.mtimeS, locale)}
                   </div>
                 </div>
               </div>
@@ -833,7 +986,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                     className="atlas-btn-primary flex h-8 w-full items-center justify-center gap-1.5 text-[12px] font-medium"
                   >
                     <Folder className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>钻取进入此目录</span>
+                    <span>{t("space.drillIn")}</span>
                   </button>
                 ) : null}
 
@@ -848,7 +1001,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                     }}
                   >
                     <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>打开位置</span>
+                    <span>{t("space.openLocation")}</span>
                   </button>
                   <button
                     type="button"
@@ -860,7 +1013,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                     }}
                   >
                     <ShieldOff className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>加白名单</span>
+                    <span>{t("common.whitelist")}</span>
                   </button>
                 </div>
 
@@ -872,7 +1025,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                       color: "var(--muted)",
                     }}
                   >
-                    该路径处于红线保护区，禁止在 RepoAstra 中删除。
+                    {t("space.protectedNote")}
                   </div>
                 ) : confirming ? (
                   <div className="space-y-2 pt-1">
@@ -883,27 +1036,53 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                         color: "var(--danger-text)",
                       }}
                     >
-                      确认将「{target.name}」（{formatBytes(target.bytes)}）
-                      {permanentDelete ? "直接永久删除" : "移入 Windows 回收站"}？
+                      {t("space.deleteConfirm", {
+                        name: displayName,
+                        size: formatBytes(target.bytes),
+                        mode: oneTimePermanent
+                          ? t("studio.verbPermanent")
+                          : t("studio.verbRecycle"),
+                      })}
                     </div>
+                    <label
+                      className="flex cursor-pointer items-start gap-2 text-[11.5px]"
+                      style={{
+                        color: oneTimePermanent
+                          ? "var(--danger-text)"
+                          : "var(--muted)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={oneTimePermanent}
+                        onChange={(e) => setOneTimePermanent(e.target.checked)}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <span>{t("common.permanentOneTime")}</span>
+                    </label>
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() => setConfirming(false)}
+                        onClick={() => {
+                          setConfirming(false);
+                          setOneTimePermanent(false);
+                        }}
                         className="h-8 flex-1 text-[12px] hover:bg-[var(--hover)]"
                         style={{
                           border: "1px solid var(--hairline-strong)",
                           color: "var(--ink)",
                         }}
                       >
-                        取消
+                        {t("common.cancel")}
                       </button>
                       <button
                         type="button"
                         disabled={deleting}
                         onClick={() => {
+                          const perm = oneTimePermanent;
                           setConfirming(false);
-                          onDeleteTarget(target.path);
+                          setOneTimePermanent(false);
+                          onDeleteTarget(target.path, perm);
                         }}
                         className="h-8 flex-1 text-[12px] font-medium"
                         style={{
@@ -911,14 +1090,19 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                           color: "#fff",
                         }}
                       >
-                        {deleting ? "删除中…" : "确认删除"}
+                        {deleting
+                          ? t("space.deleting")
+                          : t("space.confirmDelete")}
                       </button>
                     </div>
                   </div>
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setConfirming(true)}
+                    onClick={() => {
+                      setOneTimePermanent(false);
+                      setConfirming(true);
+                    }}
                     className="flex h-8 w-full items-center justify-center gap-1.5 text-[12px] hover:bg-[var(--danger-bg)]"
                     style={{
                       border: "1px solid var(--hairline-strong)",
@@ -926,9 +1110,7 @@ export const AnalyzeRightPane = forwardRef<HTMLElement, AnalyzeRightPaneProps>(
                     }}
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      {permanentDelete ? "永久删除此项" : "移入回收站"}
-                    </span>
+                    <span>{t("space.moveRecycle")}</span>
                   </button>
                 )}
               </div>

@@ -6,11 +6,13 @@ import {
   Github,
   Loader2,
   MessageCircleQuestion,
+  Share2,
   ShieldCheck,
   ShieldOff,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
   ActionItem,
   ActionItemOutcome,
@@ -26,18 +28,22 @@ import { WindowControls } from "./WindowControls";
 
 interface ActionStudioPaneProps {
   width: number;
-  mode: "global_cleanup" | "project" | "standalone_conversations" | "orphan_clones";
+  mode:
+    | "global_cleanup"
+    | "project"
+    | "standalone_conversations"
+    | "orphan_clones";
   selectedSummary: WorkspaceProjectSummary | null;
   detail: ProjectWorkspaceDetail | null;
   standaloneConversations: ConversationSummary[];
   orphanClones: AttachedCloneInfo[];
   globalSafeActions: ActionItem[];
   actions: ActionItem[];
-  permanentDelete: boolean;
   executing: boolean;
   lastOutcomes: ActionItemOutcome[];
-  onExecuteItems: (items: ActionItem[]) => void;
+  onExecuteItems: (items: ActionItem[], permanent: boolean) => void;
   onRetryItemPermanent: (item: ActionItem) => void;
+  onOpenReceipt: () => void;
   onDirectGhUpload: (visibility: "private" | "public") => void;
   ghUploading: boolean;
   onAskAi: (ctx: DroppedContext, autoSend: boolean) => void;
@@ -56,11 +62,11 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
       orphanClones,
       globalSafeActions,
       actions,
-      permanentDelete,
       executing,
       lastOutcomes,
       onExecuteItems,
       onRetryItemPermanent,
+      onOpenReceipt,
       onDirectGhUpload,
       ghUploading,
       onAskAi,
@@ -69,6 +75,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
     },
     ref,
   ) {
+    const { isZh, t } = useI18n();
     const attemptedItemsRef = useRef<Map<string, ActionItem>>(new Map());
     const [checkedSafeIds, setCheckedSafeIds] = useState<Set<string>>(
       () => new Set(),
@@ -86,6 +93,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
       label: string;
       items: ActionItem[];
     } | null>(null);
+    // Non-sticky one-time permanent delete — always resets to false!
+    const [oneTimePermanent, setOneTimePermanent] = useState(false);
 
     const effectiveActions: ActionItem[] = useMemo(() => {
       if (mode === "global_cleanup") {
@@ -108,11 +117,16 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
             title: `[${c.source}] ${c.title}`,
             reason:
               c.step_count > 0 && c.step_count <= 3
-                ? `${c.step_count} 步 · ${c.stale_days} 天前`
-                : `${c.stale_days} 天前`,
+                ? t("studio.convStepsReason", {
+                    steps: c.step_count,
+                    days: c.stale_days,
+                  })
+                : t("studio.convDaysReason", { days: c.stale_days }),
             bytes: null,
             risk_note:
-              c.subagent_count > 0 ? `含 ${c.subagent_count} 个子会话` : null,
+              c.subagent_count > 0
+                ? t("studio.convSubagentsRisk", { count: c.subagent_count })
+                : null,
             target_path: c.workspace_path,
             branch_ref: null,
             branch_oid: null,
@@ -129,7 +143,6 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
           }));
         return [...actions, ...fallback];
       }
-      // Orphan clones (Q5): Stage-2 verified clean ephemeral clones promote to `safe`!
       return orphanClones.map((cl, idx) => {
         const isSafe = cl.safe_to_auto_select === true;
         return {
@@ -138,17 +151,21 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
           action_type: "clean_ephemeral_clone" as const,
           title: `${cl.name} (${cl.clone_kind})`,
           reason: isSafe
-            ? "后台已验证工作区干净（0 修改 / 0 未跟踪），可一键安全清理"
+            ? t("studio.orphanSafeReason")
             : cl.is_clean_git === false
-              ? `存在 ${cl.dirty_count ?? 0} 修改 / ${cl.untracked_count ?? 0} 未跟踪文件 · ${cl.display_path}`
+              ? t("studio.orphanDirtyReason", {
+                  dirty: cl.dirty_count ?? 0,
+                  untracked: cl.untracked_count ?? 0,
+                  path: cl.display_path,
+                })
               : cl.display_path,
           bytes: cl.bytes ?? null,
           capped: cl.capped ?? false,
           risk_note: isSafe
             ? null
             : cl.is_clean_git === false
-              ? "存在未提交改动"
-              : "待验证或非 Git 目录",
+              ? t("studio.orphanDirtyRisk")
+              : t("studio.orphanUnverifiedRisk"),
           target_path: cl.display_path,
           branch_ref: null,
           branch_oid: null,
@@ -157,7 +174,14 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
           default_checked: isSafe,
         };
       });
-    }, [mode, actions, globalSafeActions, standaloneConversations, orphanClones]);
+    }, [
+      mode,
+      actions,
+      globalSafeActions,
+      standaloneConversations,
+      orphanClones,
+      t,
+    ]);
 
     const safeItems = useMemo(
       () => effectiveActions.filter((a) => a.tier === "safe"),
@@ -242,7 +266,9 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   ? "cache"
                   : "clone",
           label: it.title,
-          promptHint: `请帮我判断「${it.title}」（${it.reason}）具体是干什么的，删了有没有影响？`,
+          promptHint: isZh
+            ? `请帮我判断「${it.title}」（${it.reason}）具体是干什么的，删了有没有影响？`
+            : `Explain what "${it.title}" (${it.reason}) is and whether it is safe to delete.`,
         },
         true,
       );
@@ -252,19 +278,24 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
       const payload: DroppedContext = {
         id: `branch:${br.refname}`,
         kind: "branch",
-        label: `分支 ${br.short_name}`,
-        promptHint: `请告诉我分支「${br.short_name}」当时是干嘛的？合入或废弃了吗，安全删除吗？`,
+        label: isZh ? `分支 ${br.short_name}` : `Branch ${br.short_name}`,
+        promptHint: isZh
+          ? `请告诉我分支「${br.short_name}」当时是干嘛的？合入或废弃了吗，安全删除吗？`
+          : `Explain what branch "${br.short_name}" was for and whether it is merged or safe to delete.`,
       };
       e.dataTransfer.setData("application/x-atlas-ctx", JSON.stringify(payload));
       e.dataTransfer.effectAllowed = "copy";
     };
 
-    const deleteVerb = permanentDelete ? "永久删除" : "移入回收站";
+    const deleteVerb = oneTimePermanent
+      ? t("studio.verbPermanent")
+      : t("studio.verbRecycle");
+    const hasOkOutcome = lastOutcomes.some((o) => o.ok);
 
     return (
       <aside
         ref={ref}
-        aria-label="Action studio and Git branches"
+        aria-label={t("studio.aria")}
         style={{
           width: `${width}px`,
           backgroundColor: "var(--bg)",
@@ -277,16 +308,19 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
           className="flex h-12 shrink-0 items-center justify-between pl-4 select-none"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
+          <div
+            data-tauri-drag-region
+            className="flex min-w-0 items-center gap-2.5"
+          >
             <span data-tauri-drag-region className="text-[13px] font-semibold">
-              处理方案
+              {t("studio.title")}
             </span>
             <span
               data-tauri-drag-region
               className="studio-hide-narrow text-[11.5px]"
               style={{ color: "var(--muted)" }}
             >
-              {permanentDelete ? "永久删除" : "进回收站"}
+              {t("common.recycleDefault")}
             </span>
           </div>
           <div data-tauri-drag-region className="flex-1 self-stretch" />
@@ -295,11 +329,11 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
 
         {/* De-Boxed Hairline-Separated Studio Sections */}
         <div className="atlas-scroll flex-1 overflow-y-auto px-4 py-4">
-          {/* Inline confirmation banner */}
+          {/* Inline confirmation banner with non-sticky one-time permanent delete */}
           {confirmPending ? (
             <div
               role="alert"
-              className="mb-5 p-3.5 text-[12px]"
+              className="mb-5 space-y-2.5 p-3.5 text-[12px]"
               style={{
                 backgroundColor: "var(--danger-bg)",
                 border: "1px solid var(--danger-text)",
@@ -309,45 +343,67 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                 className="font-semibold"
                 style={{ color: "var(--danger-text)" }}
               >
-                确认{deleteVerb}以下 {confirmPending.items.length} 项？
+                {t("studio.confirmTitle", {
+                  verb: deleteVerb,
+                  count: confirmPending.items.length,
+                })}
               </div>
-              <p className="mt-1 text-[12px]" style={{ color: "var(--ink)" }}>
-                {confirmPending.label}（不留额外备份）
+              <p className="text-[12px]" style={{ color: "var(--ink)" }}>
+                {confirmPending.label} {t("studio.noExtraBackup")}
               </p>
-              <div className="mt-3 flex justify-end gap-2">
+              <label
+                className="flex cursor-pointer items-start gap-2 text-[11.5px]"
+                style={{
+                  color: oneTimePermanent ? "var(--danger-text)" : "var(--ink)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={oneTimePermanent}
+                  onChange={(e) => setOneTimePermanent(e.target.checked)}
+                  className="mt-0.5 shrink-0"
+                />
+                <span>{t("common.permanentOneTime")}</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-0.5">
                 <button
                   type="button"
-                  onClick={() => setConfirmPending(null)}
+                  onClick={() => {
+                    setConfirmPending(null);
+                    setOneTimePermanent(false);
+                  }}
                   className="h-7 px-2.5 text-[12px]"
                   style={{
                     border: "1px solid var(--hairline-strong)",
                     color: "var(--ink)",
                   }}
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="button"
                   disabled={executing}
                   onClick={() => {
                     const todo = confirmPending.items;
+                    const perm = oneTimePermanent;
                     const map = new Map<string, ActionItem>();
                     for (const it of todo) map.set(it.id, it);
                     attemptedItemsRef.current = map;
                     setConfirmPending(null);
+                    setOneTimePermanent(false);
                     setCheckedReviewIds(new Set());
-                    onExecuteItems(todo);
+                    onExecuteItems(todo, perm);
                   }}
                   className="h-7 px-3 text-[12px] font-medium text-white"
                   style={{ backgroundColor: "var(--danger-solid)" }}
                 >
-                  确认{deleteVerb}
+                  {t("studio.confirmBtn", { verb: deleteVerb })}
                 </button>
               </div>
             </div>
           ) : null}
 
-          {/* Execution Receipts (with Q6 1-click inline permanent retry on Recycle Bin quota abort) */}
+          {/* Execution Receipts + Share Receipt Button */}
           {lastOutcomes.length > 0 ? (
             <div
               className="mb-5 space-y-2 p-3 text-[12px]"
@@ -356,6 +412,25 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                 border: "1px solid var(--hairline)",
               }}
             >
+              {hasOkOutcome ? (
+                <div className="flex items-center justify-between pb-1">
+                  <span
+                    className="text-[11px] font-medium"
+                    style={{ color: "var(--safe-text)" }}
+                  >
+                    {t("studio.receiptReady")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenReceipt}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
+                    style={{ color: "var(--accent-text)" }}
+                  >
+                    <Share2 className="h-3 w-3" aria-hidden="true" />
+                    <span>{t("common.shareReceipt")}</span>
+                  </button>
+                </div>
+              ) : null}
               {lastOutcomes.slice(0, 6).map((o) => {
                 const retryItem = o.retry_permanent_eligible
                   ? attemptedItemsRef.current.get(o.id)
@@ -377,7 +452,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                         />
                       )}
                       <span className="break-words leading-snug">
-                        <strong>{o.title}</strong>：{o.message}
+                        <strong>{o.title}</strong>: {o.message}
                       </span>
                     </div>
                     {retryItem ? (
@@ -392,7 +467,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                             color: "var(--danger-text)",
                           }}
                         >
-                          改用永久删除重试
+                          {t("common.retryPermanent")}
                         </button>
                       </div>
                     ) : null}
@@ -411,7 +486,9 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   style={{ color: "var(--safe-text)" }}
                   aria-hidden="true"
                 />
-                <h2 className="text-[12.5px] font-semibold">可信一键清理</h2>
+                <h2 className="text-[12.5px] font-semibold">
+                  {t("studio.safeTitle")}
+                </h2>
                 {safeItems.length > 0 ? (
                   <span
                     className="px-1.5 py-0.5 text-[10.5px] tabular-nums"
@@ -432,18 +509,15 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   style={{ color: "var(--accent-text)" }}
                 >
                   {activeSafeSet.size === safeItems.length
-                    ? "取消全选"
-                    : "全选"}
+                    ? t("studio.deselectAll")
+                    : t("studio.selectAll")}
                 </button>
               ) : null}
             </div>
 
             {safeItems.length === 0 ? (
-              <p
-                className="mt-2 text-[12px]"
-                style={{ color: "var(--muted)" }}
-              >
-                未发现可安全自动清理的缓存、干净副本或已合入分支。
+              <p className="mt-2 text-[12px]" style={{ color: "var(--muted)" }}>
+                {t("studio.safeEmpty")}
               </p>
             ) : (
               <>
@@ -478,7 +552,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                                       color: "var(--review-text)",
                                     }}
                                   >
-                                    近7天活跃
+                                    {t("studio.active7d")}
                                   </span>
                                 ) : null}
                               </span>
@@ -517,8 +591,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                                       : it.title,
                                   )
                                 }
-                                title="加入白名单（以后永远跳过）"
-                                aria-label={`将 ${it.title} 加入白名单`}
+                                title={t("studio.addWhitelist")}
+                                aria-label={`${t("common.whitelist")} ${it.title}`}
                                 className="flex h-6 w-6 items-center justify-center hover:bg-[var(--hover)]"
                                 style={{ color: "var(--muted)" }}
                               >
@@ -531,8 +605,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                             <button
                               type="button"
                               onClick={() => triggerAskForItem(it)}
-                              title="问 AI 这是什么"
-                              aria-label={`问 AI ${it.title}`}
+                              title={t("studio.askAiItem")}
+                              aria-label={`${t("common.askAi")} ${it.title}`}
                               className="flex h-6 w-6 items-center justify-center hover:bg-[var(--hover)]"
                               style={{ color: "var(--muted)" }}
                             >
@@ -556,20 +630,35 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     style={{ color: "var(--muted)" }}
                   >
                     {safeExpanded
-                      ? "收起"
-                      : `展开全部（+${safeItems.length - 5}）`}
+                      ? t("common.collapse")
+                      : t("studio.showMore", { count: safeItems.length - 5 })}
                   </button>
                 ) : null}
 
                 <button
                   type="button"
                   disabled={executing || safeSelectedItems.length === 0}
-                  onClick={() =>
+                  onClick={() => {
+                    setOneTimePermanent(false);
+                    const sep = isZh ? "、" : ", ";
+                    const suffix =
+                      safeSelectedItems.length > 3
+                        ? isZh
+                          ? " 等"
+                          : "…"
+                        : "";
                     setConfirmPending({
-                      label: `${safeSelectedItems.map((s) => s.title).slice(0, 3).join("、")}${safeSelectedItems.length > 3 ? " 等" : ""}${safeSelectedBytes > 0 ? `（约 ${formatBytesCapped(safeSelectedBytes, safeSelectedCapped)}）` : ""}`,
+                      label: `${safeSelectedItems
+                        .map((s) => s.title)
+                        .slice(0, 3)
+                        .join(sep)}${suffix}${
+                        safeSelectedBytes > 0
+                          ? ` (${formatBytesCapped(safeSelectedBytes, safeSelectedCapped)})`
+                          : ""
+                      }`,
                       items: safeSelectedItems,
-                    })
-                  }
+                    });
+                  }}
                   className="atlas-btn-primary mt-3 flex h-8 w-full items-center justify-center gap-1.5 text-[12px] font-medium"
                 >
                   {executing ? (
@@ -581,11 +670,13 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                   <span className="tabular-nums">
-                    清理已选（{safeSelectedItems.length} 项
-                    {safeSelectedBytes > 0
-                      ? ` · ${formatBytesCapped(safeSelectedBytes, safeSelectedCapped)}`
-                      : ""}
-                    ）
+                    {t("studio.cleanSelected", {
+                      count: safeSelectedItems.length,
+                      size:
+                        safeSelectedBytes > 0
+                          ? ` · ${formatBytesCapped(safeSelectedBytes, safeSelectedCapped)}`
+                          : "",
+                    })}
                   </span>
                 </button>
               </>
@@ -603,7 +694,9 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                 style={{ color: "var(--review-text)" }}
                 aria-hidden="true"
               />
-              <h2 className="text-[12.5px] font-semibold">需逐项勾选</h2>
+              <h2 className="text-[12.5px] font-semibold">
+                {t("studio.reviewTitle")}
+              </h2>
               {reviewItems.length > 0 ? (
                 <span
                   className="px-1.5 py-0.5 text-[10.5px] tabular-nums"
@@ -618,11 +711,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
             </div>
 
             {reviewItems.length === 0 ? (
-              <p
-                className="mt-2 text-[12px]"
-                style={{ color: "var(--muted)" }}
-              >
-                无待人工确认项。
+              <p className="mt-2 text-[12px]" style={{ color: "var(--muted)" }}>
+                {t("studio.reviewEmpty")}
               </p>
             ) : (
               <>
@@ -680,8 +770,8 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                           <button
                             type="button"
                             onClick={() => triggerAskForItem(it)}
-                            title="问 AI 这是什么"
-                            aria-label={`问 AI ${it.title}`}
+                            title={t("studio.askAiItem")}
+                            aria-label={`${t("common.askAi")} ${it.title}`}
                             className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-[var(--hover)] focus-visible:opacity-100"
                             style={{ color: "var(--muted)" }}
                           >
@@ -704,8 +794,10 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     style={{ color: "var(--muted)" }}
                   >
                     {reviewExpanded
-                      ? "收起"
-                      : `展开全部（+${reviewItems.length - 5}）`}
+                      ? t("common.collapse")
+                      : t("studio.showMore", {
+                          count: reviewItems.length - 5,
+                        })}
                   </button>
                 ) : null}
 
@@ -713,14 +805,15 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   <button
                     type="button"
                     disabled={executing}
-                    onClick={() =>
+                    onClick={() => {
+                      setOneTimePermanent(false);
                       setConfirmPending({
                         label: reviewSelectedItems
                           .map((r) => r.title)
-                          .join("、"),
+                          .join(isZh ? "、" : ", "),
                         items: reviewSelectedItems,
-                      })
-                    }
+                      });
+                    }}
                     className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 text-[12px] font-medium"
                     style={{
                       backgroundColor: "var(--review-bg)",
@@ -730,7 +823,9 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span className="tabular-nums">
-                      清理已勾选（{reviewSelectedItems.length} 项）
+                      {t("studio.cleanChecked", {
+                        count: reviewSelectedItems.length,
+                      })}
                     </span>
                   </button>
                 ) : null}
@@ -747,21 +842,25 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <Github className="h-3.5 w-3.5" aria-hidden="true" />
-                  <h2 className="text-[12.5px] font-semibold">GitHub</h2>
+                  <h2 className="text-[12.5px] font-semibold">
+                    {t("studio.ghTitle")}
+                  </h2>
                 </div>
                 {detail.gh_status.gh_authenticated ? (
                   <span
                     className="text-[11px]"
                     style={{ color: "var(--safe-text)" }}
                   >
-                    {detail.gh_status.gh_account ?? "gh 已登录"}
+                    {detail.gh_status.gh_account ?? t("studio.ghSignedIn")}
                   </span>
                 ) : (
                   <span
                     className="text-[11px]"
                     style={{ color: "var(--review-text)" }}
                   >
-                    {detail.gh_status.gh_installed ? "gh 未登录" : "未安装 gh"}
+                    {detail.gh_status.gh_installed
+                      ? t("studio.ghNotSignedIn")
+                      : t("studio.ghMissing")}
                   </span>
                 )}
               </div>
@@ -773,7 +872,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
               >
                 {detail.gh_status.has_origin
                   ? detail.gh_status.origin_url
-                  : "未绑定远端仓库"}
+                  : t("studio.ghNoOrigin")}
               </p>
 
               {detail.gh_status.sensitive_files.length > 0 ? (
@@ -781,7 +880,9 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   className="mt-1 text-[11px]"
                   style={{ color: "var(--review-text)" }}
                 >
-                  敏感文件：{detail.gh_status.sensitive_files.join(", ")}
+                  {t("studio.ghSensitive", {
+                    files: detail.gh_status.sensitive_files.join(", "),
+                  })}
                 </p>
               ) : null}
 
@@ -808,7 +909,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                         fontWeight: ghVisibility === "private" ? 500 : 400,
                       }}
                     >
-                      私有
+                      {t("studio.ghPrivate")}
                     </button>
                     <button
                       type="button"
@@ -827,7 +928,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                         fontWeight: ghVisibility === "public" ? 500 : 400,
                       }}
                     >
-                      公开
+                      {t("studio.ghPublic")}
                     </button>
                   </div>
                 ) : null}
@@ -851,14 +952,16 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     <Github className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                   <span>
-                    {detail.gh_status.has_origin ? "推送当前分支" : "建仓并推送"}
+                    {detail.gh_status.has_origin
+                      ? t("studio.ghPushBranch")
+                      : t("studio.ghCreatePush")}
                   </span>
                 </button>
               </div>
             </section>
           ) : null}
 
-          {/* SECTION 4: Native <details> Accordion for Git Branches (no headings inside summary!) */}
+          {/* SECTION 4: Git Branches */}
           {mode === "project" && detail && branches.length > 0 ? (
             <section
               className="py-4"
@@ -871,7 +974,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     style={{ color: "var(--muted)" }}
                     aria-hidden="true"
                   />
-                  <span>Git 分支</span>
+                  <span>{t("studio.branchesTitle")}</span>
                   <span
                     className="text-[11px] font-normal tabular-nums"
                     style={{ color: "var(--muted)" }}
@@ -886,8 +989,10 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                       className="mb-2 text-[11.5px] tabular-nums"
                       style={{ color: "var(--muted)" }}
                     >
-                      工作区 {detail.health.checkout_health.dirty_tracked_count}{" "}
-                      修改 / {detail.health.checkout_health.untracked_count} 未跟踪
+                      {t("studio.worktreeDirty", {
+                        dirty: detail.health.checkout_health.dirty_tracked_count,
+                        untracked: detail.health.checkout_health.untracked_count,
+                      })}
                     </div>
                   ) : null}
 
@@ -896,7 +1001,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                       key={br.refname}
                       draggable
                       onDragStart={(e) => handleDragBranch(e, br)}
-                      title="拖入中栏可向 AI 询问此分支"
+                      title={t("studio.dragBranchTitle")}
                       className="group flex items-center justify-between gap-2 px-2 py-1 text-[12px] transition-colors hover:bg-[var(--hover)]"
                     >
                       <span
@@ -926,12 +1031,12 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                           }}
                         >
                           {br.is_head
-                            ? "HEAD"
+                            ? t("studio.branchHead")
                             : br.reachable_from_base === "yes"
-                              ? "已合入"
+                              ? t("studio.branchMerged")
                               : br.upstream_missing === "yes"
-                                ? "远端已删"
-                                : "未合入"}
+                                ? t("studio.branchGone")
+                                : t("studio.branchUnmerged")}
                         </span>
                         <button
                           type="button"
@@ -940,14 +1045,18 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                               {
                                 id: `branch:${br.refname}`,
                                 kind: "branch",
-                                label: `分支 ${br.short_name}`,
-                                promptHint: `请告诉我分支「${br.short_name}」当时是干嘛的？现在能不能删？`,
+                                label: isZh
+                                  ? `分支 ${br.short_name}`
+                                  : `Branch ${br.short_name}`,
+                                promptHint: isZh
+                                  ? `请告诉我分支「${br.short_name}」当时是干嘛的？现在能不能删？`
+                                  : `Explain what branch "${br.short_name}" was for and whether it is safe to delete.`,
                               },
                               true,
                             )
                           }
-                          title="问 AI 此分支用途"
-                          aria-label={`问 AI 分支 ${br.short_name}`}
+                          title={t("common.askAi")}
+                          aria-label={`${t("common.askAi")} ${br.short_name}`}
                           className="flex h-5 w-5 items-center justify-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-[var(--hover)] focus-visible:opacity-100"
                           style={{ color: "var(--muted)" }}
                         >
@@ -964,7 +1073,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
             </section>
           ) : null}
 
-          {/* SECTION 5: Progressive-Disclosure Project Deletion (native <details>, closed by default) */}
+          {/* SECTION 5: Progressive-Disclosure Project Deletion */}
           {mode === "project" && activeProjectSummary ? (
             <section
               className="py-4"
@@ -975,16 +1084,16 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                   className="text-[12.5px] font-medium"
                   style={{ color: "var(--muted)" }}
                 >
-                  <span>删除项目</span>
+                  <span>{t("studio.deleteProjectTitle")}</span>
                 </summary>
                 <div className="mt-2.5 space-y-2.5 pl-5">
                   <p
                     className="text-[11.5px] leading-relaxed"
                     style={{ color: "var(--muted)" }}
                   >
-                    将「{activeProjectSummary.project.name}」
-                    {permanentDelete ? "永久删除" : "移入 Windows 回收站"}
-                    ，可选一并清理附属副本与关联对话。
+                    {t("studio.deleteProjectDesc", {
+                      name: activeProjectSummary.project.name,
+                    })}
                   </p>
                   <button
                     type="button"
@@ -996,7 +1105,7 @@ export const ActionStudioPane = forwardRef<HTMLElement, ActionStudioPaneProps>(
                     }}
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>删除此项目…</span>
+                    <span>{t("studio.deleteProjectBtn")}</span>
                   </button>
                 </div>
               </details>

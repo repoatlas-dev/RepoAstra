@@ -16,6 +16,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import type {
   AiTagProposal,
   DroppedContext,
@@ -33,13 +34,21 @@ export interface UiChatTurn {
   content: string;
   streaming?: boolean;
   tagsAppliedCount?: number;
+  ghProposal?: {
+    visibility: "private" | "public";
+    repo_name: string | null;
+  } | null;
   ghUploading?: boolean;
   ghResult?: GhUploadResult | null;
   error?: string | null;
 }
 
 interface ChatPaneProps {
-  mode: "global_cleanup" | "project" | "standalone_conversations" | "orphan_clones";
+  mode:
+    | "global_cleanup"
+    | "project"
+    | "standalone_conversations"
+    | "orphan_clones";
   allProjects: WorkspaceProjectSummary[];
   globalReclaimableBytes: number;
   globalReclaimableCapped: boolean;
@@ -59,11 +68,16 @@ interface ChatPaneProps {
   onStopChat: () => void;
   onOpenTarget: (target: OpenTarget) => void;
   onSelectProject: (projectId: string) => void;
+  onConfirmGhProposal?: (
+    turnId: string,
+    visibility: "private" | "public",
+    repoName: string | null,
+  ) => void;
+  onDismissGhProposal?: (turnId: string) => void;
   settings: LlmSettings | null;
   onOpenSettings: () => void;
 }
 
-/** Hide machine-readable ```atlas-tags``` and ```atlas-gh-upload``` blocks from rendered prose */
 function stripActionFences(raw: string): string {
   return raw
     .replace(/```atlas-tags[\s\S]*?(?:```|$)/g, "")
@@ -71,7 +85,6 @@ function stripActionFences(raw: string): string {
     .trim();
 }
 
-/** Strip raw HTML banners, image badges, and markdown symbols from README preview */
 function cleanReadmeSnippet(raw: string): string {
   return raw
     .replace(/<!--[\s\S]*?-->/g, " ")
@@ -106,9 +119,12 @@ export function ChatPane({
   onStopChat,
   onOpenTarget,
   onSelectProject,
+  onConfirmGhProposal,
+  onDismissGhProposal,
   settings,
   onOpenSettings,
 }: ChatPaneProps) {
+  const { isZh, t } = useI18n();
   const inputId = useId();
   const [input, setInput] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -125,14 +141,13 @@ export function ChatPane({
     }
   }, [turns, chatBusy]);
 
-  // 200ms anti-flash delay before showing inspection spinner
   useEffect(() => {
     if (!detailLoading || detail) {
       setShowLoadSpinner(false);
       return;
     }
-    const t = window.setTimeout(() => setShowLoadSpinner(true), 200);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => setShowLoadSpinner(true), 200);
+    return () => window.clearTimeout(timer);
   }, [detailLoading, detail]);
 
   const proj = detail?.summary.project ?? selectedSummary?.project ?? null;
@@ -154,10 +169,11 @@ export function ChatPane({
     if (chatBusy) return;
     const trimmed = input.trim();
     if (!trimmed && pendingDrops.length === 0) return;
+    const followUpPrefix = isZh ? "\n\n补充问题：" : "\n\nFollow-up: ";
     const dropPrefix =
       pendingDrops.length > 0
         ? pendingDrops.map((d) => d.promptHint).join("\n") +
-          (trimmed ? `\n\n补充问题：${trimmed}` : "")
+          (trimmed ? `${followUpPrefix}${trimmed}` : "")
         : trimmed;
     setInput("");
     onSendMessage(dropPrefix);
@@ -210,74 +226,64 @@ export function ChatPane({
   const modelLabel =
     settings?.provider === "codex_cli"
       ? "Codex CLI"
-      : settings?.model || "未配置模型";
+      : settings?.model || t("chat.modelUnconfigured");
 
   const quickPrompts =
     mode === "global_cleanup"
       ? [
           {
-            label: "分析最占空间的 5 个项目",
-            prompt:
-              "请结合全局扫描体积与距今活跃天数，分析最占空间的几个项目分别主要是缓存还是副本占的，给出清理优先级。",
+            label: t("chat.prompt.globalTop5.label"),
+            prompt: t("chat.prompt.globalTop5.text"),
           },
           {
-            label: "哪些老项目可整项删掉",
-            prompt:
-              "请按久未活跃 + 占用空间大两个维度，列出最值得考虑整项删除或归档的老项目清单及判断依据。",
+            label: t("chat.prompt.globalStale.label"),
+            prompt: t("chat.prompt.globalStale.text"),
           },
           {
-            label: "盘点全部临时副本",
-            prompt:
-              "请盘点当前各项目附属副本与孤立临时副本的分布情况，哪些能直接一键清理？",
+            label: t("chat.prompt.globalClones.label"),
+            prompt: t("chat.prompt.globalClones.text"),
           },
         ]
       : mode === "standalone_conversations"
-      ? [
-          {
-            label: "梳理可清理对话",
-            prompt:
-              "请用 compact 思路对这些无归属独立对话做粗略分组和总结，把一次性查询、重复测试和过时对话打标到右栏让我逐条勾选清理。",
-          },
-          {
-            label: "筛选极短试探对话",
-            prompt:
-              "先挑出所有步数很少或重复试探性的旧对话，按条打标到右栏等待清理。",
-          },
-        ]
-      : mode === "orphan_clones"
         ? [
             {
-              label: "分析孤立临时副本",
-              prompt:
-                "帮我看看这些找不到父项目的孤立临时目录分别是什么，哪些可以直接清理？",
+              label: t("chat.prompt.standaloneClean.label"),
+              prompt: t("chat.prompt.standaloneClean.text"),
+            },
+            {
+              label: t("chat.prompt.standaloneShort.label"),
+              prompt: t("chat.prompt.standaloneShort.text"),
             },
           ]
-        : [
-            {
-              label: "总结项目",
-              prompt:
-                "请用 3~5 句话粗略总结这个项目是干嘛的、做到哪一步了，并结合缓存/分支/临时副本给右栏清理项打标。",
-            },
-            {
-              label: "排查旧对话",
-              prompt:
-                "开启深度清理视角：请对这个项目下的历史对话做类似 compact 的摘要，结合最后使用时间和当前主线进度，把已被 cover 或基线已废弃的对话打标到右栏待清理列表。",
-            },
-            {
-              label: "解释分支",
-              prompt:
-                "请结合分支名、合入状态和最近提交，简要说明每个非主分支大概是干嘛的，哪些已经可以清理。",
-            },
-            {
-              label: "用 gh 上传",
-              prompt:
-                "请检查这个项目的敏感文件和远端状态，如果没问题就直接帮我通过 gh 创建私有仓库并推送到 GitHub。",
-            },
-          ];
+        : mode === "orphan_clones"
+          ? [
+              {
+                label: t("chat.prompt.orphanAudit.label"),
+                prompt: t("chat.prompt.orphanAudit.text"),
+              },
+            ]
+          : [
+              {
+                label: t("chat.prompt.projSummary.label"),
+                prompt: t("chat.prompt.projSummary.text"),
+              },
+              {
+                label: t("chat.prompt.projChats.label"),
+                prompt: t("chat.prompt.projChats.text"),
+              },
+              {
+                label: t("chat.prompt.projBranches.label"),
+                prompt: t("chat.prompt.projBranches.text"),
+              },
+              {
+                label: t("chat.prompt.projGh.label"),
+                prompt: t("chat.prompt.projGh.text"),
+              },
+            ];
 
   return (
     <section
-      aria-label="AI conversation workspace"
+      aria-label={t("chat.aria")}
       className="atlas-pane relative flex min-w-0 flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: "var(--surface)" }}
       onDragOver={handleDragOver}
@@ -299,7 +305,7 @@ export function ChatPane({
               style={{ color: "var(--accent-text)" }}
               aria-hidden="true"
             />
-            <span>松手加入上下文</span>
+            <span>{t("chat.dropOverlay")}</span>
           </div>
         </div>
       ) : null}
@@ -348,7 +354,7 @@ export function ChatPane({
               data-tauri-drag-region
               className="truncate-cell text-[15px] font-semibold tracking-tight"
             >
-              全局可清理
+              {t("chat.globalTitle")}
               {globalReclaimableBytes > 0 ? (
                 <span
                   className="ml-2 text-[12.5px] font-medium tabular-nums"
@@ -366,7 +372,7 @@ export function ChatPane({
               data-tauri-drag-region
               className="truncate-cell text-[15px] font-semibold tracking-tight"
             >
-              无归属对话
+              {t("chat.standaloneTitle")}
               {standaloneCount > 0 ? (
                 <span
                   className="ml-2 text-[12.5px] font-normal tabular-nums"
@@ -381,7 +387,7 @@ export function ChatPane({
               data-tauri-drag-region
               className="truncate-cell text-[15px] font-semibold tracking-tight"
             >
-              孤立临时副本
+              {t("chat.orphanTitle")}
               {orphanCount > 0 ? (
                 <span
                   className="ml-2 text-[12.5px] font-normal tabular-nums"
@@ -409,8 +415,8 @@ export function ChatPane({
               <button
                 type="button"
                 onClick={() => onOpenTarget("explorer")}
-                title="在文件资源管理器中打开"
-                aria-label="打开文件夹"
+                title={t("chat.openExplorer")}
+                aria-label={t("chat.openExplorer")}
                 className="flex h-7 w-7 items-center justify-center transition-colors hover:bg-[var(--hover)]"
                 style={{ color: "var(--muted)" }}
               >
@@ -419,8 +425,8 @@ export function ChatPane({
               <button
                 type="button"
                 onClick={() => onOpenTarget("terminal")}
-                title="打开终端"
-                aria-label="打开终端"
+                title={t("chat.openTerminal")}
+                aria-label={t("chat.openTerminal")}
                 className="flex h-7 w-7 items-center justify-center transition-colors hover:bg-[var(--hover)]"
                 style={{ color: "var(--muted)" }}
               >
@@ -429,8 +435,8 @@ export function ChatPane({
               <button
                 type="button"
                 onClick={() => onOpenTarget("editor")}
-                title="用 VS Code 打开"
-                aria-label="用 VS Code 打开"
+                title={t("chat.openEditor")}
+                aria-label={t("chat.openEditor")}
                 className="flex h-7 w-7 items-center justify-center transition-colors hover:bg-[var(--hover)]"
                 style={{ color: "var(--muted)" }}
               >
@@ -443,7 +449,7 @@ export function ChatPane({
             type="button"
             onClick={onToggleDeepClean}
             aria-pressed={deepClean}
-            title="开启后由 AI 按 compact 思路排查已被覆盖或过时的历史对话"
+            title={t("chat.deepCleanTitle")}
             className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--hover)]"
             style={{
               backgroundColor: deepClean ? "var(--accent-tint)" : "var(--bg)",
@@ -451,7 +457,7 @@ export function ChatPane({
             }}
           >
             <Sparkles className="h-3 w-3" aria-hidden="true" />
-            <span>深度清理</span>
+            <span>{t("chat.deepCleanBtn")}</span>
           </button>
         </div>
       </header>
@@ -462,7 +468,7 @@ export function ChatPane({
         className="atlas-scroll flex-1 overflow-y-auto px-6 py-6"
       >
         <div className="mx-auto max-w-[680px] space-y-6">
-          {/* Global Space-Hogs Top Strip (Q7) */}
+          {/* Global Space-Hogs Top Strip */}
           {mode === "global_cleanup" ? (
             <div
               className="space-y-3 pb-5"
@@ -470,18 +476,22 @@ export function ChatPane({
             >
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span style={{ color: "var(--muted)" }}>
-                  全机 {allProjects.length} 个项目 · {orphanCount} 个孤立副本
+                  {t("chat.globalMeta", {
+                    projects: allProjects.length,
+                    orphans: orphanCount,
+                  })}
                 </span>
                 {globalReclaimableBytes > 0 ? (
                   <span
                     className="font-medium tabular-nums"
                     style={{ color: "var(--safe-text)" }}
                   >
-                    跨项目可安全释放{" "}
-                    {formatBytesCapped(
-                      globalReclaimableBytes,
-                      globalReclaimableCapped,
-                    )}
+                    {t("chat.globalReclaimable", {
+                      size: formatBytesCapped(
+                        globalReclaimableBytes,
+                        globalReclaimableCapped,
+                      ),
+                    })}
                   </span>
                 ) : null}
               </div>
@@ -501,7 +511,9 @@ export function ChatPane({
                       <span className="flex shrink-0 items-center gap-3 text-[11.5px] tabular-nums">
                         {p.attached_clone_count > 0 ? (
                           <span style={{ color: "var(--muted)" }}>
-                            +{p.attached_clone_count} 副本
+                            {t("chat.clonesShort", {
+                              count: p.attached_clone_count,
+                            })}
                           </span>
                         ) : null}
                         <span
@@ -519,20 +531,20 @@ export function ChatPane({
                 </div>
               ) : (
                 <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-                  正在后台统计各项目缓存体积，扫完一项会自动更新。
+                  {t("chat.globalWarmup")}
                 </p>
               )}
             </div>
           ) : null}
 
-          {/* De-Boxed Grounding Summary Strip (no heavy nested border box) */}
+          {/* De-Boxed Grounding Summary Strip */}
           {mode === "project" && showLoadSpinner ? (
             <div
               className="flex items-center gap-2 py-2 text-[12.5px]"
               style={{ color: "var(--muted)" }}
             >
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              <span>正在读取分支与缓存…</span>
+              <span>{t("chat.loadingDetail")}</span>
             </div>
           ) : mode === "project" && detail ? (
             <div
@@ -574,16 +586,23 @@ export function ChatPane({
                   {branchCount > 0 ? (
                     <span className="inline-flex items-center gap-1">
                       <GitBranch className="h-3 w-3" aria-hidden="true" />
-                      {branchCount} 分支
+                      {t("chat.branchesCount", { count: branchCount })}
                     </span>
                   ) : null}
-                  {convCount > 0 ? <span>{convCount} 对话</span> : null}
+                  {convCount > 0 ? (
+                    <span>{t("chat.convsCount", { count: convCount })}</span>
+                  ) : null}
                   {totalSafeBytes > 0 ? (
                     <span
                       className="font-medium"
                       style={{ color: "var(--safe-text)" }}
                     >
-                      可清理 {formatBytesCapped(totalSafeBytes, totalSafeCapped)}
+                      {t("chat.reclaimableInline", {
+                        size: formatBytesCapped(
+                          totalSafeBytes,
+                          totalSafeCapped,
+                        ),
+                      })}
                     </span>
                   ) : null}
                 </div>
@@ -600,7 +619,7 @@ export function ChatPane({
             </div>
           ) : null}
 
-          {/* Clean Direct Action Chips when thread is empty (no filler caption) */}
+          {/* Clean Direct Action Chips */}
           {turns.length === 0 ? (
             <div className="flex flex-wrap gap-2">
               {quickPrompts.map((qp) => (
@@ -622,9 +641,9 @@ export function ChatPane({
           ) : null}
 
           {/* Conversation Messages */}
-          {turns.map((t) =>
-            t.role === "user" ? (
-              <div key={t.id} className="flex justify-end">
+          {turns.map((turn) =>
+            turn.role === "user" ? (
+              <div key={turn.id} className="flex justify-end">
                 <div
                   className="max-w-[82%] px-4 py-2.5 text-[13px] whitespace-pre-wrap"
                   style={{
@@ -633,12 +652,12 @@ export function ChatPane({
                     color: "var(--ink)",
                   }}
                 >
-                  {t.content}
+                  {turn.content}
                 </div>
               </div>
             ) : (
-              <div key={t.id} className="space-y-3">
-                {t.error ? (
+              <div key={turn.id} className="space-y-3">
+                {turn.error ? (
                   <div
                     role="alert"
                     className="px-3.5 py-2.5 text-[12.5px]"
@@ -647,18 +666,18 @@ export function ChatPane({
                       color: "var(--danger-text)",
                     }}
                   >
-                    {t.error}
+                    {turn.error}
                   </div>
                 ) : (
                   <div className="atlas-md">
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {stripActionFences(t.content) ||
-                        (t.streaming ? "思考中…" : "")}
+                      {stripActionFences(turn.content) ||
+                        (turn.streaming ? t("chat.thinking") : "")}
                     </ReactMarkdown>
                   </div>
                 )}
 
-                {t.tagsAppliedCount && t.tagsAppliedCount > 0 ? (
+                {turn.tagsAppliedCount && turn.tagsAppliedCount > 0 ? (
                   <div
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] font-medium"
                     style={{
@@ -667,11 +686,67 @@ export function ChatPane({
                     }}
                   >
                     <Sparkles className="h-3 w-3" aria-hidden="true" />
-                    <span>已打标 {t.tagsAppliedCount} 项到右栏处理方案</span>
+                    <span>
+                      {t("chat.tagsApplied", { count: turn.tagsAppliedCount })}
+                    </span>
                   </div>
                 ) : null}
 
-                {t.ghUploading ? (
+                {turn.ghProposal && !turn.ghResult && !turn.ghUploading ? (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12px]"
+                    style={{
+                      backgroundColor: "var(--review-bg)",
+                      border: "1px solid var(--review-text)",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Github
+                        className="h-4 w-4 shrink-0"
+                        style={{ color: "var(--review-text)" }}
+                        aria-hidden="true"
+                      />
+                      <span className="font-medium">
+                        {isZh
+                          ? `AI 提议推送至 GitHub（${turn.ghProposal.visibility === "public" ? "公开" : "私有"}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}）— 需你手动确认`
+                          : `AI proposed GitHub push (${turn.ghProposal.visibility}${turn.ghProposal.repo_name ? ` · ${turn.ghProposal.repo_name}` : ""}) — manual confirmation required`}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onDismissGhProposal ? (
+                        <button
+                          type="button"
+                          onClick={() => onDismissGhProposal(turn.id)}
+                          className="h-7 px-2.5 text-[11.5px] hover:bg-[var(--hover)]"
+                          style={{
+                            border: "1px solid var(--hairline-strong)",
+                            color: "var(--ink)",
+                          }}
+                        >
+                          {t("common.cancel")}
+                        </button>
+                      ) : null}
+                      {onConfirmGhProposal ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onConfirmGhProposal(
+                              turn.id,
+                              turn.ghProposal!.visibility,
+                              turn.ghProposal!.repo_name,
+                            )
+                          }
+                          className="atlas-btn-primary h-7 px-3 text-[11.5px] font-medium"
+                        >
+                          {t("common.confirm")}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                {turn.ghUploading ? (
                   <div
                     className="flex items-center gap-2 px-3 py-2 text-[12px]"
                     style={{
@@ -683,18 +758,18 @@ export function ChatPane({
                       className="h-3.5 w-3.5 animate-spin"
                       aria-hidden="true"
                     />
-                    <span>正在通过 gh 推送到 GitHub…</span>
+                    <span>{t("chat.ghUploading")}</span>
                   </div>
                 ) : null}
 
-                {t.ghResult ? (
+                {turn.ghResult ? (
                   <div
                     className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-[12px]"
                     style={{
-                      backgroundColor: t.ghResult.ok
+                      backgroundColor: turn.ghResult.ok
                         ? "var(--safe-bg)"
                         : "var(--danger-bg)",
-                      color: t.ghResult.ok
+                      color: turn.ghResult.ok
                         ? "var(--safe-text)"
                         : "var(--danger-text)",
                     }}
@@ -702,17 +777,17 @@ export function ChatPane({
                     <div className="flex min-w-0 items-center gap-2">
                       <Github className="h-4 w-4 shrink-0" aria-hidden="true" />
                       <span className="break-words font-medium">
-                        {t.ghResult.message}
+                        {turn.ghResult.message}
                       </span>
                     </div>
-                    {t.ghResult.repo_url ? (
+                    {turn.ghResult.repo_url ? (
                       <a
-                        href={t.ghResult.repo_url}
+                        href={turn.ghResult.repo_url}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex shrink-0 items-center gap-1 underline"
                       >
-                        打开仓库
+                        {t("chat.ghOpenRepo")}
                         <ExternalLink className="h-3 w-3" aria-hidden="true" />
                       </a>
                     ) : null}
@@ -736,17 +811,19 @@ export function ChatPane({
               {pendingDrops.map((d) => (
                 <span
                   key={d.id}
-                  className="inline-flex items-center gap-1 ] px-2 py-0.5 text-[11.5px] font-medium"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11.5px] font-medium"
                   style={{
                     backgroundColor: "var(--accent-tint)",
                     color: "var(--accent-text)",
                   }}
                 >
-                  <span className="max-w-[180px] truncate-cell">{d.label}</span>
+                  <span className="max-w-[180px] truncate-cell">
+                    {d.label}
+                  </span>
                   <button
                     type="button"
                     onClick={() => onRemoveDrop(d.id)}
-                    aria-label={`移除 ${d.label}`}
+                    aria-label={t("chat.removeContext", { label: d.label })}
                     className="hover:opacity-75"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
@@ -757,7 +834,7 @@ export function ChatPane({
           ) : null}
 
           <label htmlFor={inputId} className="sr-only">
-            向 AI 提问或发出指令
+            {t("chat.inputLabel")}
           </label>
           <textarea
             id={inputId}
@@ -773,10 +850,10 @@ export function ChatPane({
             }}
             placeholder={
               mode === "global_cleanup"
-                ? "跨项目提问：最占空间又久未动的老项目有哪些？哪些可直接清理…"
+                ? t("chat.placeholderGlobal")
                 : mode === "standalone_conversations"
-                  ? "梳理独立对话并打标到右栏…"
-                  : "询问项目/分支用途、排查旧对话，或用 gh 上传到 GitHub…"
+                  ? t("chat.placeholderStandalone")
+                  : t("chat.placeholderProject")
             }
             className="atlas-composer-input bg-transparent px-2 py-1 text-[13px] outline-none"
             style={{ color: "var(--ink)" }}
@@ -786,7 +863,7 @@ export function ChatPane({
             <button
               type="button"
               onClick={onOpenSettings}
-              className="] px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--hover)]"
+              className="px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--hover)]"
               style={{ color: "var(--muted)" }}
             >
               {modelLabel}
@@ -796,23 +873,23 @@ export function ChatPane({
               <button
                 type="button"
                 onClick={onStopChat}
-                className="flex h-7 items-center gap-1.5 ] px-2.5 text-[12px] font-medium"
+                className="flex h-7 items-center gap-1.5 px-2.5 text-[12px] font-medium"
                 style={{
                   backgroundColor: "var(--danger-bg)",
                   color: "var(--danger-text)",
                 }}
               >
                 <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                <span>停止</span>
+                <span>{t("chat.stop")}</span>
               </button>
             ) : (
               <button
                 type="submit"
                 disabled={!input.trim() && pendingDrops.length === 0}
-                className="atlas-btn-primary flex h-7 items-center gap-1.5 ] px-3 text-[12px] font-medium"
+                className="atlas-btn-primary flex h-7 items-center gap-1.5 px-3 text-[12px] font-medium"
               >
                 <Send className="h-3 w-3" aria-hidden="true" />
-                <span>发送</span>
+                <span>{t("chat.send")}</span>
               </button>
             )}
           </div>

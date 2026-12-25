@@ -1,5 +1,16 @@
 ﻿import { useEffect, useId, useRef, useState } from "react";
-import { FolderPlus, Monitor, Moon, Shield, Sun, Trash2, X } from "lucide-react";
+import {
+  FolderPlus,
+  Globe,
+  Monitor,
+  Moon,
+  Shield,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useI18n } from "../i18n";
 import type { LlmSettings, ScanRoot, WhitelistEntry } from "../types/atlas";
 import type { ColorSchemePref } from "../utils/theme";
 
@@ -38,6 +49,7 @@ export function SettingsDialog({
   onAddWhitelistDir,
   onRemoveWhitelist,
 }: SettingsDialogProps) {
+  const { locale, setLocale, t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const firstControlRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
@@ -45,11 +57,14 @@ export function SettingsDialog({
   const apiKeyId = useId();
   const modelId = useId();
   const compactModelId = useId();
-  const [draft, setDraft] = useState<LlmSettings>(settings);
+  const [draft, setDraft] = useState<LlmSettings>({
+    ...settings,
+    permanent_delete: false,
+  });
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setDraft(settings);
+    setDraft({ ...settings, permanent_delete: false });
   }, [settings, open]);
 
   useEffect(() => {
@@ -66,7 +81,8 @@ export function SettingsDialog({
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSaveSettings(draft);
+      // Never persist sticky permanent_delete = true
+      await onSaveSettings({ ...draft, permanent_delete: false });
       dialogRef.current?.close();
     } finally {
       setSaving(false);
@@ -89,12 +105,12 @@ export function SettingsDialog({
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <h1 id={titleId} className="text-[14.5px] font-semibold">
-          设置
+          {t("settings.title")}
         </h1>
         <button
           type="button"
           onClick={() => dialogRef.current?.close()}
-          aria-label="关闭设置"
+          aria-label={t("settings.closeAria")}
           className="flex h-7 w-7 items-center justify-center hover:bg-[var(--hover)]"
           style={{ color: "var(--muted)" }}
         >
@@ -103,26 +119,71 @@ export function SettingsDialog({
       </div>
 
       <div className="atlas-scroll flex-1 space-y-6 overflow-y-auto px-5 py-5 text-[12.5px]">
-        {/* 1. Appearance (explicit 3-state control per dark-mode-toggle) */}
+        {/* 1. Language (EN / 中文 persisted to localStorage("repoastra-locale")) */}
         <section className="space-y-2">
-          <div className="font-semibold">外观</div>
+          <div className="flex items-center gap-1.5 font-semibold">
+            <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("settings.language")}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            {(
+              [
+                { id: "en-US", label: t("settings.langEn") },
+                { id: "zh-CN", label: t("settings.langZh") },
+              ] as const
+            ).map((opt, idx) => {
+              const active = locale === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  ref={idx === 0 ? firstControlRef : undefined}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setLocale(opt.id)}
+                  className="flex h-9 items-center justify-center px-2 text-[12px] transition-colors hover:bg-[var(--hover)]"
+                  style={{
+                    backgroundColor: active ? "var(--selected)" : "var(--bg)",
+                    border: active
+                      ? "1px solid var(--accent)"
+                      : "1px solid var(--hairline)",
+                    color: active ? "var(--ink)" : "var(--muted)",
+                    fontWeight: active ? 500 : 400,
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 2. Appearance */}
+        <section
+          className="space-y-2 pt-4"
+          style={{ borderTop: "1px solid var(--hairline)" }}
+        >
+          <div className="font-semibold">{t("settings.appearance")}</div>
           <div className="grid grid-cols-3 gap-2">
             {(
               [
                 {
                   id: "system",
-                  label: `跟随系统（当前${systemScheme === "dark" ? "深色" : "浅色"}）`,
+                  label: t("settings.themeSystem", {
+                    current:
+                      systemScheme === "dark"
+                        ? t("settings.themeDark")
+                        : t("settings.themeLight"),
+                  }),
                   Icon: Monitor,
                 },
-                { id: "light", label: "浅色", Icon: Sun },
-                { id: "dark", label: "深色", Icon: Moon },
+                { id: "light", label: t("settings.themeLight"), Icon: Sun },
+                { id: "dark", label: t("settings.themeDark"), Icon: Moon },
               ] as const
             ).map(({ id, label, Icon }) => {
               const active = colorSchemePref === id;
               return (
                 <button
                   key={id}
-                  ref={id === "system" ? firstControlRef : undefined}
                   type="button"
                   aria-pressed={active}
                   onClick={() => onChangeColorScheme(id)}
@@ -144,24 +205,24 @@ export function SettingsDialog({
           </div>
         </section>
 
-        {/* 2. AI Model Provider */}
+        {/* 3. AI Model Provider */}
         <section
           className="space-y-3 pt-4"
           style={{ borderTop: "1px solid var(--hairline)" }}
         >
-          <div className="font-semibold">AI 模型</div>
+          <div className="font-semibold">{t("settings.aiModel")}</div>
           <div className="grid grid-cols-2 gap-2">
             {(
               [
                 {
                   id: "codex_cli",
-                  title: "本机 Codex CLI",
-                  desc: "免填 Key，走本机 codex exec",
+                  title: t("settings.codexTitle"),
+                  desc: t("settings.codexDesc"),
                 },
                 {
                   id: "openai_compat",
-                  title: "OpenAI 兼容接口",
-                  desc: "支持中转站、DeepSeek、Ollama",
+                  title: t("settings.openaiTitle"),
+                  desc: t("settings.openaiDesc"),
                 },
               ] as const
             ).map((opt) => {
@@ -200,7 +261,7 @@ export function SettingsDialog({
                   className="mb-1 block text-[11.5px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  Base URL
+                  {t("settings.baseUrl")}
                 </label>
                 <input
                   id={baseUrlId}
@@ -225,7 +286,7 @@ export function SettingsDialog({
                   className="mb-1 block text-[11.5px]"
                   style={{ color: "var(--muted)" }}
                 >
-                  API Key（保存在本机 settings.json）
+                  {t("settings.apiKey")}
                 </label>
                 <input
                   id={apiKeyId}
@@ -251,7 +312,7 @@ export function SettingsDialog({
                     className="mb-1 block text-[11.5px]"
                     style={{ color: "var(--muted)" }}
                   >
-                    主对话模型
+                    {t("settings.primaryModel")}
                   </label>
                   <input
                     id={modelId}
@@ -275,7 +336,7 @@ export function SettingsDialog({
                     className="mb-1 block text-[11.5px]"
                     style={{ color: "var(--muted)" }}
                   >
-                    深度清理模型（选填）
+                    {t("settings.compactModel")}
                   </label>
                   <input
                     id={compactModelId}
@@ -284,7 +345,7 @@ export function SettingsDialog({
                     onChange={(e) =>
                       setDraft((d) => ({ ...d, compact_model: e.target.value }))
                     }
-                    placeholder="留空复用主模型"
+                    placeholder={t("settings.compactPlaceholder")}
                     className="font-mono-code h-8 w-full px-2.5 text-[12px]"
                     style={{
                       backgroundColor: "var(--bg)",
@@ -298,22 +359,25 @@ export function SettingsDialog({
           ) : null}
         </section>
 
-        {/* 3. Delete Mode & Tray Behavior */}
+        {/* 4. Safe Deletion Policy (NO sticky permanent_delete footgun!) & Tray Behavior */}
         <section
-          className="space-y-2 pt-4"
+          className="space-y-2.5 pt-4"
           style={{ borderTop: "1px solid var(--hairline)" }}
         >
-          <div className="font-semibold">删除与窗口行为</div>
-          <label className="flex cursor-pointer items-center gap-2 text-[12.5px]">
-            <input
-              type="checkbox"
-              checked={draft.permanent_delete}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, permanent_delete: e.target.checked }))
-              }
+          <div className="font-semibold">{t("settings.behavior")}</div>
+          <div
+            className="flex items-start gap-2 px-3 py-2 text-[11.5px] leading-relaxed"
+            style={{
+              backgroundColor: "var(--safe-bg)",
+              color: "var(--safe-text)",
+            }}
+          >
+            <ShieldCheck
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              aria-hidden="true"
             />
-            <span>跳过 Windows 回收站，直接永久删除</span>
-          </label>
+            <span>{t("settings.recyclePolicy")}</span>
+          </div>
           <label className="flex cursor-pointer items-center gap-2 text-[12.5px]">
             <input
               type="checkbox"
@@ -322,17 +386,17 @@ export function SettingsDialog({
                 setDraft((d) => ({ ...d, minimize_to_tray: e.target.checked }))
               }
             />
-            <span>关闭窗口时最小化到系统托盘（右键托盘图标可彻底退出）</span>
+            <span>{t("settings.minimizeTray")}</span>
           </label>
         </section>
 
-        {/* 4. Project Auto-Discovery & Disk Scan Roots */}
+        {/* 5. Project Auto-Discovery & Disk Scan Roots */}
         <section
           className="space-y-2.5 pt-4"
           style={{ borderTop: "1px solid var(--hairline)" }}
         >
           <div className="flex items-center justify-between">
-            <div className="font-semibold">项目发现与扫描目录</div>
+            <div className="font-semibold">{t("settings.discovery")}</div>
             <button
               type="button"
               onClick={onAddRoot}
@@ -343,7 +407,7 @@ export function SettingsDialog({
               }}
             >
               <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>添加目录</span>
+              <span>{t("settings.addDir")}</span>
             </button>
           </div>
           <label className="flex cursor-pointer items-center gap-2 text-[12.5px]">
@@ -357,7 +421,7 @@ export function SettingsDialog({
                 }))
               }
             />
-            <span>启动时自动寻觅本机项目（IDE 近期工作区与常见代码目录）</span>
+            <span>{t("settings.autoDiscover")}</span>
           </label>
           {autoScanRoots.length > 0 ? (
             <details className="atlas-disclosure pt-0.5">
@@ -365,7 +429,7 @@ export function SettingsDialog({
                 className="text-[11.5px]"
                 style={{ color: "var(--muted)" }}
               >
-                当前自动探测目录（{autoScanRoots.length}）
+                {t("settings.autoRootsCount", { count: autoScanRoots.length })}
               </summary>
               <ul
                 className="mt-1.5 space-y-1 pl-5 font-mono-code text-[11px]"
@@ -381,7 +445,7 @@ export function SettingsDialog({
           ) : null}
           {scanRoots.length === 0 ? (
             <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-              已自动探测 AI 工具、IDE 工作区与常见开发目录；如需补充其他位置的目录可在此添加。
+              {t("settings.noCustomRoots")}
             </p>
           ) : (
             <ul className="space-y-1.5">
@@ -400,7 +464,7 @@ export function SettingsDialog({
                   <button
                     type="button"
                     onClick={() => onRemoveRoot(r.id)}
-                    aria-label={`移除 ${r.path_display}`}
+                    aria-label={r.path_display}
                     className="flex h-6 w-6 shrink-0 items-center justify-center hover:bg-[var(--danger-bg)]"
                     style={{ color: "var(--danger-text)" }}
                   >
@@ -412,13 +476,13 @@ export function SettingsDialog({
           )}
         </section>
 
-        {/* 5. Whitelist & Hardcoded Red-Line Protection (Mole Parity) */}
+        {/* 6. Whitelist & Hardcoded Red-Line Protection */}
         <section
           className="space-y-2.5 pt-4"
           style={{ borderTop: "1px solid var(--hairline)" }}
         >
           <div className="flex items-center justify-between">
-            <div className="font-semibold">白名单（永远跳过清理）</div>
+            <div className="font-semibold">{t("settings.whitelistTitle")}</div>
             <button
               type="button"
               onClick={onAddWhitelistDir}
@@ -429,12 +493,12 @@ export function SettingsDialog({
               }}
             >
               <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>添加路径</span>
+              <span>{t("settings.addPath")}</span>
             </button>
           </div>
           {whitelist.length === 0 ? (
             <p className="text-[12px]" style={{ color: "var(--muted)" }}>
-              尚未添加自定义白名单；你也可以在深度清理或项目缓存行内一键加入白名单。
+              {t("settings.noWhitelist")}
             </p>
           ) : (
             <ul className="space-y-1.5">
@@ -462,7 +526,7 @@ export function SettingsDialog({
                   <button
                     type="button"
                     onClick={() => onRemoveWhitelist(w.path_key)}
-                    aria-label={`移出白名单 ${w.display_path}`}
+                    aria-label={w.display_path}
                     className="flex h-6 w-6 shrink-0 items-center justify-center hover:bg-[var(--danger-bg)]"
                     style={{ color: "var(--danger-text)" }}
                   >
@@ -479,7 +543,7 @@ export function SettingsDialog({
                 className="text-[11.5px]"
                 style={{ color: "var(--muted)" }}
               >
-                内置红线保护目录（不可关闭）
+                {t("settings.redlinesDisclosure")}
               </summary>
               <ul
                 className="mt-1.5 space-y-1 pl-5 text-[11.5px]"
@@ -512,7 +576,7 @@ export function SettingsDialog({
             color: "var(--ink)",
           }}
         >
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -520,7 +584,7 @@ export function SettingsDialog({
           onClick={handleSave}
           className="atlas-btn-primary h-8 px-4 text-[12.5px] font-medium"
         >
-          {saving ? "保存中…" : "保存设置"}
+          {saving ? t("common.saving") : t("settings.saveBtn")}
         </button>
       </div>
     </dialog>

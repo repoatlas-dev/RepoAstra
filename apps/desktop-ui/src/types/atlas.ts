@@ -342,10 +342,23 @@ export interface AiAppPick {
   reason: string;
 }
 
+export interface GhUploadProposal {
+  visibility: "private" | "public";
+  repo_name: string | null;
+  allow_sensitive?: boolean;
+  requires_confirmation?: boolean;
+}
+
 export type ChatStreamEvent =
   | { type: "delta"; text: string }
   | { type: "tags_proposed"; tags: AiTagProposal[] }
   | { type: "app_picks_proposed"; picks: AiAppPick[] }
+  | {
+      type: "gh_upload_proposed";
+      visibility?: "private" | "public";
+      repo_name?: string | null;
+      proposal?: GhUploadProposal;
+    }
   | { type: "gh_upload_started"; visibility: string; repo_name: string | null }
   | { type: "gh_upload_finished"; result: GhUploadResult }
   | { type: "done" }
@@ -591,4 +604,272 @@ export interface OptimizeRunResult {
   ok: boolean;
   message: string;
   freed_bytes: number;
+}
+
+/* ---------- v0.2.0: Zombie MCP / Orphan Agent Hunter (aligned with #84) ---------- */
+
+export type ZombieTier =
+  | "L0_immune"
+  | "L1_confirmed"
+  | "L2_review"
+  | "L3_observe"
+  | "Immune"
+  | "ConfirmedZombie"
+  | "NeedsReview"
+  | "ObserveOnly";
+
+export interface ZombieProcessItem {
+  pid: number;
+  ppid: number;
+  creation_ft: number;
+  exe_name: string;
+  exe_path: string;
+  cmdline_redacted: string;
+  tier: ZombieTier;
+  fingerprint_tier?: string;
+  parent_state?: string;
+  ancestor_chain?: string[];
+  has_live_host_ancestor?: boolean;
+  is_reload_duplicate?: boolean;
+  host_client: string | null;
+  mcp_server_name: string | null;
+  matched_project_path: string | null;
+  rss_bytes: number;
+  private_bytes?: number;
+  tree_rss_bytes: number;
+  handle_count: number;
+  uptime_seconds: number;
+  dual_sampled?: boolean;
+  delta_io_ops?: number;
+  delta_io_bytes?: number;
+  delta_cpu_pct?: number;
+  has_visible_window?: boolean;
+  has_established_tcp?: boolean;
+  established_tcp_count?: number;
+  listening_ports: number[];
+  descendant_pids: number[];
+  descendant_names?: string[];
+  default_selected?: boolean;
+  killable?: boolean;
+  evidence_tags: string[];
+  reason_code: string;
+  reason_en: string;
+  reason_zh: string;
+}
+
+export interface ZombieScanSnapshot {
+  scanned_at_s: number;
+  scan_duration_ms: number;
+  total_processes_scanned?: number;
+  immune_processes_skipped?: number;
+  mcp_configs_loaded?: number;
+  confirmed_count: number;
+  review_count: number;
+  observe_count: number;
+  confirmed_reclaimable_rss_bytes: number;
+  review_reclaimable_rss_bytes: number;
+  reclaimable_ports: number[];
+  items: ZombieProcessItem[];
+}
+
+export interface ZombieKillTarget {
+  pid: number;
+  expected_creation_ft: number;
+  expected_exe_name?: string | null;
+  kill_tree: boolean;
+}
+
+export interface ZombieKillOutcome {
+  pid: number;
+  expected_creation_ft?: number;
+  exe_name: string;
+  killed: boolean;
+  terminated_pids: number[];
+  skipped_pids?: number[];
+  reclaimed_rss_bytes: number;
+  reason_code: string;
+  reason_en: string;
+  reason_zh: string;
+}
+
+/* ---------- v0.2.0: AI Heavy Storage Clinic ---------- */
+
+export interface AiStorageEntrySummary {
+  id: string;
+  kind:
+    | "ollama"
+    | "huggingface"
+    | "vscdb"
+    | "cline_roo"
+    | "gemini_nano"
+    | "lmstudio"
+    | "wsl_vhdx";
+  label_en: string;
+  label_zh: string;
+  summary_en: string;
+  summary_zh: string;
+  bytes: number;
+  reclaimable_bytes: number;
+  tier: "safe" | "review" | "advisory";
+  warnings: string[];
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  tag: string;
+  total_bytes: number;
+  exclusive_bytes: number;
+  shared_bytes: number;
+  modified_s: number;
+}
+
+export interface OllamaStorageAudit {
+  root_path: string;
+  dag_complete: boolean;
+  dag_warning_en: string | null;
+  dag_warning_zh: string | null;
+  total_bytes: number;
+  partial_count: number;
+  partial_bytes: number;
+  partial_paths: string[];
+  orphan_count: number;
+  orphan_bytes: number;
+  orphan_paths: string[];
+  models: OllamaModelInfo[];
+}
+
+export interface HuggingFaceRepoInfo {
+  repo_id: string;
+  bytes: number;
+  revisions: number;
+}
+
+export interface HuggingFaceStorageAudit {
+  hub_path: string;
+  xet_path: string | null;
+  total_bytes: number;
+  incomplete_count: number;
+  incomplete_bytes: number;
+  incomplete_paths: string[];
+  xet_bytes: number;
+  symlink_degraded: boolean;
+  symlink_duplicate_bytes: number;
+  repo_count: number;
+  top_repos: HuggingFaceRepoInfo[];
+}
+
+export interface VscdbKvPrefixStat {
+  prefix: string;
+  bytes: number;
+}
+
+export interface VscdbAuditItem {
+  id: string;
+  ide_name: string;
+  db_path: string;
+  total_bytes: number;
+  freelist_bytes: number;
+  wal_bytes: number;
+  bloat_ratio_pct: number;
+  backup_path: string | null;
+  backup_bytes: number;
+  editor_running: boolean;
+  top_prefixes: VscdbKvPrefixStat[];
+}
+
+export interface ShadowGitAuditItem {
+  id: string;
+  client: string;
+  path: string;
+  bytes: number;
+  task_count: number;
+  stale_days: number;
+  tier: "review" | "safe";
+}
+
+export interface GeminiNanoAuditItem {
+  id: string;
+  browser: string;
+  path: string;
+  bytes: number;
+  tier: "review" | "advisory";
+}
+
+export interface LmStudioAudit {
+  root_path: string;
+  models_bytes: number;
+  partial_bytes: number;
+  model_count: number;
+  backends_protected_bytes: number;
+}
+
+export interface WslVhdxAuditItem {
+  id: string;
+  distro_name: string;
+  vhdx_path: string;
+  host_bytes: number;
+  logical_bytes: number;
+  sparse_enabled: boolean;
+  is_running: boolean;
+  home_script: string;
+  pro_script: string;
+}
+
+export interface AiStorageSnapshot {
+  scanned_at_s: number;
+  scan_duration_ms: number;
+  total_bytes: number;
+  safe_reclaimable_bytes: number;
+  review_reclaimable_bytes: number;
+  vhdx_total_bytes: number;
+  entries: AiStorageEntrySummary[];
+  ollama: OllamaStorageAudit | null;
+  huggingface: HuggingFaceStorageAudit | null;
+  vscdb_ides: VscdbAuditItem[];
+  shadow_git: ShadowGitAuditItem[];
+  gemini_nano: GeminiNanoAuditItem[];
+  lmstudio: LmStudioAudit | null;
+  wsl_vhdx: WslVhdxAuditItem[];
+}
+
+export interface VscdbCompactOutcome {
+  ok: boolean;
+  db_path: string;
+  before_bytes: number;
+  after_bytes: number;
+  freed_bytes: number;
+  temp_dir_used: string;
+  rollback_path: string | null;
+  integrity_ok: boolean;
+  elapsed_ms: number;
+  message_en: string;
+  message_zh: string;
+}
+
+/* ---------- v0.2.0: Redacted Share Receipt ---------- */
+
+export interface ReceiptCategoryStat {
+  category: string;
+  bytes: number;
+}
+
+export interface BuildRedactedReceiptInput {
+  locale: "en-US" | "zh-CN";
+  reclaimedBytes: number;
+  zombiesKilled: number;
+  projectsCount: number;
+  topCategories: ReceiptCategoryStat[];
+  elapsedMs: number;
+}
+
+export interface RedactedReceipt {
+  locale: "en-US" | "zh-CN";
+  reclaimed_bytes: number;
+  zombies_killed: number;
+  projects_count: number;
+  elapsed_ms: number;
+  top_categories: ReceiptCategoryStat[];
+  text_zh: string;
+  text_en: string;
+  redaction_verified: boolean;
 }

@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauriRuntime } from "../api/client";
+import { useI18n } from "../i18n";
 
 export function WindowControls() {
+  const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -56,13 +58,13 @@ export function WindowControls() {
     <div
       className="flex h-full shrink-0 items-stretch select-none"
       role="group"
-      aria-label="窗口控制"
+      aria-label={t("win.controls")}
     >
       <button
         type="button"
         onClick={handleMinimize}
-        title="最小化"
-        aria-label="最小化窗口"
+        title={t("win.minimize")}
+        aria-label={t("win.minimize")}
         className="flex h-full w-11 items-center justify-center transition-colors hover:bg-[var(--hover)]"
         style={{ color: "var(--muted)" }}
       >
@@ -74,8 +76,8 @@ export function WindowControls() {
       <button
         type="button"
         onClick={handleToggleMaximize}
-        title={maximized ? "还原窗口" : "最大化窗口"}
-        aria-label={maximized ? "还原窗口" : "最大化窗口"}
+        title={maximized ? t("win.restore") : t("win.maximize")}
+        aria-label={maximized ? t("win.restore") : t("win.maximize")}
         className="flex h-full w-11 items-center justify-center transition-colors hover:bg-[var(--hover)]"
         style={{ color: "var(--muted)" }}
       >
@@ -104,8 +106,8 @@ export function WindowControls() {
       <button
         type="button"
         onClick={handleClose}
-        title="关闭"
-        aria-label="关闭窗口"
+        title={t("win.close")}
+        aria-label={t("win.close")}
         className="atlas-win-close flex h-full w-11 items-center justify-center transition-colors"
         style={{ color: "var(--muted)" }}
       >
