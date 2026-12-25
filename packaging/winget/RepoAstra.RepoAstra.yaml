@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.9.0.schema.json
+# Template manifest for microsoft/winget-pkgs (portable ZIP with dual binaries + transition alias).
+# Before opening a PR to microsoft/winget-pkgs, update PackageVersion, ReleaseNotesUrl,
+# InstallerUrl, and replace InstallerSha256 with the actual 64-char SHA-256 from SHA256SUMS.txt.
+
+PackageIdentifier: RepoAstra.RepoAstra
+PackageVersion: 0.2.0
+PackageLocale: en-US
+Publisher: RepoAstra Contributors
+PublisherUrl: https://github.com/repoastra/RepoAstra
+PublisherSupportUrl: https://github.com/repoastra/RepoAstra/issues
+Author: RepoAstra Contributors
+PackageName: RepoAstra
+PackageUrl: https://github.com/repoastra/RepoAstra
+License: MITNC-1.0 (Source-Available)
+LicenseUrl: https://github.com/repoastra/RepoAstra/blob/main/LICENSE
+Copyright: Copyright (c) 2026 RepoAstra Contributors
+ShortDescription: Zero-UAC Windows & WSL2 developer workbench, zombie MCP hunter, AI storage auditor, and NtQueryDirectoryFileEx disk treemap in Rust.
+Description: |-
+  RepoAstra is a native Rust + Tauri v2 Windows developer workbench and high-speed space engine.
+  It auto-discovers local repositories across AI coding tools and IDEs, hunts orphaned zombie MCP
+  and agent processes (with zero silent auto-killing), audits heavy AI storage (Ollama manifests/blobs,
+  Hugging Face hf_xet and Windows symlink copy bloat, Cursor/VS Code state.vscdb freelist compaction,
+  Cline/Roo shadow Git, and WSL2 VHDX), and visualizes drives with a Zero-UAC Squarified Treemap.
+  Deletions route to the Windows Recycle Bin by default and obey immutable Rust core safety red-lines.
+Moniker: repoastra
+Tags:
+  - windows
+  - rust
+  - tauri
+  - disk-cleaner
+  - disk-space-analyzer
+  - treemap
+  - developer-tools
+  - mcp
+  - cli
+ReleaseNotesUrl: https://github.com/repoastra/RepoAstra/releases/tag/v0.2.0
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: RepoAstra.exe
+        PortableCommandAlias: RepoAstra
+      - RelativeFilePath: astra.exe
+        PortableCommandAlias: astra
+      - RelativeFilePath: atlas.exe
+        PortableCommandAlias: atlas
+    InstallerUrl: https://github.com/repoastra/RepoAstra/releases/download/v0.2.0/RepoAstra-v0.2.0-windows-x64.zip
+    # Replace with actual 64-character SHA-256 hash from release SHA256SUMS.txt before submission
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.9.0

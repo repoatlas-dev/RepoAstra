@@ -1,0 +1,111 @@
+name: Cleanup Rule Request (60s)
+description: Propose a new AI tool, IDE, or developer cache cleanup rule (with mandatory risk assessment & local verification evidence)
+title: "[Rule]: "
+labels:
+  - cleanup-rule
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Submit a New Windows Cleanup Rule in 60 Seconds
+
+        RepoAstra enforces a **"better to miss a cache than break a workspace"** policy:
+        - Every accepted community rule enters at **`review` tier (`default_checked: false`)** and deletes exclusively to the **Windows Recycle Bin**.
+        - Hardcoded Rust core red-lines (credentials, AI configs/memories/skills, `state.vscdb`, `*.vhdx`, OS/user container roots) **cannot** be overridden.
+        - **Anti-AI-Slop Requirement**: Paths must be **verified on a real Windows machine**. Unverified LLM-guessed paths without local evidence will be closed.
+
+  - type: input
+    id: tool_name
+    attributes:
+      label: Tool, AI Client, or Runtime Name & Version
+      description: Include the exact product name and the version installed on your Windows machine.
+      placeholder: "e.g., Windsurf 1.6.x / ComfyUI Desktop 0.4.x / Roo Code 3.x / Bun 1.2.x"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Cleanup Category
+      options:
+        - ai_care (AI Coding Agents, Local LLM Caches, Model Partials, IDE AI Storage)
+        - dev_caches (Package Managers, Compilers, Build Tool Caches)
+        - system_junk (Windows Temp, Browser Caches, Crash Dumps)
+        - installers (Residual .exe / .msi / .msix Installers)
+    validations:
+      required: true
+
+  - type: textarea
+    id: target_paths
+    attributes:
+      label: Exact Windows Target Path(s) & Environment Variable Overrides
+      description: Use standard Windows variables (`%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`, `%TEMP%`) — never hardcode your username. List any env overrides (e.g., `OLLAMA_MODELS`, `HF_HOME`).
+      placeholder: |
+        - %APPDATA%\ToolName\CachedData
+        - %LOCALAPPDATA%\ToolName\logs
+        - Env override (if any): TOOL_CACHE_DIR
+    validations:
+      required: true
+
+  - type: textarea
+    id: protected_paths
+    attributes:
+      label: Protected / Must-Never-Touch Paths for This Tool
+      description: Explicitly list config files, auth tokens, chat histories, SQLite databases, or runtime backends that RepoAstra MUST protect alongside this rule.
+      placeholder: |
+        - %APPDATA%\ToolName\User\settings.json
+        - %APPDATA%\ToolName\User\globalStorage\state.vscdb
+        - %USERPROFILE%\.toolname\auth.json
+    validations:
+      required: true
+
+  - type: dropdown
+    id: proposed_tier
+    attributes:
+      label: Proposed Risk Tier & Action Mode
+      description: New community rules always land as `review` or `advisory_only` until verified by maintainers.
+      options:
+        - review — Delete directory contents to Recycle Bin after human review (unchecked by default)
+        - advisory_only — Read-only size diagnostic + safe manual command/guidance only
+        - safe candidate — 100% rebuildable ephemeral cache (still starts as review pending maintainer sign-off)
+    validations:
+      required: true
+
+  - type: textarea
+    id: risk_assessment
+    attributes:
+      label: Risk Assessment & Side Effects (Required)
+      description: "Answer honestly: (1) What happens if cleaned while the app is running? (2) Does the app rebuild it cleanly? (3) Any risk of losing login sessions, chat history, model weights, or breaking symlinks/hardlinks/SQLite WAL?"
+      placeholder: |
+        - Running app impact: File locks may occur if ToolName.exe is open; safe once closed.
+        - Rebuild behavior: Rebuilt automatically on next launch (~2s cold start).
+        - Data loss risk: None — contains only compiled bytecode / rotated debug logs.
+        - Symlinks / SQLite / Cloud notes: Plain local files, no SQLite DB or reparse points.
+    validations:
+      required: true
+
+  - type: textarea
+    id: local_evidence
+    attributes:
+      label: Local Verification Evidence (Anti-AI-Slop — Required)
+      description: Provide real proof from your Windows 10/11 machine (observed size, what happened after moving the folder to the Recycle Bin and relaunching the app, or redacted `astra analyze` / PowerShell `Get-ChildItem` output).
+      placeholder: |
+        - OS: Windows 11 24H2
+        - Observed size on my machine: 4.82 GB (14,230 files)
+        - Verification test: Moved target folder to Recycle Bin -> relaunched ToolName -> settings, login, and chat history intact; cache regenerated at 42 MB.
+        - Redacted directory listing / `astra analyze` excerpt: ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: safety_attestation
+    attributes:
+      label: Safety & Authenticity Attestation
+      options:
+        - label: I personally verified these exact paths and tested moving them to the Windows Recycle Bin on a real Windows 10/11 machine (not LLM-guessed paths).
+          required: true
+        - label: I confirmed these target paths contain NO credentials, API keys, auth tokens, chat/memory databases, or user source code.
+          required: true
+        - label: I understand accepted community rules start in `review` tier (unchecked by default) and always respect hardcoded Rust core red-lines.
+          required: true

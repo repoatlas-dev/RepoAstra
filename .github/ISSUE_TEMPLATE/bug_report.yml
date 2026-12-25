@@ -1,0 +1,111 @@
+name: Bug Report
+description: Report a bug, crash, UI glitch, or safety false positive in RepoAstra or the astra CLI
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **RepoAstra**!
+        - **Security vulnerabilities** (red-line bypass, symlink traversal, UAC helper EoP, credential leaks): please report privately via **GitHub Security Advisories** instead of opening a public issue (see `SECURITY.md`).
+        - Please scrub personal usernames, API keys, tokens, and private repository names before posting logs.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - RepoAstra Desktop GUI
+        - astra / atlas Headless CLI
+        - Space Analyzer (NtQueryDirectoryFileEx / $MFT Turbo)
+        - Zombie MCP & Orphan Agent Hunter
+        - AI Storage Audit (Ollama / Hugging Face / state.vscdb / Cline / WSL2)
+        - Deep Clean / App Uninstaller / Safe Optimizer
+        - Packaging & Distribution (Scoop / WinGet / Portable ZIP)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: RepoAstra / CLI Version
+      description: Output of `astra --version` (or the release tag you downloaded).
+      placeholder: "v0.2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows Version
+      options:
+        - Windows 11 (24H2 or newer)
+        - Windows 11 (22H2 / 23H2)
+        - Windows 10 (22H2)
+        - Windows Server / Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_channel
+    attributes:
+      label: Install Method
+      options:
+        - GitHub Releases Portable ZIP
+        - Scoop
+        - WinGet
+        - Built from source (cargo build)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: privilege_context
+    attributes:
+      label: Elevation / SmartScreen Context
+      options:
+        - Standard user (Zero-UAC, default)
+        - Triggered opt-in $MFT Turbo UAC helper
+        - Encountered Windows SmartScreen / Defender warning
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Clear, minimal steps to reproduce the issue on Windows.
+      placeholder: |
+        1. Open RepoAstra (or run `astra --json ...`)
+        2. Click / execute '...'
+        3. Observe '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs or `astra --json` Output
+      description: Optional stderr logs, redacted JSON output, or error message. Never paste raw API keys or private tokens.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I removed personal paths, credentials, and API keys from any attached output or screenshots.
+          required: true
+        - label: I checked existing open issues to avoid duplicates.
+          required: true

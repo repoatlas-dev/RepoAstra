@@ -1,0 +1,48 @@
+{
+    "version": "0.2.0",
+    "description": "Zero-UAC Windows & WSL2 developer workbench, AI storage auditor, zombie MCP hunter, and NtQueryDirectoryFileEx disk treemap in Rust.",
+    "homepage": "https://github.com/repoastra/RepoAstra",
+    "license": {
+        "identifier": "LicenseRef-MITNC-1.0",
+        "url": "https://github.com/repoastra/RepoAstra/blob/main/LICENSE"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/repoastra/RepoAstra/releases/download/v0.2.0/RepoAstra-v0.2.0-windows-x64.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT"
+        }
+    },
+    "bin": [
+        "RepoAstra.exe",
+        "astra.exe",
+        [
+            "astra.exe",
+            "repoastra"
+        ],
+        "atlas.exe"
+    ],
+    "shortcuts": [
+        [
+            "RepoAstra.exe",
+            "RepoAstra"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/repoastra/RepoAstra"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/repoastra/RepoAstra/releases/download/v$version/RepoAstra-v$version-windows-x64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    },
+    "notes": [
+        "Launch the desktop workbench with `RepoAstra` or from the Start Menu.",
+        "Run the headless CLI via `astra --help` (strictly dry-run by default; `--json` for scripts/agents).",
+        "Legacy `atlas` shim is bundled for transition compatibility through v0.4."
+    ]
+}

@@ -1,0 +1,247 @@
+name: Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Test, Attest & Publish (${{ github.ref_name }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install, type-check & build desktop UI
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir apps/desktop-ui exec tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --dir apps/desktop-ui run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace tests
+        run: |
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binaries (desktop + CLI)
+        run: |
+          cargo build --release -p atlas-desktop -p atlas-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage release binaries (RepoAstra.exe, astra.exe & atlas.exe shim)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD "dist-stage"
+          $outDir   = Join-Path $PWD "dist-release"
+          New-Item -ItemType Directory -Force -Path $stageDir, $outDir | Out-Null
+
+          $desktopSrc = if (Test-Path "target/release/RepoAstra.exe") {
+            "target/release/RepoAstra.exe"
+          } elseif (Test-Path "target/release/atlas-desktop.exe") {
+            "target/release/atlas-desktop.exe"
+          } else {
+            throw "Desktop release binary not found under target/release/"
+          }
+
+          $cliSrc = if (Test-Path "target/release/astra.exe") {
+            "target/release/astra.exe"
+          } elseif (Test-Path "target/release/atlas.exe") {
+            "target/release/atlas.exe"
+          } else {
+            throw "CLI release binary not found under target/release/"
+          }
+
+          Copy-Item -Path $desktopSrc -Destination (Join-Path $stageDir "RepoAstra.exe") -Force
+          Copy-Item -Path $cliSrc     -Destination (Join-Path $stageDir "astra.exe")     -Force
+          # Compatibility transition copy retained through v0.4 for existing `atlas` scripts/skills
+          Copy-Item -Path $cliSrc     -Destination (Join-Path $stageDir "atlas.exe")     -Force
+
+          Copy-Item -Path "README.md"       -Destination (Join-Path $stageDir "README.md")       -Force
+          Copy-Item -Path "README.zh-CN.md" -Destination (Join-Path $stageDir "README.zh-CN.md") -Force
+          Copy-Item -Path "LICENSE"         -Destination (Join-Path $stageDir "LICENSE")         -Force
+
+      # -----------------------------------------------------------------------
+      # Optional Pluggable Authenticode Code Signing (uncomment once enrolled)
+      # Sign staged binaries BEFORE packaging so both the ZIP and standalone
+      # executables inherit valid signatures, SHA-256 sums, and SLSA provenance.
+      #
+      # Option A: SignPath Foundation ($0 for OSI-licensed builds)
+      # - name: Sign binaries with SignPath
+      #   uses: signpath/github-action-submit-signing-request@v2
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+      #     project-slug: repoastra
+      #     signing-policy-slug: release-signing
+      #     artifact-configuration-slug: windows-binaries
+      #     github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: dist-stage
+      #
+      # Option B: SSL.com eSigner IV Cloud HSM (compatible with any license)
+      # - name: Sign binaries with SSL.com eSigner
+      #   uses: sslcom/esigner-codesign@v1
+      #   with:
+      #     command: sign
+      #     username: ${{ secrets.ESIGNER_USERNAME }}
+      #     password: ${{ secrets.ESIGNER_PASSWORD }}
+      #     credential_id: ${{ secrets.ESIGNER_CREDENTIAL_ID }}
+      #     totp_secret: ${{ secrets.ESIGNER_TOTP_SECRET }}
+      #     file_path: dist-stage/RepoAstra.exe
+      #     output_path: dist-stage
+      # -----------------------------------------------------------------------
+
+      - name: Package portable ZIP, standalone executables & SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = Join-Path $PWD "dist-stage"
+          $outDir   = Join-Path $PWD "dist-release"
+          $zipName  = "RepoAstra-$($env:RELEASE_TAG)-windows-x64.zip"
+          $zipPath  = Join-Path $outDir $zipName
+
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          Copy-Item -Path (Join-Path $stageDir "RepoAstra.exe") -Destination (Join-Path $outDir "RepoAstra.exe") -Force
+          Copy-Item -Path (Join-Path $stageDir "astra.exe")     -Destination (Join-Path $outDir "astra.exe")     -Force
+
+          $artifacts = @($zipName, "RepoAstra.exe", "astra.exe")
+          $sumLines = foreach ($name in $artifacts) {
+            $hash = (Get-FileHash -Path (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $outDir "SHA256SUMS.txt"),
+            ($sumLines -join "`n") + "`n",
+            $utf8NoBom
+          )
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/RepoAstra-${{ github.ref_name }}-windows-x64.zip
+            dist-release/RepoAstra.exe
+            dist-release/astra.exe
+            dist-release/SHA256SUMS.txt
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag  = $env:RELEASE_TAG
+          $repo = $env:REPO_SLUG
+          $zip  = "RepoAstra-$tag-windows-x64.zip"
+          $sums = (Get-Content "dist-release/SHA256SUMS.txt" -Raw).Trim()
+
+          $notes = @'
+          ## Which File Should I Download?
+
+          | Artifact | Contents | Recommended For |
+          | :--- | :--- | :--- |
+          | **`__ZIP__`** | `RepoAstra.exe` + `astra.exe` + `atlas.exe` (transition shim) + `README` + `LICENSE` | **Most users** (portable, zero-UAC, unpack and run) |
+          | **`RepoAstra.exe`** | Standalone Windows x64 Tauri v2 desktop binary | Direct desktop binary update |
+          | **`astra.exe`** | Standalone headless CLI (`--json`, dry-run by default) | Terminal / CI / AI Agent workflows |
+          | **`SHA256SUMS.txt`** | Lowercase SHA-256 checksums for all release artifacts | Integrity verification |
+
+          ## Quick Install (CLI Package Managers)
+
+          ```powershell
+          # Scoop (zero-UAC, SHA-256 verified, shims RepoAstra.exe + astra + atlas)
+          scoop bucket add repoastra https://github.com/repoastra/scoop-bucket
+          scoop install repoastra
+
+          # WinGet
+          winget install RepoAstra.RepoAstra
+          ```
+
+          ## Supply-Chain Verification & Windows SmartScreen Note
+
+          All release binaries are built **exclusively on GitHub Actions (`windows-latest`)** from tagged source commits and signed with GitHub SLSA Build Provenance Attestations. Early releases without an Authenticode certificate may trigger a Windows SmartScreen prompt when downloaded via a browser; verify provenance or checksums before running, install via Scoop/WinGet, or compile directly from source (`cargo build --release -p atlas-desktop -p atlas-cli`).
+
+          ```powershell
+          # 1. Verify immutable GitHub SLSA build provenance
+          gh attestation verify __ZIP__ --repo __REPO__
+
+          # 2. Verify SHA-256 checksum locally
+          Get-FileHash .\__ZIP__ -Algorithm SHA256
+          ```
+
+          ```text
+          __SUMS__
+          ```
+
+          See [SECURITY.md](https://github.com/__REPO__/blob/__TAG__/SECURITY.md) for hardcoded safety red-lines, vulnerability reporting, and source-build instructions.
+          '@
+          $notes = $notes.Replace('__ZIP__', $zip).Replace('__REPO__', $repo).Replace('__TAG__', $tag).Replace('__SUMS__', $sums)
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "RELEASE_NOTES.md"), $notes.Trim() + "`n", $utf8NoBom)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $files = @(
+            "dist-release/RepoAstra-$tag-windows-x64.zip",
+            "dist-release/RepoAstra.exe",
+            "dist-release/astra.exe",
+            "dist-release/SHA256SUMS.txt"
+          )
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag @files --title "RepoAstra $tag" --notes-file RELEASE_NOTES.md --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

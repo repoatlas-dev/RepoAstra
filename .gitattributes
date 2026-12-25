@@ -1,0 +1,30 @@
+# Line-ending normalization
+* text=auto
+*.rs text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+
+# Binary assets
+*.png binary
+*.webp binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.zip binary
+
+# GitHub Linguist overrides — keep language statistics accurate and Rust-focused
+docs/** linguist-documentation
+docs/assets/** linguist-generated=true linguist-vendored=true
+skills/** linguist-documentation
+packaging/** linguist-vendored=true
+pnpm-lock.yaml linguist-generated=true linguist-vendored=true
+Cargo.lock linguist-generated=true
+*.svg linguist-generated=true
+apps/desktop-ui/dist/** linguist-generated=true linguist-vendored=true
