@@ -3508,10 +3508,43 @@ fn compact_state_vscdb_with_options_inner(
         );
     }
 
-    // Result-returning rollback helper (P1-09): ALWAYS executes restore unconditionally for
-    // `rollback_src`, `moved_wal`, and `moved_shm` (NEVER masks missing/inaccessible files with `.exists()`)
-    // and preserves verified `backup_path` on ANY error!
+    // Result-returning rollback helper (P0-01 / P1-09):
+    // 1. Re-acquires a Win32 write-exclusion handle on `db_path` and cryptographically verifies
+    //    `sha256(db_path) == compact_sha256` AND no non-empty post-swap WAL/journal exists BEFORE
+    //    replacing `db_path` (so any concurrent post-swap commit is NEVER overwritten — P0-01!).
+    // 2. After `ReplaceFileW`, deletes `fail_backup` ONLY if `sha256(fail_backup) == compact_sha256`;
+    //    otherwise keeps `fail_backup` AND returns `Err` so BOTH versions and `backup_path` are preserved!
+    // 3. Unconditionally restores `rollback_src`, `moved_wal`, and `moved_shm` without `.exists()`
+    //    gating, preserving verified `backup_path` on ANY error (P1-09)!
     let restore_original_checked = |rollback_src: &Path| -> Result<()> {
+        #[cfg(windows)]
+        let post_swap_excl_guard: File = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x0000_0001) // FILE_SHARE_READ only
+                .open(db_path)
+                .map_err(|e| {
+                    AtlasError::Platform(format!(
+                        "post-swap writer active on state.vscdb ({e}); refused automatic overwrite to protect concurrent commits"
+                    ))
+                })?
+        };
+        let live_still_matches_compact = ensure_sidecar_empty_or_absent(&wal_path, "post-swap rollback-guard WAL")
+            .and_then(|()| ensure_sidecar_empty_or_absent(&journal_path, "post-swap rollback-guard journal"))
+            .and_then(|()| {
+                let live_sha = sha256_file_digest(db_path)?;
+                if live_sha != compact_sha256 {
+                    return Err(AtlasError::Platform(
+                        "concurrent post-swap commit detected on state.vscdb (SHA-256 diverged from compacted image); refused automatic overwrite so BOTH live DB and rollback/backup copies are preserved".to_string(),
+                    ));
+                }
+                Ok(())
+            });
+        #[cfg(windows)]
+        drop(post_swap_excl_guard);
+        live_still_matches_compact?;
+
         let mut errs: Vec<String> = Vec::new();
         let fail_backup = db_dir.join(format!("{file_name}.atlas-failed-{full_uuid}"));
         #[cfg(windows)]
@@ -3520,7 +3553,19 @@ fn compact_state_vscdb_with_options_inner(
         let main_restore = std::fs::rename(rollback_src, db_path).map_err(AtlasError::Io);
         match main_restore {
             Ok(()) => {
-                let _ = std::fs::remove_file(&fail_backup);
+                // Only remove `fail_backup` if it STILL matches `compact_sha256` byte-for-byte!
+                // If a concurrent write landed in the sub-ms window before ReplaceFileW, KEEP `fail_backup`!
+                #[cfg(windows)]
+                {
+                    if sha256_file_digest(&fail_backup).ok() == Some(compact_sha256) {
+                        let _ = std::fs::remove_file(&fail_backup);
+                    } else {
+                        errs.push(format!(
+                            "concurrent post-swap write detected in replaced DB image; preserved at {}",
+                            fail_backup.display()
+                        ));
+                    }
+                }
             }
             Err(e) => errs.push(format!("main DB restore failed: {e}")),
         }
@@ -4340,9 +4385,9 @@ mod vscdb_safety_tests {
                 std::fs::write(wal_p, b"").unwrap();
             } else if stage == "after_replace_file" {
                 *captured_backup.borrow_mut() = Some(bk.to_path_buf());
-                // Simulate late WAL mutation AND missing `rollback_wal` so post-swap check triggers
-                // rollback AND unconditional `rename(rollback_wal -> wal_path)` fails (P1-09: MUST preserve backup!).
-                std::fs::write(wal_p, b"late-wal-bytes").unwrap();
+                // Remove `rollback_wal` alone: post-swap check sees missing `rollback_wal`, triggers
+                // rollback (live DB still matches compact_sha256), and unconditional `rename(rollback_wal -> wal_path)`
+                // fails with NotFound -> MUST preserve verified `backup_path` (P1-09)!
                 let _ = std::fs::remove_file(rb_wal);
             }
         };
@@ -4356,6 +4401,64 @@ mod vscdb_safety_tests {
             bk.is_file(),
             "verified backup MUST be preserved on disk when rollback_wal restore fails (P1-09): {}",
             bk.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_post_swap_concurrent_commit_preserves_both_versions_without_overwriting() {
+        let (dir, db) = make_wal_test_db("post-swap-commit");
+        let captured_backup: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let opts = VscdbCompactOptions {
+            move_rollback_to_recycle_bin: false,
+            ..VscdbCompactOptions::default()
+        };
+        let hook = |stage: &str, db_p: &Path, _wal_p: &Path, _rb_wal: &Path, bk: &Path| {
+            if stage == "after_replace_file" {
+                *captured_backup.borrow_mut() = Some(bk.to_path_buf());
+                // Simulate another connection inserting & checkpointing a new commit onto the swapped DB!
+                let conn = Connection::open(db_p).unwrap();
+                conn.execute(
+                    "INSERT INTO ItemTable VALUES ('k_post_swap', 'must_not_be_lost')",
+                    [],
+                )
+                .unwrap();
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+            }
+        };
+        let res = compact_state_vscdb_with_options_inner(&db, None, &opts, Some(&hook));
+        assert!(
+            res.is_err(),
+            "post-swap row-count/SHA divergence MUST abort compaction without overwriting concurrent commit"
+        );
+        // 1. Live `state.vscdb` MUST still contain the concurrent post-swap commit!
+        let conn = Connection::open(&db).unwrap();
+        let val: String = conn
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'k_post_swap'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "must_not_be_lost");
+        drop(conn);
+        // 2. Verified backup AND rollback file MUST BOTH be preserved on disk!
+        let bk = captured_backup.into_inner().expect("hook ran");
+        assert!(
+            bk.is_file(),
+            "verified backup MUST be preserved when post-swap concurrent commit blocks rollback"
+        );
+        let has_rollback = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".atlas-rollback-")
+            });
+        assert!(
+            has_rollback,
+            "original rollback DB MUST also be preserved alongside live DB"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

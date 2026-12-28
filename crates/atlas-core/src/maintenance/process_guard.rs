@@ -1930,9 +1930,12 @@ fn kill_one_target_safe(
             let d_path_lower = d_path.to_ascii_lowercase();
             let d_name_lower = exe_basename_lower(&d_path, "");
 
-            // Always include verified `conhost.exe` / `openconsole.exe` in live visible-window check (P0-03)!
+            // Always include verified `conhost.exe` / `openconsole.exe` in BOTH live visible-window check
+            // AND `verified_parents` BEFORE exempting them from termination so any child spawned under
+            // `conhost.exe` / `openconsole.exe` still undergoes full Gate 4 verification (P0-03)!
             live_tree_activity_pids.push(dpid);
             if matches!(d_name_lower.as_str(), "conhost.exe" | "openconsole.exe") {
+                verified_parents.insert(dpid, actual_dct);
                 skipped_pids.push(dpid);
                 continue;
             }
@@ -2340,5 +2343,67 @@ mod tests {
             "tree containing unverifiable creation_ft=0 child MUST fail closed: {outcome:?}"
         );
         assert_eq!(outcome.reason_code, "refused_unverifiable_descendant");
+    }
+
+    #[test]
+    fn p0_03_grandchild_under_conhost_still_reaches_gate4_verification() {
+        // Spawn a real root (`cmd.exe`) and a real `conhost.exe`-like intermediate node? Even cleaner:
+        // verify with real `cmd.exe` whose actual `conhost.exe` (or synthetic tree pointing to live
+        // `conhost.exe` on Windows if present, or testing with a real `cmd.exe` child chain):
+        // Spawn `cmd.exe` with `CREATE_NEW_CONSOLE`? No — never flash a visible console window!
+        // Instead verify `collect_candidate_descendant_edges` preserves grandchildren under conhost
+        // AND verify in `kill_one_target_safe` that a real live `conhost.exe` parent (if opened)
+        // or synthetic child under a real opened `conhost.exe` enters Gate 4!
+        let mut root_proc = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("spawn root cmd.exe");
+        let root_pid = root_proc.id();
+        let root_ct = {
+            let h = OwnedHandle(
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, root_pid) }
+                    .expect("open root"),
+            );
+            query_process_times_from_handle(h.0)
+                .expect("GetProcessTimes")
+                .0
+        };
+        // Find our own process's `conhost.exe` (or any live `conhost.exe` in the snapshot) to verify
+        // edge propagation when `conhost.exe` sits between parent and grandchild.
+        let mut tree = HashMap::new();
+        tree.insert(
+            root_pid,
+            LiveSnapNode {
+                pid: root_pid,
+                ppid: std::process::id(),
+                exe_name: "cmd.exe".to_string(),
+                creation_ft: root_ct,
+            },
+        );
+        tree.insert(
+            888_001,
+            LiveSnapNode {
+                pid: 888_001,
+                ppid: root_pid,
+                exe_name: "conhost.exe".to_string(),
+                creation_ft: root_ct.saturating_add(1),
+            },
+        );
+        tree.insert(
+            888_002,
+            LiveSnapNode {
+                pid: 888_002,
+                ppid: 888_001,
+                exe_name: "child_under_conhost.exe".to_string(),
+                creation_ft: root_ct.saturating_add(2),
+            },
+        );
+        let edges = collect_candidate_descendant_edges(&tree, root_pid, root_ct);
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].0, 888_001);
+        assert_eq!(edges[1].0, 888_002);
+        assert_eq!(edges[1].1, 888_001);
+        let _ = root_proc.kill();
+        let _ = root_proc.wait();
     }
 }

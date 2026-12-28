@@ -29,7 +29,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
             throw "Invalid release tag '$tag': expected strict ASCII SemVer 2.0 vMAJOR.MINOR.PATCH[-prerelease][+buildmetadata]"
           }
           Write-Host "Validated release tag: $tag"
@@ -221,7 +221,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+          if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
             throw "Invalid release tag '$($env:RELEASE_TAG)'"
           }
 
@@ -263,14 +263,14 @@ jobs:
             if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed checksum line: $line" }
             $expectedHash = $Matches[1]
             $fname = $Matches[2]
-            if ($expectedHashed -notcontains $fname) { throw "Unexpected file in SHA256SUMS.txt: $fname" }
+            if ($expectedHashed -cnotcontains $fname) { throw "Unexpected file in SHA256SUMS.txt: $fname" }
             if (-not $seenFiles.Add($fname)) { throw "Duplicate file in SHA256SUMS.txt: $fname" }
             $actualHash = (Get-FileHash -LiteralPath (Join-Path "dist-release" $fname) -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -ne $expectedHash) {
               throw "Checksum mismatch for $fname (expected $expectedHash, got $actualHash)"
             }
           }
-          if ($seenFiles.Count -ne $expectedHashed.Count) { throw "Missing expected file coverage in SHA256SUMS.txt" }
+          if (-not $seenFiles.SetEquals([string[]]$expectedHashed)) { throw "SHA256SUMS.txt does not match exact expected release artifact set" }
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@v2
@@ -313,7 +313,7 @@ jobs:
           gh attestation verify __ZIP__ --repo __REPO__ --signer-workflow __REPO__/.github/workflows/release.yml --source-ref refs/tags/__TAG__
 
           # 2. Verify SHA-256 checksum against SHA256SUMS.txt
-          $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern '__ZIP__$').Line.Split(' ')[0]
+          $expected = (Select-String -Path .\SHA256SUMS.txt -Pattern ([regex]::Escape('__ZIP__') + '$')).Line.Split(' ')[0]
           $actual   = (Get-FileHash .\__ZIP__ -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $expected) { throw "SHA-256 mismatch!" } else { "SHA-256 OK: $actual" }
           ```

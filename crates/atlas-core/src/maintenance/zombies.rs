@@ -449,23 +449,35 @@ fn enumerate_processes_win32_checked() -> (Vec<RawProcessInfo>, bool) {
     }
 }
 
+struct VisibleWinEnumState {
+    pids: HashSet<u32>,
+    had_error: bool,
+}
+
 unsafe extern "system" fn enum_visible_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        let state = unsafe { &mut *(lparam.0 as *mut VisibleWinEnumState) };
         let mut pid = 0u32;
-        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid > 0 {
-            let set = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
-            set.insert(pid);
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if tid == 0 || pid == 0 {
+            // Fail-closed: unable to resolve owning PID for a visible window (P0-03)!
+            state.had_error = true;
+        } else {
+            state.pids.insert(pid);
         }
     }
     BOOL(1)
 }
 
 fn enumerate_visible_window_pids_checked() -> (HashSet<u32>, bool) {
-    let mut pids = HashSet::with_capacity(64);
-    let ptr = (&mut pids as *mut HashSet<u32>) as isize;
-    let ok = unsafe { EnumWindows(Some(enum_visible_windows_cb), LPARAM(ptr)) }.is_ok();
-    (pids, ok)
+    let mut state = VisibleWinEnumState {
+        pids: HashSet::with_capacity(64),
+        had_error: false,
+    };
+    let ptr = (&mut state as *mut VisibleWinEnumState) as isize;
+    let ok = unsafe { EnumWindows(Some(enum_visible_windows_cb), LPARAM(ptr)) }.is_ok()
+        && !state.had_error;
+    (state.pids, ok)
 }
 
 fn enumerate_tcp_stats_v4_v6_checked() -> (HashMap<u32, TcpProcessStats>, bool) {

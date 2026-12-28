@@ -1123,21 +1123,30 @@ export function App() {
 
   const handleToggleDeepCleanWhitelist = async (item: DeepCleanItem) => {
     if (!item.path) return;
+    const maskedLabel =
+      maskFileSystemPath(item.path).split("\\").filter(Boolean).pop() ?? "Item";
     try {
       if (item.whitelisted) {
         const nextWl = await removeWhitelistEntry(item.path);
         setWhitelist(nextWl);
-        notify("info", t("toast.whitelistRemoved", { label: item.title }));
+        const safeLabel = privacyMaskRef.current ? maskedLabel : item.title;
+        notify("info", t("toast.whitelistRemoved", { label: safeLabel }));
       } else {
         await addWhitelistEntry(item.path, item.title);
         const nextWl = await listWhitelist();
         setWhitelist(nextWl);
-        notify("ok", t("toast.whitelistAdded", { label: item.title }));
+        const safeLabel = privacyMaskRef.current ? maskedLabel : item.title;
+        notify("ok", t("toast.whitelistAdded", { label: safeLabel }));
       }
       const cached = await getCachedDeepClean();
       if (cached) applyDeepCleanSnapshot(cached);
     } catch (err) {
-      notify("err", t("toast.whitelistFailed", { err: String(err) }));
+      notify(
+        "err",
+        privacyMaskRef.current
+          ? t("toast.whitelistMaskedErr", { label: maskedLabel })
+          : t("toast.whitelistFailed", { err: String(err) }),
+      );
     }
   };
 
@@ -1145,10 +1154,14 @@ export function App() {
     displayPath: string,
     label: string,
   ) => {
+    const maskedLabel =
+      maskFileSystemPath(displayPath).split("\\").filter(Boolean).pop() ??
+      "Item";
     try {
       await addWhitelistEntry(displayPath, label);
       setWhitelist(await listWhitelist());
-      notify("ok", t("toast.whitelistAdded", { label }));
+      const safeLabel = privacyMaskRef.current ? maskedLabel : label;
+      notify("ok", t("toast.whitelistAdded", { label: safeLabel }));
       await loadSnapshot();
       const curSel = selectionRef.current;
       if (
@@ -1159,7 +1172,12 @@ export function App() {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
     } catch (err) {
-      notify("err", t("toast.whitelistFailed", { err: String(err) }));
+      notify(
+        "err",
+        privacyMaskRef.current
+          ? t("toast.whitelistMaskedErr", { label: maskedLabel })
+          : t("toast.whitelistFailed", { err: String(err) }),
+      );
     }
   };
 
@@ -1167,21 +1185,45 @@ export function App() {
     const picked = await pickDirectory(t("dialog.pickWhitelist"));
     if (!picked) return;
     const label = picked.split(/[\\/]/).filter(Boolean).pop() ?? picked;
-    await addWhitelistEntry(picked, label);
-    setWhitelist(await listWhitelist());
-    notify("ok", t("toast.whitelistAdded", { label }));
-    const cached = await getCachedDeepClean();
-    if (cached) applyDeepCleanSnapshot(cached);
-    await loadSnapshot();
+    const maskedLabel =
+      maskFileSystemPath(picked).split("\\").filter(Boolean).pop() ?? "Item";
+    try {
+      await addWhitelistEntry(picked, label);
+      setWhitelist(await listWhitelist());
+      const safeLabel = privacyMaskRef.current ? maskedLabel : label;
+      notify("ok", t("toast.whitelistAdded", { label: safeLabel }));
+      const cached = await getCachedDeepClean();
+      if (cached) applyDeepCleanSnapshot(cached);
+      await loadSnapshot();
+    } catch (err) {
+      notify(
+        "err",
+        privacyMaskRef.current
+          ? t("toast.whitelistMaskedErr", { label: maskedLabel })
+          : t("toast.whitelistFailed", { err: String(err) }),
+      );
+    }
   };
 
   const handleRemoveWhitelist = async (pathKey: string) => {
-    const nextWl = await removeWhitelistEntry(pathKey);
-    setWhitelist(nextWl);
-    notify("info", t("toast.whitelistRemoved", { label: pathKey }));
-    const cached = await getCachedDeepClean();
-    if (cached) applyDeepCleanSnapshot(cached);
-    await loadSnapshot();
+    const maskedLabel =
+      maskFileSystemPath(pathKey).split("\\").filter(Boolean).pop() ?? "Item";
+    try {
+      const nextWl = await removeWhitelistEntry(pathKey);
+      setWhitelist(nextWl);
+      const safeLabel = privacyMaskRef.current ? maskedLabel : pathKey;
+      notify("info", t("toast.whitelistRemoved", { label: safeLabel }));
+      const cached = await getCachedDeepClean();
+      if (cached) applyDeepCleanSnapshot(cached);
+      await loadSnapshot();
+    } catch (err) {
+      notify(
+        "err",
+        privacyMaskRef.current
+          ? t("toast.whitelistMaskedErr", { label: maskedLabel })
+          : t("toast.whitelistFailed", { err: String(err) }),
+      );
+    }
   };
 
   const sendAdvisorPrompt = useCallback(

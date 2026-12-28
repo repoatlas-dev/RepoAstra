@@ -148,6 +148,7 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
         needs_rewrite = true;
     }
 
+    let mut plain_needs_encrypt = false;
     if !settings.api_key.is_empty() {
         settings.has_stored_api_key = true;
         if dpapi::is_dpapi_protected(&settings.api_key) {
@@ -163,6 +164,7 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
         } else {
             // Backward-compatible transparent migration: immediately re-encrypt legacy plaintext key on disk
             // so zero plaintext API key remains in `settings.json`!
+            plain_needs_encrypt = true;
             needs_rewrite = true;
         }
     } else {
@@ -179,8 +181,17 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
             if let Err(e) = write_settings_disk_atomic(db_path, &to_disk) {
                 tracing::warn!(error = %e, "failed to rewrite settings.json during migration");
             }
-        } else if let Err(e) = save_settings(db_path, &settings) {
-            tracing::warn!(error = %e, "failed to migrate settings.json with DPAPI");
+        } else {
+            let mut to_migrate = settings.clone();
+            // Explicitly specify `"replace"` ONLY when migrating a legacy plaintext key; otherwise `"keep"` (P1-11)!
+            to_migrate.api_key_action = Some(if plain_needs_encrypt {
+                "replace".to_string()
+            } else {
+                "keep".to_string()
+            });
+            if let Err(e) = save_settings(db_path, &to_migrate) {
+                tracing::warn!(error = %e, "failed to migrate settings.json with DPAPI");
+            }
         }
     }
 
@@ -260,31 +271,34 @@ fn write_settings_disk_atomic(db_path: &Path, disk_settings: &LlmSettings) -> Re
 
 pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), String> {
     let mut disk_settings = settings.clone();
-    let explicit_action = disk_settings
-        .api_key_action
-        .take()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let raw_action = disk_settings.api_key_action.take();
     // Hard safety invariant: NEVER persist sticky `permanent_delete = true` to `settings.json`!
     disk_settings.permanent_delete = false;
     disk_settings.has_stored_api_key = false;
 
-    let effective_action = match explicit_action.as_deref() {
-        Some("clear") => "clear",
-        Some("replace") => "replace",
-        Some("keep") => "keep",
-        Some(other) => {
-            return Err(format!(
-                "不支持的 api_key_action 值：{other}（仅允许 keep / replace / clear）"
-            ));
-        }
-        None => {
-            if disk_settings.api_key.is_empty() {
-                "keep"
-            } else {
-                "replace"
+    // P1-11: Reject explicit blank/whitespace `api_key_action`, and default omitted (`None`) action
+    // safely to `"keep"` (NEVER implicitly `"replace"`!) so existing DPAPI ciphertext cannot be
+    // accidentally overwritten by callers that forget `api_key_action`.
+    let effective_action = match raw_action.as_deref() {
+        Some(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                return Err(
+                    "api_key_action 不能为空白；请显式指定 keep / replace / clear。".to_string(),
+                );
+            }
+            match norm.as_str() {
+                "clear" => "clear",
+                "replace" => "replace",
+                "keep" => "keep",
+                other => {
+                    return Err(format!(
+                        "不支持的 api_key_action 值：{other}（仅允许 keep / replace / clear）"
+                    ));
+                }
             }
         }
+        None => "keep",
     };
 
     match effective_action {
@@ -1347,8 +1361,11 @@ mod tests {
         let settings_file = settings_path_for_db(&db_path);
 
         let secret = "sk-proj-super-secret-token-9876543210";
-        let mut cfg = LlmSettings::default();
-        cfg.api_key = secret.to_string();
+        let cfg = LlmSettings {
+            api_key: secret.to_string(),
+            api_key_action: Some("replace".to_string()),
+            ..LlmSettings::default()
+        };
         save_settings(&db_path, &cfg).expect("save_settings with DPAPI");
 
         // Zero plaintext bytes on disk!
@@ -1480,29 +1497,68 @@ mod tests {
 
         // 2. `keep` MUST ignore ANY submitted `api_key` payload (including whitespace or non-empty)
         //    and preserve the exact disk ciphertext byte-for-byte!
-        let mut keep_cfg = LlmSettings::default();
-        keep_cfg.model = "gpt-5-mini".to_string();
-        keep_cfg.api_key = "   ignored-payload-under-keep   ".to_string();
-        keep_cfg.api_key_action = Some("keep".to_string());
+        let keep_cfg = LlmSettings {
+            model: "gpt-5-mini".to_string(),
+            api_key: "   ignored-payload-under-keep   ".to_string(),
+            api_key_action: Some("keep".to_string()),
+            ..LlmSettings::default()
+        };
         save_settings(&db_path, &keep_cfg).expect("keep save should succeed");
         let after_keep: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
         assert_eq!(after_keep["api_key"], serde_json::json!(undecryptable_blob));
         assert_eq!(after_keep["model"], serde_json::json!("gpt-5-mini"));
 
+        // 2b. Omitted (`None`) `api_key_action` with non-empty payload MUST default to `keep` (NEVER implicit replace)!
+        let omitted_action_cfg = LlmSettings {
+            model: "gpt-5-nano".to_string(),
+            api_key: "should-not-overwrite-disk-ciphertext".to_string(),
+            api_key_action: None,
+            ..LlmSettings::default()
+        };
+        save_settings(&db_path, &omitted_action_cfg).expect("omitted action defaults safely to keep");
+        let after_omitted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(
+            after_omitted["api_key"],
+            serde_json::json!(undecryptable_blob)
+        );
+        assert_eq!(after_omitted["model"], serde_json::json!("gpt-5-nano"));
+
+        // 2c. Explicit whitespace `api_key_action` MUST be rejected fail-closed without modifying disk!
+        let blank_action_cfg = LlmSettings {
+            api_key: "should-not-replace".to_string(),
+            api_key_action: Some("   \t ".to_string()),
+            ..LlmSettings::default()
+        };
+        assert!(
+            save_settings(&db_path, &blank_action_cfg).is_err(),
+            "explicit blank api_key_action MUST be rejected"
+        );
+        let after_blank_action: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(
+            after_blank_action["api_key"],
+            serde_json::json!(undecryptable_blob)
+        );
+
         // 3. `replace` with blank/whitespace MUST fail closed without touching disk!
-        let mut blank_replace = LlmSettings::default();
-        blank_replace.api_key = "   \t\n  ".to_string();
-        blank_replace.api_key_action = Some("replace".to_string());
+        let blank_replace = LlmSettings {
+            api_key: "   \t\n  ".to_string(),
+            api_key_action: Some("replace".to_string()),
+            ..LlmSettings::default()
+        };
         assert!(save_settings(&db_path, &blank_replace).is_err());
         let after_blank: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
         assert_eq!(after_blank["api_key"], serde_json::json!(undecryptable_blob));
 
         // 4. `clear` explicitly wipes the stored key.
-        let mut clear_cfg = LlmSettings::default();
-        clear_cfg.api_key = "ignored-under-clear".to_string();
-        clear_cfg.api_key_action = Some("clear".to_string());
+        let clear_cfg = LlmSettings {
+            api_key: "ignored-under-clear".to_string(),
+            api_key_action: Some("clear".to_string()),
+            ..LlmSettings::default()
+        };
         save_settings(&db_path, &clear_cfg).expect("clear save should succeed");
         let after_clear: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
@@ -1510,8 +1566,10 @@ mod tests {
 
         // 5. Corrupt existing `settings.json` + `keep` MUST return Err and NOT overwrite disk!
         std::fs::write(&settings_file, "{corrupt json").unwrap();
-        let mut corrupt_keep = LlmSettings::default();
-        corrupt_keep.api_key_action = Some("keep".to_string());
+        let corrupt_keep = LlmSettings {
+            api_key_action: Some("keep".to_string()),
+            ..LlmSettings::default()
+        };
         assert!(
             save_settings(&db_path, &corrupt_keep).is_err(),
             "keep save on unreadable/corrupt settings.json MUST fail closed"
