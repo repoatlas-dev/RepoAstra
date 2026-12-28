@@ -664,7 +664,23 @@ export async function getLlmSettings(): Promise<LlmSettings> {
 
 export async function saveLlmSettings(settings: LlmSettings): Promise<void> {
   if (!isTauriRuntime()) {
-    previewSettings = { ...settings, permanent_delete: false };
+    const action = settings.api_key_action ?? (settings.api_key ? "replace" : "keep");
+    let hasKey = Boolean(previewSettings.has_stored_api_key);
+    if (action === "clear") {
+      hasKey = false;
+    } else if (action === "replace") {
+      if (!settings.api_key.trim()) {
+        throw new Error("API key cannot be empty or whitespace.");
+      }
+      hasKey = true;
+    }
+    previewSettings = {
+      ...settings,
+      api_key: "",
+      has_stored_api_key: hasKey,
+      api_key_action: undefined,
+      permanent_delete: false,
+    };
     return;
   }
   return invoke<void>("save_llm_settings", {

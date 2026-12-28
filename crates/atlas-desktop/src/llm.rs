@@ -263,35 +263,85 @@ pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), Strin
     let explicit_action = disk_settings
         .api_key_action
         .take()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     // Hard safety invariant: NEVER persist sticky `permanent_delete = true` to `settings.json`!
     disk_settings.permanent_delete = false;
     disk_settings.has_stored_api_key = false;
 
-    if explicit_action == "clear" {
-        disk_settings.api_key.clear();
-    } else if disk_settings.api_key.is_empty() {
-        // P1-11: Preserve an existing DPAPI ciphertext on disk unless caller explicitly asked to `"clear"`!
-        // This ensures a normal Settings save never wipes an undecryptable (or unchanged) DPAPI secret.
-        let p = settings_path_for_db(db_path);
-        if let Ok(raw) = std::fs::read_to_string(&p)
-            && let Ok(existing) = serde_json::from_str::<LlmSettings>(&raw)
-            && !existing.api_key.is_empty()
-            && dpapi::is_dpapi_protected(&existing.api_key)
-        {
-            disk_settings.api_key = existing.api_key;
+    let effective_action = match explicit_action.as_deref() {
+        Some("clear") => "clear",
+        Some("replace") => "replace",
+        Some("keep") => "keep",
+        Some(other) => {
+            return Err(format!(
+                "不支持的 api_key_action 值：{other}（仅允许 keep / replace / clear）"
+            ));
         }
-    } else {
-        // Only treat `dpapi:v1:` as already encrypted if it actually decrypts cleanly under DPAPI;
-        // otherwise encrypt the plaintext value so a literal key starting with `dpapi:v1:` is never stored raw!
-        let already_valid_dpapi = dpapi::is_dpapi_protected(&disk_settings.api_key)
-            && dpapi_unprotect_api_key(&disk_settings.api_key).is_ok();
-        if !already_valid_dpapi {
-            disk_settings.api_key = dpapi_protect_api_key(&disk_settings.api_key)
-                .map_err(|e| format!("DPAPI 加密 API Key 失败，已拒绝明文落盘：{e}"))?;
+        None => {
+            if disk_settings.api_key.is_empty() {
+                "keep"
+            } else {
+                "replace"
+            }
         }
+    };
+
+    match effective_action {
+        "clear" => {
+            disk_settings.api_key.clear();
+        }
+        "keep" => {
+            // P1-11 / P1-DPAPI: Strictly ignore any submitted `api_key` payload and preserve the exact
+            // stored ciphertext from disk. Fail closed if `settings.json` exists but cannot be read or parsed!
+            disk_settings.api_key.clear();
+            let p = settings_path_for_db(db_path);
+            match p.try_exists() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let raw = std::fs::read_to_string(&p).map_err(|e| {
+                        format!("读取现有 settings.json 失败，已拒绝覆盖以保护已存 API Key：{e}")
+                    })?;
+                    let existing: LlmSettings = serde_json::from_str(&raw).map_err(|e| {
+                        format!("解析现有 settings.json 失败，已拒绝覆盖以保护已存 API Key：{e}")
+                    })?;
+                    if !existing.api_key.is_empty() {
+                        if dpapi::is_dpapi_protected(&existing.api_key) {
+                            disk_settings.api_key = existing.api_key;
+                        } else {
+                            disk_settings.api_key = dpapi_protect_api_key(&existing.api_key)
+                                .map_err(|e| {
+                                    format!("DPAPI 加密迁移既有 API Key 失败，已拒绝明文落盘：{e}")
+                                })?;
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "无法确认现有 settings.json 状态，已拒绝覆盖以保护已存 API Key：{e}"
+                    ));
+                }
+            }
+        }
+        "replace" => {
+            let trimmed = disk_settings.api_key.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "API Key 不能为空或纯空白；如需清除已存密钥请使用清除操作。".to_string(),
+                );
+            }
+            // Only treat `dpapi:v1:` as already encrypted if it actually decrypts cleanly under DPAPI;
+            // otherwise encrypt the plaintext value so a literal key starting with `dpapi:v1:` is never stored raw!
+            let already_valid_dpapi = dpapi::is_dpapi_protected(trimmed)
+                && dpapi_unprotect_api_key(trimmed).is_ok();
+            if already_valid_dpapi {
+                disk_settings.api_key = trimmed.to_string();
+            } else {
+                disk_settings.api_key = dpapi_protect_api_key(trimmed)
+                    .map_err(|e| format!("DPAPI 加密 API Key 失败，已拒绝明文落盘：{e}"))?;
+            }
+        }
+        _ => unreachable!(),
     }
     write_settings_disk_atomic(db_path, &disk_settings)
 }
@@ -1398,5 +1448,79 @@ mod tests {
         guard.terminate();
         let status = child.wait().expect("child exits promptly after TerminateJobObject");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn p1_11_api_key_action_keep_replace_clear_and_corrupt_disk_fail_closed() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "repoastra-p1-11-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("atlas.sqlite");
+        let settings_file = settings_path_for_db(&db_path);
+
+        // 1. Store an undecryptable DPAPI blob on disk (simulating roaming/different profile ciphertext).
+        let undecryptable_blob = "dpapi:v1:NOT_DECRYPTABLE_ON_THIS_PROFILE_AAAABBBB";
+        let seed = serde_json::json!({
+            "provider": "openai_compat",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": undecryptable_blob,
+            "model": "gpt-4.1-mini",
+            "compact_model": "",
+            "permanent_delete": false,
+            "minimize_to_tray": false,
+            "auto_discover_projects": true
+        });
+        std::fs::write(&settings_file, seed.to_string()).unwrap();
+
+        // 2. `keep` MUST ignore ANY submitted `api_key` payload (including whitespace or non-empty)
+        //    and preserve the exact disk ciphertext byte-for-byte!
+        let mut keep_cfg = LlmSettings::default();
+        keep_cfg.model = "gpt-5-mini".to_string();
+        keep_cfg.api_key = "   ignored-payload-under-keep   ".to_string();
+        keep_cfg.api_key_action = Some("keep".to_string());
+        save_settings(&db_path, &keep_cfg).expect("keep save should succeed");
+        let after_keep: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(after_keep["api_key"], serde_json::json!(undecryptable_blob));
+        assert_eq!(after_keep["model"], serde_json::json!("gpt-5-mini"));
+
+        // 3. `replace` with blank/whitespace MUST fail closed without touching disk!
+        let mut blank_replace = LlmSettings::default();
+        blank_replace.api_key = "   \t\n  ".to_string();
+        blank_replace.api_key_action = Some("replace".to_string());
+        assert!(save_settings(&db_path, &blank_replace).is_err());
+        let after_blank: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(after_blank["api_key"], serde_json::json!(undecryptable_blob));
+
+        // 4. `clear` explicitly wipes the stored key.
+        let mut clear_cfg = LlmSettings::default();
+        clear_cfg.api_key = "ignored-under-clear".to_string();
+        clear_cfg.api_key_action = Some("clear".to_string());
+        save_settings(&db_path, &clear_cfg).expect("clear save should succeed");
+        let after_clear: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        assert_eq!(after_clear["api_key"], serde_json::json!(""));
+
+        // 5. Corrupt existing `settings.json` + `keep` MUST return Err and NOT overwrite disk!
+        std::fs::write(&settings_file, "{corrupt json").unwrap();
+        let mut corrupt_keep = LlmSettings::default();
+        corrupt_keep.api_key_action = Some("keep".to_string());
+        assert!(
+            save_settings(&db_path, &corrupt_keep).is_err(),
+            "keep save on unreadable/corrupt settings.json MUST fail closed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_file).unwrap(),
+            "{corrupt json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

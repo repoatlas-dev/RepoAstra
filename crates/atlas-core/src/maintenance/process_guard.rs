@@ -1427,7 +1427,13 @@ fn collect_candidate_descendant_edges(
                 if !visited.insert(child.pid) {
                     continue;
                 }
-                if child.creation_ft > 0 && child.creation_ft >= parent_ct {
+                // Keep children whose creation_ft is unknown (`0`) OR `>= parent_ct` (or if `parent_ct == 0`)!
+                // Only prune a child when BOTH timestamps are known (`> 0`) and `child.creation_ft < parent_ct`
+                // (provable PID reuse predating parent). Unknown (`0`) children MUST reach Gate 4 so Gate 4
+                // either verifies them on their open handle or fails closed with `refused_unverifiable_descendant` (P0-03)!
+                let provably_predates_parent =
+                    child.creation_ft > 0 && parent_ct > 0 && child.creation_ft < parent_ct;
+                if !provably_predates_parent {
                     out.push((child.pid, parent_pid, parent_ct));
                     queue.push_back((child.pid, child.creation_ft));
                 }
@@ -1448,17 +1454,54 @@ fn exe_basename_lower(path: &str, fallback: &str) -> String {
     fallback.to_ascii_lowercase()
 }
 
-/// Pure Win32 triple-verification safe tree terminator (fail-closed on snapshot/identity/critical checks).
+/// Pure Win32 triple-verification safe tree terminator (fail-closed on snapshot/identity/critical checks
+/// AND per-target live desktop window + ESTABLISHED TCP re-check right after handle verification — P0-03).
 pub fn kill_zombie_tree_safe(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
-    kill_zombie_tree_safe_with_live_sets(targets, None, None)
+    kill_zombie_tree_safe_with_provider(targets, &|| {
+        super::zombies::enumerate_live_activity_sets_checked()
+    })
 }
 
-/// Variant enforcing live desktop window & ESTABLISHED-TCP veto across the ENTIRE handle-verified
-/// live process tree (root + all verified descendants + child conhosts) right before termination (P0-03).
+/// Variant accepting explicit live desktop window & ESTABLISHED-TCP sets (fail-closed if EITHER
+/// set is `None` — missing telemetry is NEVER allowed to bypass Gate 4b! — P0-03).
 pub fn kill_zombie_tree_safe_with_live_sets(
     targets: &[ZombieKillTarget],
     visible_windows: Option<&HashSet<u32>>,
     established_tcp_pids: Option<&HashSet<u32>>,
+) -> Vec<ZombieKillOutcome> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let (Some(win_set), Some(tcp_set)) = (visible_windows, established_tcp_pids) else {
+        return targets
+            .iter()
+            .map(|t| ZombieKillOutcome {
+                pid: t.pid,
+                expected_creation_ft: t.expected_creation_ft,
+                exe_name: t.expected_exe_name.clone().unwrap_or_default(),
+                killed: false,
+                terminated_pids: Vec::new(),
+                skipped_pids: vec![t.pid],
+                reclaimed_rss_bytes: 0,
+                reason_code: "refused_telemetry_unavailable".to_string(),
+                reason_en: "Refused (fail-closed): live desktop window and ESTABLISHED TCP telemetry are required before termination.".to_string(),
+                reason_zh: "安全拒绝（fail-closed）：终止前必须提供实时桌面窗口与 ESTABLISHED TCP 活性遥测，缺失遥测已拒绝执行。".to_string(),
+            })
+            .collect();
+    };
+    kill_zombie_tree_safe_with_provider(targets, &|| {
+        // Union caller-provided sets with a fresh live OS query per target right after handle
+        // verification so stale caller snapshots cannot miss newly opened windows/sockets (P0-03)!
+        let (mut live_win, mut live_tcp) = super::zombies::enumerate_live_activity_sets_checked()?;
+        live_win.extend(win_set.iter().copied());
+        live_tcp.extend(tcp_set.iter().copied());
+        Ok((live_win, live_tcp))
+    })
+}
+
+fn kill_zombie_tree_safe_with_provider(
+    targets: &[ZombieKillTarget],
+    activity_provider: &dyn Fn() -> std::result::Result<(HashSet<u32>, HashSet<u32>), String>,
 ) -> Vec<ZombieKillOutcome> {
     if targets.is_empty() {
         return Vec::new();
@@ -1504,8 +1547,7 @@ pub fn kill_zombie_tree_safe_with_live_sets(
             &live_tree,
             &self_ancestors,
             self_pid,
-            visible_windows,
-            established_tcp_pids,
+            activity_provider,
             &mut scratch,
         ));
     }
@@ -1517,8 +1559,7 @@ fn kill_one_target_safe(
     live_tree: &HashMap<u32, LiveSnapNode>,
     self_ancestors: &HashSet<u32>,
     self_pid: u32,
-    visible_windows: Option<&HashSet<u32>>,
-    established_tcp_pids: Option<&HashSet<u32>>,
+    activity_provider: &dyn Fn() -> std::result::Result<(HashSet<u32>, HashSet<u32>), String>,
     scratch: &mut Vec<u8>,
 ) -> ZombieKillOutcome {
     let snap_name = live_tree
@@ -1962,12 +2003,32 @@ fn kill_one_target_safe(
         }
     }
 
-    // Gate 4b (P0-03): Re-check live visible desktop windows & ESTABLISHED TCP connections
-    // across the ENTIRE handle-verified live tree (root + all descendants + child conhosts) BEFORE killing!
-    let live_window_hit = visible_windows
-        .is_some_and(|w| live_tree_activity_pids.iter().any(|pid| w.contains(pid)));
-    let live_tcp_hit = established_tcp_pids
-        .is_some_and(|t| live_tree_activity_pids.iter().any(|pid| t.contains(pid)));
+    // Gate 4b (P0-03): Refresh live visible desktop windows & ESTABLISHED TCP connections RIGHT NOW
+    // after handle verification and immediately before `TerminateProcess`, checking the ENTIRE
+    // handle-verified live tree (root + all verified descendants + child conhosts)! Fail closed if unavailable!
+    let (visible_windows, established_tcp_pids) = match activity_provider() {
+        Ok(sets) => sets,
+        Err(err) => {
+            return refuse(
+                "refused_telemetry_unavailable",
+                format!(
+                    "Refused (fail-closed): unable to refresh live desktop window or ESTABLISHED TCP telemetry for {} (PID {}): {err}.",
+                    display_exe_name, target.pid
+                ),
+                format!(
+                    "安全拒绝（fail-closed）：无法刷新 {}（PID {}）的实时桌面窗口或 ESTABLISHED TCP 连接状态（{err}），已中止终止。",
+                    display_exe_name, target.pid
+                ),
+                display_exe_name,
+            );
+        }
+    };
+    let live_window_hit = live_tree_activity_pids
+        .iter()
+        .any(|pid| visible_windows.contains(pid));
+    let live_tcp_hit = live_tree_activity_pids
+        .iter()
+        .any(|pid| established_tcp_pids.contains(pid));
     if live_window_hit || live_tcp_hit {
         return refuse(
             "refused_active_now",
@@ -2141,5 +2202,143 @@ mod tests {
             is_hardcoded_immune_process(1302, "chrome-headless-shell.exe", "", None),
             None
         );
+    }
+
+    #[test]
+    fn p0_03_candidate_edges_keep_unknown_creation_time_descendants_and_prune_only_older() {
+        let mut tree = HashMap::new();
+        tree.insert(
+            100,
+            LiveSnapNode {
+                pid: 100,
+                ppid: 1,
+                exe_name: "node.exe".to_string(),
+                creation_ft: 5000,
+            },
+        );
+        // Unknown creation_ft (e.g. elevated/protected child where OpenProcess failed in snapshot): MUST BE KEPT!
+        tree.insert(
+            200,
+            LiveSnapNode {
+                pid: 200,
+                ppid: 100,
+                exe_name: "protected_helper.exe".to_string(),
+                creation_ft: 0,
+            },
+        );
+        // Grandchild of unknown creation_ft child: MUST ALSO BE KEPT!
+        tree.insert(
+            201,
+            LiveSnapNode {
+                pid: 201,
+                ppid: 200,
+                exe_name: "grandchild.exe".to_string(),
+                creation_ft: 6000,
+            },
+        );
+        // Provably older child (PID reuse predating parent 5000): safely pruned!
+        tree.insert(
+            300,
+            LiveSnapNode {
+                pid: 300,
+                ppid: 100,
+                exe_name: "old_reused.exe".to_string(),
+                creation_ft: 1000,
+            },
+        );
+        let edges = collect_candidate_descendant_edges(&tree, 100, 5000);
+        assert!(
+            edges.iter().any(|&(c, p, _)| c == 200 && p == 100),
+            "unknown creation_ft=0 child MUST reach Gate 4 instead of being dropped: {edges:?}"
+        );
+        assert!(
+            edges.iter().any(|&(c, p, _)| c == 201 && p == 200),
+            "grandchild under unknown creation_ft=0 child MUST also be retained: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|&(c, _, _)| c == 300),
+            "provably older recycled PID should be pruned: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn p0_03_missing_live_activity_sets_fail_closed() {
+        let out = kill_zombie_tree_safe_with_live_sets(
+            &[ZombieKillTarget {
+                pid: 999_999,
+                expected_creation_ft: 12345,
+                expected_exe_name: Some("node.exe".to_string()),
+                kill_tree: true,
+                expected_descendant_pids: Some(vec![]),
+            }],
+            None,
+            None,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].killed);
+        assert_eq!(out[0].reason_code, "refused_telemetry_unavailable");
+    }
+
+    #[test]
+    fn p0_03_unverifiable_unknown_ct_descendant_fails_closed_at_gate4() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("spawn dummy cmd.exe");
+        let root_pid = child.id();
+        let root_ct = {
+            let h = OwnedHandle(
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, root_pid) }
+                    .expect("open dummy root"),
+            );
+            query_process_times_from_handle(h.0)
+                .expect("GetProcessTimes")
+                .0
+        };
+        // Build a synthetic live_tree containing our real root PLUS a protected/unopenable System PID 4
+        // (or inaccessible bogus child) with creation_ft == 0 claiming ppid == root_pid.
+        let mut live_tree = HashMap::new();
+        live_tree.insert(
+            root_pid,
+            LiveSnapNode {
+                pid: root_pid,
+                ppid: std::process::id(),
+                exe_name: "cmd.exe".to_string(),
+                creation_ft: root_ct,
+            },
+        );
+        live_tree.insert(
+            4,
+            LiveSnapNode {
+                pid: 4,
+                ppid: root_pid,
+                exe_name: "System".to_string(),
+                creation_ft: 0,
+            },
+        );
+        let target = ZombieKillTarget {
+            pid: root_pid,
+            expected_creation_ft: root_ct,
+            expected_exe_name: Some("cmd.exe".to_string()),
+            kill_tree: true,
+            expected_descendant_pids: Some(vec![4]),
+        };
+        let mut scratch = Vec::new();
+        let outcome = kill_one_target_safe(
+            &target,
+            &live_tree,
+            &HashSet::new(),
+            std::process::id(),
+            &|| Ok((HashSet::new(), HashSet::new())),
+            &mut scratch,
+        );
+        // Clean up our dummy child regardless of assertion outcome.
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            !outcome.killed,
+            "tree containing unverifiable creation_ft=0 child MUST fail closed: {outcome:?}"
+        );
+        assert_eq!(outcome.reason_code, "refused_unverifiable_descendant");
     }
 }

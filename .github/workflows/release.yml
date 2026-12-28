@@ -29,8 +29,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$') {
-            throw "Invalid release tag '$tag': expected strict SemVer vMAJOR.MINOR.PATCH[-prerelease]"
+          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
+            throw "Invalid release tag '$tag': expected strict ASCII SemVer 2.0 vMAJOR.MINOR.PATCH[-prerelease][+buildmetadata]"
           }
           Write-Host "Validated release tag: $tag"
 
@@ -142,25 +142,14 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $stageDir "RepoAstra.exe") -Destination (Join-Path $outDir "RepoAstra.exe") -Force
           Copy-Item -LiteralPath (Join-Path $stageDir "astra.exe")     -Destination (Join-Path $outDir "astra.exe")     -Force
 
-          $artifacts = @($zipName, "RepoAstra.exe", "astra.exe")
-          $hashes = @{}
-          $sumLines = foreach ($name in $artifacts) {
-            $hash = (Get-FileHash -LiteralPath (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -notmatch '^[0-9a-f]{64}$' -or $hash -eq ('0' * 64)) {
-              throw "Invalid SHA-256 computed for $name"
-            }
-            $hashes[$name] = $hash
-            "$hash  $name"
-          }
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText(
-            (Join-Path $outDir "SHA256SUMS.txt"),
-            ($sumLines -join "`n") + "`n",
-            $utf8NoBom
-          )
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($zipHash -notmatch '^[0-9a-f]{64}$' -or $zipHash -eq ('0' * 64)) {
+            throw "Invalid SHA-256 computed for $zipName"
+          }
 
-          # Generate release-ready Scoop & WinGet manifests with real ZIP SHA-256 and validate schema basics
-          $zipHash = $hashes[$zipName]
+          # Generate release-ready Scoop & WinGet manifests with real ZIP SHA-256 BEFORE writing SHA256SUMS.txt
+          # so ALL 5 downloadable release artifacts are covered by BOTH SHA256SUMS.txt AND SLSA attestations!
           $scoop = Get-Content -LiteralPath "packaging/scoop/repoastra.json" -Raw -Encoding UTF8 | ConvertFrom-Json
           $scoop.version = $ver
           $scoop.architecture.'64bit'.url  = "https://github.com/repoastra/RepoAstra/releases/download/$tag/$zipName"
@@ -182,6 +171,26 @@ jobs:
           [System.IO.File]::WriteAllText(
             (Join-Path $outDir "RepoAstra.RepoAstra.winget.yaml"),
             $winget,
+            $utf8NoBom
+          )
+
+          $artifacts = @(
+            $zipName,
+            "RepoAstra.exe",
+            "astra.exe",
+            "repoastra.scoop.json",
+            "RepoAstra.RepoAstra.winget.yaml"
+          )
+          $sumLines = foreach ($name in $artifacts) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $outDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -notmatch '^[0-9a-f]{64}$' -or $hash -eq ('0' * 64)) {
+              throw "Invalid SHA-256 computed for $name"
+            }
+            "$hash  $name"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $outDir "SHA256SUMS.txt"),
+            ($sumLines -join "`n") + "`n",
             $utf8NoBom
           )
           Get-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt")
@@ -212,7 +221,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$') {
+          if ($env:RELEASE_TAG -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
             throw "Invalid release tag '$($env:RELEASE_TAG)'"
           }
 
@@ -240,17 +249,28 @@ jobs:
             $p = Join-Path "dist-release" $f
             if (-not (Test-Path -LiteralPath $p)) { throw "Missing release artifact: $p" }
           }
+          $expectedHashed = @(
+            "RepoAstra-$tag-windows-x64.zip",
+            "RepoAstra.exe",
+            "astra.exe",
+            "repoastra.scoop.json",
+            "RepoAstra.RepoAstra.winget.yaml"
+          )
           $lines = Get-Content -LiteralPath "dist-release/SHA256SUMS.txt" -Encoding UTF8 | Where-Object { $_.Trim() -ne '' }
-          if ($lines.Count -ne 3) { throw "Unexpected SHA256SUMS.txt line count: $($lines.Count)" }
+          if ($lines.Count -ne $expectedHashed.Count) { throw "Unexpected SHA256SUMS.txt line count: $($lines.Count)" }
+          $seenFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
           foreach ($line in $lines) {
             if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed checksum line: $line" }
             $expectedHash = $Matches[1]
             $fname = $Matches[2]
+            if ($expectedHashed -notcontains $fname) { throw "Unexpected file in SHA256SUMS.txt: $fname" }
+            if (-not $seenFiles.Add($fname)) { throw "Duplicate file in SHA256SUMS.txt: $fname" }
             $actualHash = (Get-FileHash -LiteralPath (Join-Path "dist-release" $fname) -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actualHash -ne $expectedHash) {
               throw "Checksum mismatch for $fname (expected $expectedHash, got $actualHash)"
             }
           }
+          if ($seenFiles.Count -ne $expectedHashed.Count) { throw "Missing expected file coverage in SHA256SUMS.txt" }
 
       - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@v2

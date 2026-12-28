@@ -205,7 +205,7 @@ astra list --kind git
 astra clean
 astra clean --apply                     # Explicit opt-in to move safe items to Recycle Bin
 
-# High-speed disk space analysis (zero UAC), live ports, apps & reversible optimizer
+# High-speed disk space analysis (zero UAC), live ports, apps & system maintenance
 astra analyze "C:\Users\Dev\Projects"
 astra status
 astra apps --search "docker" --leftovers

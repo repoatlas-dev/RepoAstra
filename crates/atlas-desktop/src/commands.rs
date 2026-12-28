@@ -897,6 +897,10 @@ pub async fn gh_upload_project(
 pub fn get_llm_settings(state: State<'_, Arc<DesktopState>>) -> Result<LlmSettings, String> {
     let mut settings = load_settings(state.engine.db_path());
     settings.permanent_delete = false;
+    // Never echo decrypted plaintext API key back into UI form draft; UI tracks
+    // `has_stored_api_key` + explicit `"keep" | "replace" | "clear"` save intent (P1-DPAPI).
+    settings.api_key.clear();
+    settings.api_key_action = None;
     Ok(settings)
 }
 

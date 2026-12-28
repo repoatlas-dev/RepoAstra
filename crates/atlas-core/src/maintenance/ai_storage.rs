@@ -2085,6 +2085,49 @@ fn file_size_if_present(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// Fail-closed sidecar inspection (`-wal`, `-shm`, `-journal`, and stashed rollback sidecars).
+/// Returns `Ok(None)` ONLY when the path is definitively absent (`LocationState::Missing`),
+/// `Ok(Some(len))` when it is a plain local regular file, and `Err(...)` for ANY probe/stat
+/// error, inaccessible/offline/unresolved state, directory, reparse point, or cloud placeholder (P0-01).
+fn checked_sidecar_size(path: &Path, label: &str) -> Result<Option<u64>> {
+    let probe = probe_location(path, false);
+    match probe.state {
+        LocationState::Missing => Ok(None),
+        LocationState::Present => {
+            if probe.is_dir || probe.is_reparse_point || probe.is_cloud_placeholder {
+                return Err(AtlasError::Platform(format!(
+                    "Gate 2 blocked: unexpected {label} sidecar type (dir={}, reparse={}, cloud={}) at {}",
+                    probe.is_dir,
+                    probe.is_reparse_point,
+                    probe.is_cloud_placeholder,
+                    path.display()
+                )));
+            }
+            let meta = std::fs::symlink_metadata(path).map_err(|e| {
+                AtlasError::Platform(format!(
+                    "Gate 2 blocked: unable to stat {label} sidecar at {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(Some(meta.len()))
+        }
+        other => Err(AtlasError::Platform(format!(
+            "Gate 2 blocked: unable to verify {label} sidecar state ({other:?}) at {}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_sidecar_empty_or_absent(path: &Path, label: &str) -> Result<()> {
+    match checked_sidecar_size(path, label)? {
+        None | Some(0) => Ok(()),
+        Some(bytes) => Err(AtlasError::Platform(format!(
+            "Gate 2 blocked: non-empty {label} sidecar ({bytes} bytes) detected at {}; aborted safely.",
+            path.display()
+        ))),
+    }
+}
+
 fn quote_sqlite_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -2917,6 +2960,24 @@ pub fn compact_state_vscdb_with_options(
     optional_temp_dir: Option<&Path>,
     options: &VscdbCompactOptions,
 ) -> Result<VscdbCompactOutcome> {
+    compact_state_vscdb_with_options_inner(
+        db_path,
+        optional_temp_dir,
+        options,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+type CompactStageHook<'a> = &'a dyn Fn(&str, &Path, &Path, &Path, &Path);
+
+fn compact_state_vscdb_with_options_inner(
+    db_path: &Path,
+    optional_temp_dir: Option<&Path>,
+    options: &VscdbCompactOptions,
+    #[cfg(test)] test_hook: Option<CompactStageHook<'_>>,
+) -> Result<VscdbCompactOutcome> {
     validate_vscdb_target_path(db_path)?;
     let db_owned = norm_fs_path(db_path);
     let db_path = db_owned.as_path();
@@ -3093,20 +3154,25 @@ pub fn compact_state_vscdb_with_options(
         ck_conn
             .busy_timeout(Duration::from_millis(3000))
             .inspect_err(|_| cleanup_work_dir())?;
-        let ck_res = ck_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        });
-        if let Ok((busy, log_frames, ckpt_frames)) = ck_res {
-            if busy != 0 || (log_frames > 0 && ckpt_frames < log_frames) {
+        let (busy, log_frames, ckpt_frames) = ck_conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| {
                 cleanup_work_dir();
-                return Err(AtlasError::Platform(format!(
-                    "Gate 2 blocked: active WAL reader/writer prevented clean wal_checkpoint(TRUNCATE) (busy={busy}, log={log_frames}, checkpointed={ckpt_frames})."
-                )));
-            }
+                AtlasError::Platform(format!(
+                    "Gate 2 blocked: PRAGMA wal_checkpoint(TRUNCATE) failed: {e}"
+                ))
+            })?;
+        if busy != 0 || (log_frames > 0 && ckpt_frames < log_frames) {
+            cleanup_work_dir();
+            return Err(AtlasError::Platform(format!(
+                "Gate 2 blocked: active WAL reader/writer prevented clean wal_checkpoint(TRUNCATE) (busy={busy}, log={log_frames}, checkpointed={ckpt_frames})."
+            )));
         }
     }
 
@@ -3127,15 +3193,15 @@ pub fn compact_state_vscdb_with_options(
             })?
     };
 
-    // Ensure no non-empty WAL or rollback journal remains once write-exclusion is held (P0-01).
+    // Ensure no non-empty or unverifiable WAL/rollback journal remains once write-exclusion is held (P0-01).
     let journal_path = append_os_suffix(db_path, "-journal");
-    if file_size_if_present(&wal_path) > 0 || file_size_if_present(&journal_path) > 0 {
+    if let Err(e) = ensure_sidecar_empty_or_absent(&wal_path, "WAL")
+        .and_then(|()| ensure_sidecar_empty_or_absent(&journal_path, "journal"))
+    {
         #[cfg(windows)]
         drop(write_excl_guard);
         cleanup_work_dir();
-        return Err(AtlasError::Platform(
-            "Gate 2 blocked: uncheckpointed WAL or rollback journal detected after checkpoint; aborted safely.".to_string(),
-        ));
+        return Err(e);
     }
 
     // Cryptographic SHA-256 fingerprint of the EXACT source database bytes we are backing up & compacting (P0-01)!
@@ -3276,20 +3342,45 @@ pub fn compact_state_vscdb_with_options(
     // 4f. Anti-TOCTOU pre-commit re-check:
     // First verify source DB content & WAL/journal stayed 100% unchanged while STILL holding write_excl_guard,
     // then release write_excl_guard and run full Gate 2 zero-lock check immediately before `ReplaceFileW`.
-    // Right AFTER `ReplaceFileW`, `sha256_file_digest(&rollback_path) == pre_src_sha256` cryptographically
+    // Right AFTER `ReplaceFileW`, `sha256_file_digest(&rollback_path) == pre_src_sha256` PLUS fallible
+    // empty/absent verification of `rollback_wal`, `wal_path`, and `journal_path` cryptographically
     // verifies zero concurrent mutation occurred in the sub-millisecond swap window! (P0-01)
-    let pre_swap_sha_ok = file_size_if_present(&wal_path) == 0
-        && file_size_if_present(&journal_path) == 0
-        && sha256_file_digest(db_path).ok() == Some(pre_src_sha256);
+    let pre_swap_res: Result<()> = ensure_sidecar_empty_or_absent(&wal_path, "pre-swap WAL")
+        .and_then(|()| ensure_sidecar_empty_or_absent(&journal_path, "pre-swap journal"))
+        .and_then(|()| {
+            let cur_hash = sha256_file_digest(db_path)?;
+            if cur_hash != pre_src_sha256 {
+                return Err(AtlasError::Platform(
+                    "Gate 2 TOCTOU blocked: source state.vscdb bytes changed during compaction; aborted safely without overwriting.".to_string(),
+                ));
+            }
+            Ok(())
+        });
     #[cfg(windows)]
     drop(write_excl_guard);
 
-    if !pre_swap_sha_ok {
+    if let Err(e) = pre_swap_res {
         let _ = std::fs::remove_file(&incoming_path);
         cleanup_work_dir();
-        return Err(AtlasError::Platform(
-            "Gate 2 TOCTOU blocked: source state.vscdb content or WAL changed during compaction; aborted safely without overwriting.".to_string(),
-        ));
+        return Err(e);
+    }
+
+    // 4g. Crash-safe same-volume atomic swap via `ReplaceFileW` into unique full-UUID rollback path!
+    // `state.vscdb` stays continuously present on disk with ZERO missing-file window.
+    let ts = now_unix_s();
+    let rollback_path = db_dir.join(format!("{file_name}.atlas-rollback-{ts}-{full_uuid}"));
+    let rollback_wal = append_os_suffix(&rollback_path, "-wal");
+    let rollback_shm = append_os_suffix(&rollback_path, "-shm");
+
+    #[cfg(test)]
+    if let Some(hook) = test_hook {
+        hook(
+            "after_write_excl_drop",
+            db_path,
+            &wal_path,
+            &rollback_wal,
+            &backup_path,
+        );
     }
 
     let pre_commit_blockers = check_vscdb_zero_locks(db_path);
@@ -3302,26 +3393,69 @@ pub fn compact_state_vscdb_with_options(
         )));
     }
 
-    // 4g. Crash-safe same-volume atomic swap via `ReplaceFileW` into unique full-UUID rollback path!
-    // `state.vscdb` stays continuously present on disk with ZERO missing-file window.
-    let ts = now_unix_s();
-    let rollback_path = db_dir.join(format!("{file_name}.atlas-rollback-{ts}-{full_uuid}"));
-    let rollback_wal = append_os_suffix(&rollback_path, "-wal");
-    let rollback_shm = append_os_suffix(&rollback_path, "-shm");
-
-    // Stash any leftover WAL/SHM sidecars cleanly before atomic swap (WAL was already truncated above).
+    // Stash any leftover 0-byte WAL/SHM sidecars fail-closed before atomic swap (P0-01 / P1-09).
     let mut moved_wal = false;
     let mut moved_shm = false;
-    if probe_location(&wal_path, false).state == LocationState::Present {
-        if let Err(e) = std::fs::rename(&wal_path, &rollback_wal) {
+    match checked_sidecar_size(&wal_path, "pre-swap WAL") {
+        Ok(None) => {}
+        Ok(Some(0)) => {
+            if let Err(e) = std::fs::rename(&wal_path, &rollback_wal) {
+                let _ = std::fs::remove_file(&incoming_path);
+                cleanup_work_dir();
+                return Err(AtlasError::Io(e));
+            }
+            moved_wal = true;
+            // Re-verify the stashed WAL itself is still 0 bytes (catches any writer that appended
+            // between `checked_sidecar_size` and `rename`)! (P0-01)
+            if let Err(e) = ensure_sidecar_empty_or_absent(&rollback_wal, "stashed rollback WAL") {
+                let wal_restored = std::fs::rename(&rollback_wal, &wal_path).is_ok();
+                let _ = std::fs::remove_file(&incoming_path);
+                if wal_restored && verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
+                    cleanup_work_dir();
+                    return Err(e);
+                }
+                return Err(AtlasError::Platform(format!(
+                    "{e}; rollback WAL restore incomplete (wal_restored={wal_restored}); verified backup preserved at {}",
+                    backup_path.display()
+                )));
+            }
+        }
+        Ok(Some(bytes)) => {
             let _ = std::fs::remove_file(&incoming_path);
             cleanup_work_dir();
-            return Err(AtlasError::Io(e));
+            return Err(AtlasError::Platform(format!(
+                "Gate 2 TOCTOU blocked: non-empty WAL ({bytes} bytes) appeared before swap; source DB untouched."
+            )));
         }
-        moved_wal = true;
+        Err(e) => {
+            let _ = std::fs::remove_file(&incoming_path);
+            cleanup_work_dir();
+            return Err(e);
+        }
     }
-    if probe_location(&shm_path, false).state == LocationState::Present {
-        if let Err(e) = std::fs::rename(&shm_path, &rollback_shm) {
+
+    match checked_sidecar_size(&shm_path, "pre-swap SHM") {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            if let Err(e) = std::fs::rename(&shm_path, &rollback_shm) {
+                let wal_restored = if moved_wal {
+                    std::fs::rename(&rollback_wal, &wal_path).is_ok()
+                } else {
+                    true
+                };
+                let _ = std::fs::remove_file(&incoming_path);
+                if wal_restored && verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
+                    cleanup_work_dir();
+                    return Err(AtlasError::Io(e));
+                }
+                return Err(AtlasError::Platform(format!(
+                    "SHM stash failed ({e}); recovery verification incomplete (wal_restored={wal_restored}); verified backup preserved at {}",
+                    backup_path.display()
+                )));
+            }
+            moved_shm = true;
+        }
+        Err(e) => {
             let wal_restored = if moved_wal {
                 std::fs::rename(&rollback_wal, &wal_path).is_ok()
             } else {
@@ -3330,27 +3464,78 @@ pub fn compact_state_vscdb_with_options(
             let _ = std::fs::remove_file(&incoming_path);
             if wal_restored && verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
                 cleanup_work_dir();
+                return Err(e);
             }
-            return Err(AtlasError::Io(e));
+            return Err(AtlasError::Platform(format!(
+                "{e}; recovery verification incomplete (wal_restored={wal_restored}); verified backup preserved at {}",
+                backup_path.display()
+            )));
         }
-        moved_shm = true;
     }
 
-    // Result-returning rollback helper: NEVER unconditionally deletes `db_path` and preserves verified backup!
+    if let Err(e) = ensure_sidecar_empty_or_absent(&journal_path, "pre-replace journal") {
+        let mut restore_errs: Vec<String> = Vec::new();
+        if moved_wal
+            && let Err(we) = std::fs::rename(&rollback_wal, &wal_path)
+        {
+            restore_errs.push(format!("WAL restore failed: {we}"));
+        }
+        if moved_shm
+            && let Err(se) = std::fs::rename(&rollback_shm, &shm_path)
+        {
+            restore_errs.push(format!("SHM restore failed: {se}"));
+        }
+        let _ = std::fs::remove_file(&incoming_path);
+        if restore_errs.is_empty() && verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
+            cleanup_work_dir();
+            return Err(e);
+        }
+        return Err(AtlasError::Platform(format!(
+            "{e}; recovery verification incomplete ({}); verified backup preserved at {}",
+            restore_errs.join("; "),
+            backup_path.display()
+        )));
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = test_hook {
+        hook(
+            "before_replace_file",
+            db_path,
+            &wal_path,
+            &rollback_wal,
+            &backup_path,
+        );
+    }
+
+    // Result-returning rollback helper (P1-09): ALWAYS executes restore unconditionally for
+    // `rollback_src`, `moved_wal`, and `moved_shm` (NEVER masks missing/inaccessible files with `.exists()`)
+    // and preserves verified `backup_path` on ANY error!
     let restore_original_checked = |rollback_src: &Path| -> Result<()> {
-        if rollback_src.exists() {
-            let fail_backup = db_dir.join(format!("{file_name}.atlas-failed-{full_uuid}"));
-            #[cfg(windows)]
-            replace_file_same_volume_atomic(db_path, rollback_src, &fail_backup)?;
-            #[cfg(not(windows))]
-            std::fs::rename(rollback_src, db_path)?;
-            let _ = std::fs::remove_file(&fail_backup);
+        let mut errs: Vec<String> = Vec::new();
+        let fail_backup = db_dir.join(format!("{file_name}.atlas-failed-{full_uuid}"));
+        #[cfg(windows)]
+        let main_restore = replace_file_same_volume_atomic(db_path, rollback_src, &fail_backup);
+        #[cfg(not(windows))]
+        let main_restore = std::fs::rename(rollback_src, db_path).map_err(AtlasError::Io);
+        match main_restore {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&fail_backup);
+            }
+            Err(e) => errs.push(format!("main DB restore failed: {e}")),
         }
-        if moved_wal && rollback_wal.exists() {
-            std::fs::rename(&rollback_wal, &wal_path)?;
+        if moved_wal
+            && let Err(e) = std::fs::rename(&rollback_wal, &wal_path)
+        {
+            errs.push(format!("WAL restore failed: {e}"));
         }
-        if moved_shm && rollback_shm.exists() {
-            std::fs::rename(&rollback_shm, &shm_path)?;
+        if moved_shm
+            && let Err(e) = std::fs::rename(&rollback_shm, &shm_path)
+        {
+            errs.push(format!("SHM restore failed: {e}"));
+        }
+        if !errs.is_empty() {
+            return Err(AtlasError::Platform(errs.join("; ")));
         }
         if !verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
             return Err(AtlasError::Platform(
@@ -3370,18 +3555,18 @@ pub fn compact_state_vscdb_with_options(
     })();
 
     if let Err(e) = swap_res {
-        // Original `db_path` should be untouched on ReplaceFileW failure; verify ALL sidecars restored
-        // AND main DB passes integrity_check BEFORE deleting verified `backup_path` (P1-09)!
+        // Original `db_path` should be untouched on ReplaceFileW failure; unconditionally restore ALL
+        // moved sidecars (fail on missing/error — P1-09!) AND verify main DB integrity BEFORE deleting `backup_path`!
         let mut restore_errs: Vec<String> = Vec::new();
-        if moved_wal && rollback_wal.exists() {
-            if let Err(we) = std::fs::rename(&rollback_wal, &wal_path) {
-                restore_errs.push(format!("WAL restore failed: {we}"));
-            }
+        if moved_wal
+            && let Err(we) = std::fs::rename(&rollback_wal, &wal_path)
+        {
+            restore_errs.push(format!("WAL restore failed: {we}"));
         }
-        if moved_shm && rollback_shm.exists() {
-            if let Err(se) = std::fs::rename(&rollback_shm, &shm_path) {
-                restore_errs.push(format!("SHM restore failed: {se}"));
-            }
+        if moved_shm
+            && let Err(se) = std::fs::rename(&rollback_shm, &shm_path)
+        {
+            restore_errs.push(format!("SHM restore failed: {se}"));
         }
         let _ = std::fs::remove_file(&incoming_path);
         let main_ok = verify_sqlite_integrity_ok(db_path).unwrap_or(false);
@@ -3396,12 +3581,33 @@ pub fn compact_state_vscdb_with_options(
         )));
     }
 
+    #[cfg(test)]
+    if let Some(hook) = test_hook {
+        hook(
+            "after_replace_file",
+            db_path,
+            &wal_path,
+            &rollback_wal,
+            &backup_path,
+        );
+    }
+
     // Final post-swap cryptographic TOCTOU proof + integrity + row-count parity verification!
-    // Checking `sha256_file_digest(&rollback_path) == pre_src_sha256` mathematically proves ZERO bytes
-    // of `state.vscdb` were modified by any concurrent writer in the microsecond gap before `ReplaceFileW` (P0-01)!
+    // Checking `sha256_file_digest(&rollback_path) == pre_src_sha256` PLUS fallible empty/absent
+    // checks on `rollback_wal` (if stashed), `wal_path`, and `journal_path` mathematically proves
+    // ZERO concurrent writes occurred in the sub-millisecond swap window (P0-01)!
+    let rollback_wal_clean = if moved_wal {
+        matches!(
+            checked_sidecar_size(&rollback_wal, "post-swap rollback WAL"),
+            Ok(Some(0))
+        )
+    } else {
+        true
+    };
     let rollback_unmodified = sha256_file_digest(&rollback_path).ok() == Some(pre_src_sha256)
-        && file_size_if_present(&wal_path) == 0
-        && file_size_if_present(&journal_path) == 0;
+        && rollback_wal_clean
+        && ensure_sidecar_empty_or_absent(&wal_path, "post-swap WAL").is_ok()
+        && ensure_sidecar_empty_or_absent(&journal_path, "post-swap journal").is_ok();
     let post_swap_ok = rollback_unmodified
         && (|| -> Result<bool> {
             if !verify_sqlite_integrity_ok(db_path)? {
@@ -3441,10 +3647,10 @@ pub fn compact_state_vscdb_with_options(
     let (original_disposition, final_rollback_path) = if options.move_rollback_to_recycle_bin {
         match move_to_recycle_bin(&rollback_path) {
             Ok(()) => {
-                if rollback_wal.exists() {
+                if moved_wal {
                     let _ = move_to_recycle_bin(&rollback_wal);
                 }
-                if rollback_shm.exists() {
+                if moved_shm {
                     let _ = move_to_recycle_bin(&rollback_shm);
                 }
                 ("recycle_bin".to_string(), None)
@@ -4056,5 +4262,141 @@ pub fn scan_ai_storage_with_paths(
         vscdb_audits,
         wsl_vhdx,
         warnings: top_warnings,
+    }
+}
+
+#[cfg(test)]
+mod vscdb_safety_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn make_wal_test_db(tag: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "repoastra-vscdb-p0-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.vscdb");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO ItemTable VALUES ('k1', 'v1')", [])
+                .unwrap();
+        }
+        (dir, db)
+    }
+
+    #[test]
+    fn p0_01_aborts_and_preserves_wal_commit_after_write_excl_drop() {
+        let (dir, db) = make_wal_test_db("after-drop");
+        let opts = VscdbCompactOptions {
+            move_rollback_to_recycle_bin: false,
+            ..VscdbCompactOptions::default()
+        };
+        let hook = |stage: &str, db_p: &Path, _wal_p: &Path, _rb_wal: &Path, _bk: &Path| {
+            if stage == "after_write_excl_drop" {
+                // Simulate concurrent writer committing a new WAL transaction AFTER write_excl_guard drops!
+                let conn = Connection::open(db_p).unwrap();
+                conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+                conn.execute("INSERT INTO ItemTable VALUES ('k_late', 'late_commit')", [])
+                    .unwrap();
+            }
+        };
+        let res = compact_state_vscdb_with_options_inner(&db, None, &opts, Some(&hook));
+        assert!(
+            res.is_err(),
+            "compaction MUST fail closed when a WAL commit lands after write_excl_guard drop"
+        );
+        // Verify the late WAL commit was NOT lost!
+        let conn = Connection::open(&db).unwrap();
+        let val: String = conn
+            .query_row("SELECT value FROM ItemTable WHERE key = 'k_late'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(val, "late_commit");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_post_swap_rejects_nonempty_rollback_wal_and_p1_09_preserves_backup_when_restore_fails()
+    {
+        let (dir, db) = make_wal_test_db("rb-wal-missing");
+        let captured_backup: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let opts = VscdbCompactOptions {
+            move_rollback_to_recycle_bin: false,
+            ..VscdbCompactOptions::default()
+        };
+        let hook = |stage: &str, _db_p: &Path, wal_p: &Path, rb_wal: &Path, bk: &Path| {
+            if stage == "after_write_excl_drop" {
+                // Plant a 0-byte `-wal` right before sidecar stash so `moved_wal == true`!
+                std::fs::write(wal_p, b"").unwrap();
+            } else if stage == "after_replace_file" {
+                *captured_backup.borrow_mut() = Some(bk.to_path_buf());
+                // Simulate late WAL mutation AND missing `rollback_wal` so post-swap check triggers
+                // rollback AND unconditional `rename(rollback_wal -> wal_path)` fails (P1-09: MUST preserve backup!).
+                std::fs::write(wal_p, b"late-wal-bytes").unwrap();
+                let _ = std::fs::remove_file(rb_wal);
+            }
+        };
+        let res = compact_state_vscdb_with_options_inner(&db, None, &opts, Some(&hook));
+        assert!(
+            res.is_err(),
+            "missing/unrestorable rollback_wal MUST fail closed and preserve backup"
+        );
+        let bk = captured_backup.into_inner().expect("hook ran");
+        assert!(
+            bk.is_file(),
+            "verified backup MUST be preserved on disk when rollback_wal restore fails (P1-09): {}",
+            bk.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_post_swap_rejects_mutated_rollback_wal_and_restores_original_cleanly() {
+        let (dir, db) = make_wal_test_db("rb-wal-nonempty");
+        let opts = VscdbCompactOptions {
+            move_rollback_to_recycle_bin: false,
+            ..VscdbCompactOptions::default()
+        };
+        let hook = |stage: &str, _db_p: &Path, wal_p: &Path, rb_wal: &Path, _bk: &Path| {
+            if stage == "after_write_excl_drop" {
+                std::fs::write(wal_p, b"").unwrap();
+            } else if stage == "after_replace_file" {
+                // Mutate stashed `rollback_wal` to non-empty -> post-swap check MUST reject and restore!
+                std::fs::write(rb_wal, b"unexpected-wal-frame-bytes").unwrap();
+            }
+        };
+        let res = compact_state_vscdb_with_options_inner(&db, None, &opts, Some(&hook));
+        assert!(
+            res.is_err(),
+            "non-empty rollback_wal after ReplaceFileW MUST trigger rollback"
+        );
+        // Verify original data + restored WAL sidecar survived cleanly!
+        let conn = Connection::open(&db).unwrap();
+        let val: String = conn
+            .query_row("SELECT value FROM ItemTable WHERE key = 'k1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "v1");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_checked_sidecar_size_rejects_directory_as_sidecar() {
+        let (dir, db) = make_wal_test_db("dir-sidecar");
+        let fake_wal = append_os_suffix(&db, "-wal");
+        let _ = std::fs::remove_file(&fake_wal);
+        std::fs::create_dir(&fake_wal).unwrap();
+        assert!(ensure_sidecar_empty_or_absent(&fake_wal, "WAL").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

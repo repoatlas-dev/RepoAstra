@@ -232,6 +232,8 @@ export function App() {
   const [analyzeScanning, setAnalyzeScanning] = useState(false);
   const [mftScanning, setMftScanning] = useState(false);
   const [privacyMask, setPrivacyMask] = useState(false);
+  const privacyMaskRef = useRef(privacyMask);
+  privacyMaskRef.current = privacyMask;
   const [analyzeTarget, setAnalyzeTarget] =
     useState<AnalyzeSelectedTarget | null>(null);
   const [analyzeDeleting, setAnalyzeDeleting] = useState(false);
@@ -307,6 +309,18 @@ export function App() {
 
   const notify = useCallback((tone: "info" | "ok" | "err", msg: string) => {
     setToast({ tone, msg });
+  }, []);
+
+  const handleTogglePrivacyMask = useCallback(() => {
+    setPrivacyMask((prev) => {
+      const next = !prev;
+      privacyMaskRef.current = next;
+      // Immediately clear any lingering toast when turning Privacy Mask ON (P1-04).
+      if (next) {
+        setToast(null);
+      }
+      return next;
+    });
   }, []);
 
   const scopeKey = useMemo(() => {
@@ -1325,7 +1339,12 @@ export function App() {
         }
       } catch (err) {
         if (analyzeReqSeqRef.current === seq) {
-          notify("err", t("toast.analyzeFailed", { err: String(err) }));
+          notify(
+            "err",
+            privacyMaskRef.current
+              ? t("toast.analyzeMaskedErr")
+              : t("toast.analyzeFailed", { err: String(err) }),
+          );
         }
       } finally {
         if (analyzeReqSeqRef.current === seq) {
@@ -1362,7 +1381,12 @@ export function App() {
         }
       } catch (err) {
         if (!cancelled) {
-          notify("err", t("toast.drivesFailed", { err: String(err) }));
+          notify(
+            "err",
+            privacyMaskRef.current
+              ? t("toast.analyzeMaskedErr")
+              : t("toast.drivesFailed", { err: String(err) }),
+          );
         }
       }
     })();
@@ -1400,7 +1424,12 @@ export function App() {
       }
     } catch (err) {
       if (analyzeReqSeqRef.current === seq) {
-        notify("err", t("toast.mftFailed", { err: String(err) }));
+        notify(
+          "err",
+          privacyMaskRef.current
+            ? t("toast.mftMaskedErr", { letter: driveLetter })
+            : t("toast.mftFailed", { err: String(err) }),
+        );
       }
     } finally {
       if (analyzeReqSeqRef.current === seq) {
@@ -1419,18 +1448,21 @@ export function App() {
     setAnalyzeDeleting(true);
     try {
       const msg = await deleteAnalyzeTarget(path, permanent);
+      const maskedNow = privacyMaskRef.current;
       notify(
         "ok",
-        privacyMask ? t("toast.deleteMaskedOk", { name: maskedName }) : msg,
+        maskedNow ? t("toast.deleteMaskedOk", { name: maskedName }) : msg,
       );
-      setAnalyzeTarget(null);
+      // P2-04: Only clear current selection & rescan if user is still viewing the same root!
       if (opRoot && analyzeRootRef.current === opRoot) {
+        setAnalyzeTarget(null);
         await loadAnalyzePath(opRoot, true);
       }
     } catch (err) {
+      const maskedNow = privacyMaskRef.current;
       notify(
         "err",
-        privacyMask
+        maskedNow
           ? t("toast.deleteMaskedErr", { name: maskedName })
           : t("toast.deleteFailed", { err: String(err) }),
       );
@@ -1441,13 +1473,16 @@ export function App() {
 
   const handleWhitelistRawPath = async (path: string, label: string) => {
     const opRoot = analyzeRootRef.current;
-    const safeLabel = privacyMask
-      ? maskFileSystemPath(path).split("\\").filter(Boolean).pop() ?? "Item"
-      : label;
+    const maskedLabel =
+      maskFileSystemPath(path).split("\\").filter(Boolean).pop() ?? "Item";
     try {
       await addWhitelistEntry(path, label);
       setWhitelist(await listWhitelist());
-      notify("ok", t("toast.whitelistAdded", { label: safeLabel }));
+      const maskedNow = privacyMaskRef.current;
+      notify(
+        "ok",
+        t("toast.whitelistAdded", { label: maskedNow ? maskedLabel : label }),
+      );
       if (
         opRoot &&
         analyzeRootRef.current === opRoot &&
@@ -1456,10 +1491,11 @@ export function App() {
         await loadAnalyzePath(opRoot, true);
       }
     } catch (err) {
+      const maskedNow = privacyMaskRef.current;
       notify(
         "err",
-        privacyMask
-          ? t("toast.whitelistMaskedErr", { label: safeLabel })
+        maskedNow
+          ? t("toast.whitelistMaskedErr", { label: maskedLabel })
           : t("toast.whitelistFailed", { err: String(err) }),
       );
     }
@@ -2029,7 +2065,7 @@ export function App() {
             mftScanning={mftScanning}
             privacyMask={privacyMask}
             selectedTarget={analyzeTarget}
-            onTogglePrivacyMask={() => setPrivacyMask((v) => !v)}
+            onTogglePrivacyMask={handleTogglePrivacyMask}
             onSelectRoot={(p) => void loadAnalyzePath(p, false)}
             onPickCustomDir={() => void handlePickAnalyzeDir()}
             onRescan={() => void loadAnalyzePath(analyzeRoot, true)}
@@ -2037,7 +2073,14 @@ export function App() {
             onSelectTarget={setAnalyzeTarget}
             onOpenReceipt={() => setReceiptOpen(true)}
             onOpenPath={(p) =>
-              void openRawPath(p).catch((e) => notify("err", String(e)))
+              void openRawPath(p).catch((e) =>
+                notify(
+                  "err",
+                  privacyMaskRef.current
+                    ? t("toast.analyzeMaskedErr")
+                    : String(e),
+                ),
+              )
             }
             onAskAiTarget={handleAskAiAnalyzeTarget}
             onWhitelistPath={(p, lbl) => void handleWhitelistRawPath(p, lbl)}
@@ -2227,7 +2270,14 @@ export function App() {
             deleting={analyzeDeleting}
             onDrillIn={(p) => void loadAnalyzePath(p, false)}
             onOpenPath={(p) =>
-              void openRawPath(p).catch((e) => notify("err", String(e)))
+              void openRawPath(p).catch((e) =>
+                notify(
+                  "err",
+                  privacyMaskRef.current
+                    ? t("toast.analyzeMaskedErr")
+                    : String(e),
+                ),
+              )
             }
             onDeleteTarget={(p, perm) =>
               void handleDeleteAnalyzeTarget(p, perm)
@@ -2352,8 +2402,11 @@ export function App() {
         onSaveSettings={async (next) => {
           const safeNext = { ...next, permanent_delete: false };
           await saveLlmSettings(safeNext);
-          const refreshed = await getLlmSettings().catch(() => safeNext);
-          setSettings({ ...refreshed, permanent_delete: false });
+          const refreshed = await getLlmSettings().catch(() => ({
+            ...safeNext,
+            api_key: "",
+          }));
+          setSettings({ ...refreshed, api_key: "", permanent_delete: false });
           notify("ok", t("toast.settingsSaved"));
         }}
         onAddRoot={handleAddRoot}

@@ -16,7 +16,7 @@ use crate::maintenance::process_guard::{
     ImmunityReason, OwnedHandle, collect_self_ancestor_pids, filetime_to_u64,
     is_active_host_or_shell_ancestor, is_hardcoded_immune_process_with_self,
     is_headless_automation_browser, is_ide_host_process, is_unconditionally_immune_by_name,
-    kill_zombie_tree_safe_with_live_sets, query_cmdline_from_handle, query_exe_path_from_handle,
+    kill_zombie_tree_safe, query_cmdline_from_handle, query_exe_path_from_handle,
     query_memory_from_handle, query_process_times_from_handle, redact_cmdline_args,
 };
 pub use crate::maintenance::process_guard::{
@@ -309,43 +309,31 @@ pub fn scan_zombie_processes(known_project_paths: &[PathBuf]) -> ZombieScanSnaps
     snapshot
 }
 
-/// Public API: Safely terminate user-confirmed zombie process trees using `process_guard`
-/// triple-verification + live active-window / ESTABLISHED-TCP re-check (ZMB-P0-3).
-pub fn kill_zombie_processes(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
+/// Crate-internal fail-closed live activity telemetry sampler used by `process_guard`
+/// right after handle verification and immediately before `TerminateProcess` (P0-03).
+pub(crate) fn enumerate_live_activity_sets_checked()
+-> std::result::Result<(HashSet<u32>, HashSet<u32>), String> {
     let (visible_windows, win_ok) = enumerate_visible_window_pids_checked();
+    if !win_ok {
+        return Err("EnumWindows failed".to_string());
+    }
     let (tcp_map, tcp_ok) = enumerate_tcp_stats_v4_v6_checked();
+    if !tcp_ok {
+        return Err("GetExtendedTcpTable(v4/v6) failed".to_string());
+    }
     let established_tcp_pids: HashSet<u32> = tcp_map
         .iter()
         .filter(|(_, s)| s.established_count > 0)
         .map(|(&pid, _)| pid)
         .collect();
+    Ok((visible_windows, established_tcp_pids))
+}
 
-    if !win_ok || !tcp_ok {
-        return targets
-            .iter()
-            .map(|target| ZombieKillOutcome {
-                pid: target.pid,
-                expected_creation_ft: target.expected_creation_ft,
-                exe_name: target.expected_exe_name.clone().unwrap_or_default(),
-                killed: false,
-                terminated_pids: Vec::new(),
-                skipped_pids: vec![target.pid],
-                reclaimed_rss_bytes: 0,
-                reason_code: "refused_telemetry_unavailable".to_string(),
-                reason_en: "Refused (fail-closed): unable to verify live desktop windows or TCP connections before termination.".to_string(),
-                reason_zh: "安全拒绝（fail-closed）：终止前无法核验实时桌面窗口或 TCP 连接状态。".to_string(),
-            })
-            .collect();
-    }
-
-    kill_zombie_tree_safe_with_live_sets(
-        targets,
-        Some(&visible_windows),
-        Some(&established_tcp_pids),
-    )
+/// Public API: Safely terminate user-confirmed zombie process trees using `process_guard`
+/// triple-verification + per-target live active-window / ESTABLISHED-TCP re-check right
+/// after handle verification (ZMB-P0-3 / P0-03).
+pub fn kill_zombie_processes(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
+    kill_zombie_tree_safe(targets)
 }
 
 fn current_system_filetime() -> u64 {

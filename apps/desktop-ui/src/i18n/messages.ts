@@ -544,6 +544,9 @@ const en = {
   "settings.apiKey": "API Key (encrypted via Windows DPAPI)",
   "settings.apiKeyStoredPlaceholder":
     "Encrypted key stored on disk — leave blank to keep",
+  "settings.apiKeyWillClear": "Stored key will be cleared when you save",
+  "settings.apiKeyBlankError":
+    "API key cannot be blank whitespace. Leave empty to keep or click Clear.",
   "settings.clearApiKey": "Clear stored key",
   "settings.primaryModel": "Primary Model",
   "settings.compactModel": "Deep Review Model (optional)",
@@ -637,6 +640,8 @@ const en = {
   "toast.deleteMaskedOk": "Removed {name} safely",
   "toast.deleteMaskedErr": "Delete failed for {name}",
   "toast.whitelistMaskedErr": "Whitelist update failed for {label}",
+  "toast.analyzeMaskedErr": "Space analysis operation failed (path hidden while privacy mask is on)",
+  "toast.mftMaskedErr": "{letter}: $MFT Turbo incomplete (details hidden while privacy mask is on)",
   "toast.statusFailed": "Failed to sample runtime status: {err}",
   "toast.killFailed": "Failed to terminate process: {err}",
   "toast.appsFailed": "Failed to list installed apps: {err}",
@@ -1192,6 +1197,9 @@ const zh: Record<MessageKey, string> = {
   "settings.baseUrl": "Base URL",
   "settings.apiKey": "API Key（经 Windows DPAPI 加密保存）",
   "settings.apiKeyStoredPlaceholder": "本机已加密保存密钥 — 留空保持不变",
+  "settings.apiKeyWillClear": "保存后将清除已存密钥",
+  "settings.apiKeyBlankError":
+    "API Key 不能仅为空白字符；如需保持原密钥请留空，或点击「清除已存密钥」。",
   "settings.clearApiKey": "清除已存密钥",
   "settings.primaryModel": "主对话模型",
   "settings.compactModel": "深度排查模型（选填）",
@@ -1282,6 +1290,8 @@ const zh: Record<MessageKey, string> = {
   "toast.deleteMaskedOk": "已安全移除 {name}",
   "toast.deleteMaskedErr": "移除 {name} 失败",
   "toast.whitelistMaskedErr": "更新 {label} 白名单失败",
+  "toast.analyzeMaskedErr": "空间分析操作未完成（隐私脱敏已开启，已隐藏原始路径详情）",
+  "toast.mftMaskedErr": "{letter}: 盘 MFT 极速扫描未完成（隐私脱敏已开启，已隐藏原始路径详情）",
   "toast.statusFailed": "采样系统状态失败：{err}",
   "toast.killFailed": "结束进程失败：{err}",
   "toast.appsFailed": "读取已安装应用失败：{err}",

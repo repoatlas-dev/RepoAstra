@@ -57,16 +57,23 @@ export function SettingsDialog({
   const apiKeyId = useId();
   const modelId = useId();
   const compactModelId = useId();
+  // Always initialize API key input empty and explicitly track user edit intent ("keep" | "replace" | "clear")
+  // so unrelated settings saves NEVER re-submit or overwrite an existing DPAPI key (P1-DPAPI).
   const [draft, setDraft] = useState<LlmSettings>({
     ...settings,
+    api_key: "",
     permanent_delete: false,
   });
-  const [clearStoredKey, setClearStoredKey] = useState(false);
+  const [keyIntent, setKeyIntent] = useState<"keep" | "replace" | "clear">(
+    "keep",
+  );
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setDraft({ ...settings, permanent_delete: false });
-    setClearStoredKey(false);
+    setDraft({ ...settings, api_key: "", permanent_delete: false });
+    setKeyIntent("keep");
+    setSaveError(null);
   }, [settings, open]);
 
   useEffect(() => {
@@ -81,20 +88,25 @@ export function SettingsDialog({
   }, [open]);
 
   const handleSave = async () => {
+    setSaveError(null);
+    if (keyIntent === "replace" && draft.api_key.trim().length === 0) {
+      setSaveError(t("settings.apiKeyBlankError"));
+      return;
+    }
     setSaving(true);
     try {
-      // Never persist sticky permanent_delete = true; preserve stored DPAPI key unless explicitly cleared (P1-11)
-      const api_key_action: LlmSettings["api_key_action"] = clearStoredKey
-        ? "clear"
-        : draft.api_key.trim().length > 0
-          ? "replace"
-          : "keep";
+      // Never persist sticky permanent_delete = true; strictly enforce explicit keep/replace/clear intent (P1-11 / P1-DPAPI)
+      const submittedKey =
+        keyIntent === "replace" ? draft.api_key.trim() : "";
       await onSaveSettings({
         ...draft,
+        api_key: submittedKey,
         permanent_delete: false,
-        api_key_action,
+        api_key_action: keyIntent,
       });
       dialogRef.current?.close();
+    } catch (err) {
+      setSaveError(String(err));
     } finally {
       setSaving(false);
     }
@@ -300,11 +312,12 @@ export function SettingsDialog({
                   >
                     {t("settings.apiKey")}
                   </label>
-                  {settings.has_stored_api_key && !clearStoredKey ? (
+                  {settings.has_stored_api_key && keyIntent !== "clear" ? (
                     <button
                       type="button"
                       onClick={() => {
-                        setClearStoredKey(true);
+                        setKeyIntent("clear");
+                        setSaveError(null);
                         setDraft((d) => ({ ...d, api_key: "" }));
                       }}
                       className="text-[11px] hover:underline"
@@ -319,13 +332,17 @@ export function SettingsDialog({
                   type="password"
                   value={draft.api_key}
                   onChange={(e) => {
-                    setClearStoredKey(false);
-                    setDraft((d) => ({ ...d, api_key: e.target.value }));
+                    const val = e.target.value;
+                    setSaveError(null);
+                    setKeyIntent(val.length === 0 ? "keep" : "replace");
+                    setDraft((d) => ({ ...d, api_key: val }));
                   }}
                   placeholder={
-                    settings.has_stored_api_key && !clearStoredKey
-                      ? t("settings.apiKeyStoredPlaceholder")
-                      : "sk-..."
+                    keyIntent === "clear"
+                      ? t("settings.apiKeyWillClear")
+                      : settings.has_stored_api_key
+                        ? t("settings.apiKeyStoredPlaceholder")
+                        : "sk-..."
                   }
                   className="font-mono-code h-8 w-full px-2.5 text-[12px]"
                   style={{
@@ -334,6 +351,15 @@ export function SettingsDialog({
                     color: "var(--ink)",
                   }}
                 />
+                {saveError ? (
+                  <p
+                    role="alert"
+                    className="mt-1 text-[11.5px]"
+                    style={{ color: "var(--danger-text)" }}
+                  >
+                    {saveError}
+                  </p>
+                ) : null}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
