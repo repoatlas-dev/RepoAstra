@@ -23,7 +23,7 @@
 
 <p>
   <a href="#快速安装"><strong>一键安装（Scoop / WinGet / 便携包）</strong></a> ·
-  <a href="#v02-核心新亮点预览">v0.2 亮点</a> ·
+  <a href="#v02-核心新亮点">v0.2 亮点</a> ·
   <a href="#客观竞品对比矩阵">竞品对比</a> ·
   <a href="#四件套透明安全与校验体系">透明安全验证</a> ·
   <a href="#命令行-cliastra--atlas与-ai-agent-skill">CLI 与 Skill</a> ·
@@ -68,7 +68,7 @@ winget install RepoAstra.RepoAstra
 
 ---
 
-## v0.2 核心新亮点（预览）
+## v0.2 核心新亮点
 
 - **僵尸 MCP / 孤立 Agent 猎手（`运行时 Runtime` + `astra zombies`）**：100% 零 UAC 纯 Win32 五维引擎（`CreateToolhelp32Snapshot` + `GetProcessTimes` 防 PID 复用真父链 + `NtQueryInformationProcess(ProcessCommandLineInformation = 60)` 零 UAC 读命令行 + `EnumWindows` 可见窗口否决 + `GetExtendedTcpTable` 活跃 TCP 拦截 + 双采样 `GetProcessIoCounters`）。严格 `L1 / L2 / L3` 分级，**死守“零静默自动杀”**（必须人工点击确认或显式传 `--apply`），命令行自带密钥正则脱敏（`sk-`、`ghp_`、`Bearer`、`--token`、`--api-key`），执行前三重核验防误杀。
 - **AI 重度存储零损体检（`清理 -> AI 存储体检` + `astra ai-storage`）**：

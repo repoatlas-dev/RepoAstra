@@ -23,7 +23,7 @@
 
 <p>
   <a href="#quick-install"><strong>Quick Install (Scoop / WinGet / ZIP)</strong></a> ·
-  <a href="#whats-new-in-v02-preview">v0.2 Highlights</a> ·
+  <a href="#whats-new-in-v02">v0.2 Highlights</a> ·
   <a href="#how-repoastra-compares">Comparison</a> ·
   <a href="#transparent-security--verification">Security &amp; Verification</a> ·
   <a href="#headless-cli--ai-agent-skill">CLI &amp; Skill</a> ·
@@ -32,7 +32,7 @@
 
 <br />
 
-<img src="docs/assets/preview-treemap-dark.png" alt="RepoAstra Zero-UAC Squarified Treemap Space Analyzer" width="100%" />
+<img src="docs/assets/en/preview-treemap-dark.png" alt="RepoAstra Zero-UAC Squarified Treemap Space Analyzer" width="100%" />
 
 </div>
 
@@ -68,7 +68,7 @@ Modern Windows development with **Cursor, Claude Code, Codex, Antigravity, Ollam
 
 ---
 
-## What's New in v0.2 (Preview)
+## What's New in v0.2
 
 - **Zombie MCP & Orphan Agent Hunter (`Runtime` + `astra zombies`)**: Pure Win32 Zero-UAC 5-signal scanner (`CreateToolhelp32Snapshot`, `GetProcessTimes` anti-PID-reuse parent chains, `NtQueryInformationProcess(ProcessCommandLineInformation = 60)`, `EnumWindows`, `GetExtendedTcpTable`, and dual-sample `GetProcessIoCounters`). Strict `L1` / `L2` / `L3` classification, **zero silent auto-killing** (human confirmation always required), automatic secret redaction (`sk-`, `ghp_`, `Bearer`, `--token`, `--api-key`), and a Triple-Verification Kill Gate.
 - **Lossless AI Storage Audit (`Clean -> AI Storage` + `astra ai-storage`)**:
@@ -111,7 +111,7 @@ RepoAstra is built to complement system-wide instant search tools like **Everyth
 - **Optional Local/BYOK Triage**: Works 100% offline with zero AI configured; optionally connect local `Codex CLI` or an OpenAI-compatible API for read-only repo summaries and branch review.
 
 <p align="center">
-  <img src="docs/assets/preview-workspace-dark.png" alt="RepoAstra Project Workbench" width="100%" />
+  <img src="docs/assets/en/preview-workspace-dark.png" alt="RepoAstra Project Workbench" width="100%" />
 </p>
 
 ### 2. Deep Clean & AI Storage Center (`Clean`)
@@ -119,7 +119,7 @@ RepoAstra is built to complement system-wide instant search tools like **Everyth
 - **AI Storage Audit (v0.2)**: Dedicated lossless inspector for Ollama DAG/`*-partial*`, Hugging Face `hf_xet` & Windows 2x copy bloat, Cursor/VS Code `state.vscdb` freelist compaction, Cline/Roo shadow Git, Chrome Gemini Nano, and WSL2 `.vhdx`.
 
 <p align="center">
-  <img src="docs/assets/preview-deep-clean-dark.png" alt="RepoAstra Deep Clean" width="100%" />
+  <img src="docs/assets/en/preview-deep-clean-dark.png" alt="RepoAstra Deep Clean" width="100%" />
 </p>
 
 ### 3. Space Analyzer — Squarified Treemap, `<1 ms` Drill-Down & Opt-In `$MFT` (`Space`)
@@ -133,7 +133,7 @@ RepoAstra is built to complement system-wide instant search tools like **Everyth
 - **One-Click Port Release & Zombie MCP Hunter**: Safely free stuck local dev ports (`:3000`, `:5173`, `:8080`, `:5432`) and review/terminate verified orphaned MCP subprocesses with zero silent auto-killing.
 
 <p align="center">
-  <img src="docs/assets/preview-status-light.png" alt="RepoAstra Live Runtime Status Light Mode" width="100%" />
+  <img src="docs/assets/en/preview-status-light.png" alt="RepoAstra Live Runtime Status Light Mode" width="100%" />
 </p>
 
 ### 5. Collapsible System Utilities (`Apps` & `Optimize`)
@@ -141,7 +141,7 @@ RepoAstra is built to complement system-wide instant search tools like **Everyth
 - **System Maintenance & Startup Optimizer**: Reversible DNS flush, Explorer icon/thumbnail cache rebuild, broken `.lnk` shortcut cleanup (COM `IShellLinkW`), and Windows Task Manager `StartupApproved` startup toggling — plus an explicitly confirmed, irreversible Recycle Bin empty action. Never touches Windows Defender or risky registry tweaks.
 
 <p align="center">
-  <img src="docs/assets/preview-apps-ai-dark.png" alt="RepoAstra Smart App Uninstaller" width="100%" />
+  <img src="docs/assets/en/preview-apps-ai-dark.png" alt="RepoAstra Smart App Uninstaller" width="100%" />
 </p>
 
 ---
