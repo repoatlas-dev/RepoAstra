@@ -3512,10 +3512,13 @@ fn compact_state_vscdb_with_options_inner(
     // 1. Re-acquires a Win32 write-exclusion handle on `db_path` and cryptographically verifies
     //    `sha256(db_path) == compact_sha256` AND no non-empty post-swap WAL/journal exists BEFORE
     //    replacing `db_path` (so any concurrent post-swap commit is NEVER overwritten — P0-01!).
-    // 2. After `ReplaceFileW`, deletes `fail_backup` ONLY if `sha256(fail_backup) == compact_sha256`;
-    //    otherwise keeps `fail_backup` AND returns `Err` so BOTH versions and `backup_path` are preserved!
-    // 3. Unconditionally restores `rollback_src`, `moved_wal`, and `moved_shm` without `.exists()`
-    //    gating, preserving verified `backup_path` on ANY error (P1-09)!
+    // 2. Stages an independent SHA-verified copy (`restore_staged`) of `rollback_src` for `ReplaceFileW`
+    //    so the original `rollback_path` stays 100% preserved on disk until EVERY check succeeds!
+    // 3. After `ReplaceFileW`, if `sha256(fail_backup) != compact_sha256` (sub-ms concurrent write!),
+    //    STOPS IMMEDIATELY without touching WAL/SHM and preserves `fail_backup`, `rollback_path`,
+    //    AND `backup_path`!
+    // 4. Unconditionally restores `moved_wal` and `moved_shm` without `.exists()` gating, preserving
+    //    `rollback_path` and verified `backup_path` on ANY error (P1-09)!
     let restore_original_checked = |rollback_src: &Path| -> Result<()> {
         #[cfg(windows)]
         let post_swap_excl_guard: File = {
@@ -3545,30 +3548,59 @@ fn compact_state_vscdb_with_options_inner(
         drop(post_swap_excl_guard);
         live_still_matches_compact?;
 
-        let mut errs: Vec<String> = Vec::new();
+        // Stage an independent verified copy of `rollback_src` so original `rollback_path` remains
+        // untouched on disk if `ReplaceFileW` or post-replace verification detects an anomaly (P0-01)!
+        let rollback_src_sha = sha256_file_digest(rollback_src)?;
+        let restore_staged = db_dir.join(format!("{file_name}.atlas-restore-stage-{full_uuid}"));
+        let staged_sha = copy_and_sync_exclusive(rollback_src, &restore_staged)?;
+        if staged_sha != rollback_src_sha {
+            let _ = std::fs::remove_file(&restore_staged);
+            return Err(AtlasError::Platform(
+                "staged rollback copy SHA-256 mismatch; original rollback and backup preserved"
+                    .to_string(),
+            ));
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = test_hook {
+            hook(
+                "before_restore_replace",
+                db_path,
+                &wal_path,
+                &rollback_wal,
+                &backup_path,
+            );
+        }
+
         let fail_backup = db_dir.join(format!("{file_name}.atlas-failed-{full_uuid}"));
         #[cfg(windows)]
-        let main_restore = replace_file_same_volume_atomic(db_path, rollback_src, &fail_backup);
+        let main_restore = replace_file_same_volume_atomic(db_path, &restore_staged, &fail_backup);
         #[cfg(not(windows))]
-        let main_restore = std::fs::rename(rollback_src, db_path).map_err(AtlasError::Io);
-        match main_restore {
-            Ok(()) => {
-                // Only remove `fail_backup` if it STILL matches `compact_sha256` byte-for-byte!
-                // If a concurrent write landed in the sub-ms window before ReplaceFileW, KEEP `fail_backup`!
-                #[cfg(windows)]
-                {
-                    if sha256_file_digest(&fail_backup).ok() == Some(compact_sha256) {
-                        let _ = std::fs::remove_file(&fail_backup);
-                    } else {
-                        errs.push(format!(
-                            "concurrent post-swap write detected in replaced DB image; preserved at {}",
-                            fail_backup.display()
-                        ));
-                    }
-                }
-            }
-            Err(e) => errs.push(format!("main DB restore failed: {e}")),
+        let main_restore = std::fs::rename(&restore_staged, db_path).map_err(AtlasError::Io);
+        if let Err(e) = main_restore {
+            let _ = std::fs::remove_file(&restore_staged);
+            return Err(AtlasError::Platform(format!(
+                "main DB restore failed ({e}); original rollback and backup preserved"
+            )));
         }
+
+        // Only remove `fail_backup` if it STILL matches `compact_sha256` byte-for-byte!
+        // If a concurrent write landed in the sub-ms window before ReplaceFileW, STOP IMMEDIATELY
+        // (do NOT touch WAL/SHM, do NOT remove `fail_backup`, `rollback_path`, or `backup_path`!) (P0-01)
+        #[cfg(windows)]
+        {
+            if sha256_file_digest(&fail_backup).ok() != Some(compact_sha256) {
+                return Err(AtlasError::Platform(format!(
+                    "concurrent post-swap write detected in replaced DB image; stopped rollback immediately and preserved replaced image at {}, rollback at {}, and backup at {}",
+                    fail_backup.display(),
+                    rollback_src.display(),
+                    backup_path.display()
+                )));
+            }
+            let _ = std::fs::remove_file(&fail_backup);
+        }
+
+        let mut errs: Vec<String> = Vec::new();
         if moved_wal
             && let Err(e) = std::fs::rename(&rollback_wal, &wal_path)
         {
@@ -3587,6 +3619,8 @@ fn compact_state_vscdb_with_options_inner(
                 "restored database failed post-rollback integrity_check".to_string(),
             ));
         }
+        // Only clean up the extra original `rollback_src` AFTER restored `db_path` + sidecars passed all checks!
+        let _ = std::fs::remove_file(rollback_src);
         Ok(())
     };
 
@@ -4460,6 +4494,67 @@ mod vscdb_safety_tests {
             has_rollback,
             "original rollback DB MUST also be preserved alongside live DB"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_01_subms_write_before_restore_replace_keeps_fail_backup_rollback_and_backup() {
+        let (dir, db) = make_wal_test_db("subms-restore-race");
+        let captured_backup: RefCell<Option<PathBuf>> = RefCell::new(None);
+        let opts = VscdbCompactOptions {
+            move_rollback_to_recycle_bin: false,
+            ..VscdbCompactOptions::default()
+        };
+        let hook = |stage: &str, db_p: &Path, wal_p: &Path, rb_wal: &Path, bk: &Path| {
+            if stage == "after_write_excl_drop" {
+                std::fs::write(wal_p, b"").unwrap();
+            } else if stage == "after_replace_file" {
+                *captured_backup.borrow_mut() = Some(bk.to_path_buf());
+                // Trigger rollback cleanly via mutated `rollback_wal` while live DB still matches compact_sha256.
+                std::fs::write(rb_wal, b"unexpected-wal-bytes").unwrap();
+            } else if stage == "before_restore_replace" {
+                // Simulate a sub-millisecond concurrent commit landing RIGHT between dropping
+                // `post_swap_excl_guard` and `replace_file_same_volume_atomic`!
+                let conn = Connection::open(db_p).unwrap();
+                conn.execute(
+                    "INSERT INTO ItemTable VALUES ('k_subms', 'preserved_in_fail_backup')",
+                    [],
+                )
+                .unwrap();
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
+            }
+        };
+        let res = compact_state_vscdb_with_options_inner(&db, None, &opts, Some(&hook));
+        assert!(
+            res.is_err(),
+            "sub-ms write detected after restore ReplaceFileW MUST stop rollback and return Err"
+        );
+        let bk = captured_backup.into_inner().expect("hook ran");
+        assert!(bk.is_file(), "verified backup MUST stay intact on disk");
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let fail_bk_name = entries
+            .iter()
+            .find(|n| n.contains(".atlas-failed-"))
+            .expect("fail_backup containing sub-ms commit MUST be preserved");
+        assert!(
+            entries.iter().any(|n| n.contains(".atlas-rollback-") && !n.ends_with("-wal") && !n.ends_with("-shm")),
+            "original rollback_path MUST STILL exist on disk when restore fails: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|n| n.ends_with("-wal") && n.contains(".atlas-rollback-")),
+            "rollback_wal MUST NOT be moved back after sub-ms anomaly stops rollback: {entries:?}"
+        );
+        // Verify the sub-ms commit actually survived intact inside `fail_backup`!
+        let conn = Connection::open(dir.join(fail_bk_name)).unwrap();
+        let val: String = conn
+            .query_row("SELECT value FROM ItemTable WHERE key = 'k_subms'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "preserved_in_fail_backup");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

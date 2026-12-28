@@ -1139,8 +1139,7 @@ fn is_codex_chat_dir_exclusive(
 
 /// Validate that a Codex `rollout_path` from `state_5.sqlite` points strictly to a plain
 /// regular `.jsonl`/`.json` file inside `<codex_root>/sessions` or `<codex_root>/archived_sessions`
-/// (NEW-P0-01: prevents a crafted/stale `rollout_path` pointing at a shared chat workspace directory
-/// or arbitrary directory from ever being recursively deleted during Phase 2a!).
+/// with ZERO intermediate directory reparse/junction escapes (NEW-P0-01).
 fn validate_codex_rollout_file(codex_root: &Path, rollout_path: &Path) -> Result<()> {
     if rollout_path
         .components()
@@ -1148,19 +1147,6 @@ fn validate_codex_rollout_file(codex_root: &Path, rollout_path: &Path) -> Result
     {
         return Err(AtlasError::InvalidArgument(format!(
             "安全拦截：rollout 路径包含非法父目录跳转，已拒绝删除 ({})",
-            rollout_path.display()
-        )));
-    }
-    let sessions_dir = codex_root.join("sessions");
-    let archived_dir = codex_root.join("archived_sessions");
-    let inside_trusted = is_path_inside_or_equal(rollout_path, &sessions_dir)
-        || is_path_inside_or_equal(rollout_path, &archived_dir);
-    if !inside_trusted
-        || norm_win_path_key(rollout_path) == norm_win_path_key(&sessions_dir)
-        || norm_win_path_key(rollout_path) == norm_win_path_key(&archived_dir)
-    {
-        return Err(AtlasError::InvalidArgument(format!(
-            "安全拦截：rollout 路径不在可信 Codex sessions 目录内，已拒绝删除 ({})",
             rollout_path.display()
         )));
     }
@@ -1174,26 +1160,98 @@ fn validate_codex_rollout_file(codex_root: &Path, rollout_path: &Path) -> Result
             rollout_path.display()
         )));
     }
-    let probe = probe_location(rollout_path, false);
-    match probe.state {
-        LocationState::Missing => Ok(()),
-        LocationState::Present => {
-            if probe.is_dir || probe.is_reparse_point || probe.is_cloud_placeholder {
-                return Err(AtlasError::InvalidArgument(format!(
-                    "安全拦截：rollout 路径不是普通本地文件（dir={}, reparse={}, cloud={}），已拒绝删除 ({})",
-                    probe.is_dir,
-                    probe.is_reparse_point,
-                    probe.is_cloud_placeholder,
-                    rollout_path.display()
+
+    let sessions_dir = codex_root.join("sessions");
+    let archived_dir = codex_root.join("archived_sessions");
+    let matched_root = if is_strict_lexical_descendant(rollout_path, &sessions_dir) {
+        sessions_dir
+    } else if is_strict_lexical_descendant(rollout_path, &archived_dir) {
+        archived_dir
+    } else {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拦截：rollout 路径不在可信 Codex sessions 目录内，已拒绝删除 ({})",
+            rollout_path.display()
+        )));
+    };
+
+    // Walk EVERY intermediate component from `matched_root` down to `rollout_path` and reject
+    // ANY directory junction / symlink / cloud placeholder along the path (NEW-P0-01)!
+    let root_key = norm_win_path_key(&matched_root);
+    let mut ancestors_to_check: Vec<PathBuf> = Vec::new();
+    for anc in rollout_path.ancestors() {
+        ancestors_to_check.push(anc.to_path_buf());
+        if norm_win_path_key(anc) == root_key {
+            break;
+        }
+    }
+    for seg in ancestors_to_check.iter().rev() {
+        let p = probe_location(seg, false);
+        match p.state {
+            LocationState::Missing => {
+                // Once an ancestor (or the leaf itself) is missing after all existing prefix segments
+                // passed reparse/cloud checks, confirm the leaf is also definitively Missing.
+                return match probe_location(rollout_path, false).state {
+                    LocationState::Missing => Ok(()),
+                    other => Err(AtlasError::Platform(format!(
+                        "rollout 路径状态异常（{other:?}），保留索引 ({})",
+                        rollout_path.display()
+                    ))),
+                };
+            }
+            LocationState::Present => {
+                if p.is_reparse_point || p.is_cloud_placeholder {
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "安全拦截：rollout 路径存在重解析点或云端占位目录，已拒绝删除 ({})",
+                        seg.display()
+                    )));
+                }
+                if seg == rollout_path && p.is_dir {
+                    return Err(AtlasError::InvalidArgument(format!(
+                        "安全拦截：rollout 路径是目录而非普通文件，已拒绝删除 ({})",
+                        rollout_path.display()
+                    )));
+                }
+            }
+            other => {
+                return Err(AtlasError::Platform(format!(
+                    "rollout 路径状态不可访问（{other:?}），保留索引 ({})",
+                    seg.display()
                 )));
             }
-            Ok(())
         }
-        other => Err(AtlasError::Platform(format!(
-            "rollout 文件状态不可访问（{other:?}），保留索引 ({})",
-            rollout_path.display()
-        ))),
     }
+
+    // Also enforce strict CANONICAL containment between resolved `matched_root` and resolved target!
+    let canon_root = std::fs::canonicalize(&matched_root).map_err(|e| {
+        AtlasError::Platform(format!(
+            "无法规范化核验可信 sessions 目录 ({}): {e}",
+            matched_root.display()
+        ))
+    })?;
+    let canon_target = std::fs::canonicalize(rollout_path).map_err(|e| {
+        AtlasError::Platform(format!(
+            "无法规范化核验 rollout 目标路径 ({}): {e}",
+            rollout_path.display()
+        ))
+    })?;
+    if !is_strict_lexical_descendant(&canon_target, &canon_root) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拦截：rollout 真实物理路径越出可信 Codex sessions 目录，已拒绝删除 ({})",
+            rollout_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_strict_lexical_descendant(child: &Path, parent: &Path) -> bool {
+    let ck = norm_win_path_key(child).trim_end_matches('\\').to_string();
+    let pk = norm_win_path_key(parent).trim_end_matches('\\').to_string();
+    !ck.is_empty()
+        && !pk.is_empty()
+        && ck != pk
+        && ck
+            .strip_prefix(&pk)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 fn read_codex_db_refs_by_wp(db_p: &Path) -> Option<HashMap<String, Vec<String>>> {
@@ -1456,7 +1514,8 @@ async fn exec_delete_conversations_counted(
             struct CodexPending<'a> {
                 conv: &'a ValidatedConv,
                 had_err: bool,
-                item_ok: bool,
+                file_cleaned: bool,
+                index_cleaned: bool,
                 exclusive_dir_key: Option<(String, PathBuf)>,
             }
             let mut pending: Vec<CodexPending<'_>> = codex_convs
@@ -1481,7 +1540,8 @@ async fn exec_delete_conversations_counted(
                     CodexPending {
                         conv,
                         had_err: false,
-                        item_ok: false,
+                        file_cleaned: false,
+                        index_cleaned: false,
                         exclusive_dir_key,
                     }
                 })
@@ -1532,7 +1592,7 @@ async fn exec_delete_conversations_counted(
                                                     &rp_path,
                                                     permanent,
                                                 ) {
-                                                    Ok(()) => p.item_ok = true,
+                                                    Ok(()) => p.file_cleaned = true,
                                                     Err(e) => {
                                                         p.had_err = true;
                                                         notes.push(format!("rollout 删除失败: {e}"));
@@ -1564,8 +1624,10 @@ async fn exec_delete_conversations_counted(
 
             // Phase 2b: Delete proven-exclusive `codex_chat_dir` BEFORE deleting DB rows (NEW-P0-01 & P1-03)!
             // 1. Propagate any Phase 2a failure across ALL members of the same exclusive directory group (P1-03).
-            // 2. Re-query `state_5.sqlite` LIVE right before deleting each directory so newly created
-            //    sessions referencing the same directory are NEVER wiped due to a stale pre-scan snapshot (NEW-P0-01)!
+            // 2. Re-query `state_5.sqlite` LIVE INSIDE EACH directory branch immediately before deletion
+            //    so subsequent directories never rely on a stale DB snapshot (NEW-P0-01); if the live DB
+            //    re-check itself fails (`None`), mark ALL members of that group `had_err = true` so the
+            //    full-batch barrier blocks Phase 2c index mutations (P1-03)!
             let mut dir_groups: HashMap<String, (PathBuf, Vec<usize>)> = HashMap::new();
             for (idx, p) in pending.iter().enumerate() {
                 if let Some((ref key, ref path)) = p.exclusive_dir_key {
@@ -1576,11 +1638,6 @@ async fn exec_delete_conversations_counted(
                         .push(idx);
                 }
             }
-            let fresh_db_refs_by_wp = if !dir_groups.is_empty() {
-                read_codex_db_refs_by_wp(&db_p)
-            } else {
-                None
-            };
             for (key, (dir_path, idxs)) in dir_groups {
                 if idxs.iter().any(|&i| pending[i].had_err) {
                     // Propagate group failure to ALL members so siblings never drop index rows prematurely (P1-03)!
@@ -1589,12 +1646,22 @@ async fn exec_delete_conversations_counted(
                     }
                     continue;
                 }
-                // Live DB re-verification right before deleting the directory (NEW-P0-01)!
+                // Live DB re-verification PER DIRECTORY right before deleting the directory (NEW-P0-01 & P1-03)!
+                let Some(fresh_db_refs_by_wp) = read_codex_db_refs_by_wp(&db_p) else {
+                    for &i in &idxs {
+                        pending[i].had_err = true;
+                    }
+                    notes.push(format!(
+                        "无法复核 state_5.sqlite 会话目录引用，已中止删除并保留索引 ({})",
+                        dir_path.display()
+                    ));
+                    continue;
+                };
                 if !is_codex_chat_dir_exclusive(
                     &key,
                     &valid_selected_keys,
                     &all_snapshot_refs_by_wp,
-                    fresh_db_refs_by_wp.as_ref(),
+                    Some(&fresh_db_refs_by_wp),
                 ) {
                     notes.push(format!(
                         "检测到新增或未选中会话引用该目录，已保留目录 ({})",
@@ -1617,7 +1684,7 @@ async fn exec_delete_conversations_counted(
                         match delete_path_guarded(Some(&db_owned), &dir_path, permanent) {
                             Ok(()) => {
                                 for &i in &idxs {
-                                    pending[i].item_ok = true;
+                                    pending[i].file_cleaned = true;
                                 }
                             }
                             Err(e) => {
@@ -1632,30 +1699,47 @@ async fn exec_delete_conversations_counted(
             }
 
             // Phase 2c (P1-03): Full-batch zero-error barrier BEFORE mutating `state_5.sqlite` or
-            // `.codex-global-state.json`! If ANY file/directory operation in Phase 2a/2b failed,
-            // skip all Codex index mutations for this batch so zero orphan artifacts lose their index!
+            // `.codex-global-state.json`! If ANY file/directory/DB-recheck operation in Phase 2a/2b
+            // failed, skip all Codex index mutations for this batch AND do NOT count skipped sessions
+            // as deleted!
             let batch_file_ops_clean = pending.iter().all(|p| !p.had_err);
-            if batch_file_ops_clean && db_presence == ProbeDeleteNeed::Present {
-                match Connection::open(&db_p) {
-                    Ok(conn) => {
-                        let _ = conn.busy_timeout(Duration::from_millis(3000));
+            if batch_file_ops_clean {
+                match db_presence {
+                    ProbeDeleteNeed::Missing => {
                         for p in &mut pending {
-                            match conn.execute("DELETE FROM threads WHERE id = ?1", params![&p.conv.id]) {
-                                Ok(n) if n > 0 => p.item_ok = true,
-                                Ok(_) => {}
-                                Err(e) => {
-                                    p.had_err = true;
-                                    notes.push(format!("state_5.sqlite 删除失败: {e}"));
-                                }
+                            if p.file_cleaned {
+                                p.index_cleaned = true;
                             }
                         }
                     }
-                    Err(e) => {
-                        for p in &mut pending {
-                            p.had_err = true;
+                    ProbeDeleteNeed::Present => match Connection::open(&db_p) {
+                        Ok(conn) => {
+                            let _ = conn.busy_timeout(Duration::from_millis(3000));
+                            for p in &mut pending {
+                                match conn
+                                    .execute("DELETE FROM threads WHERE id = ?1", params![&p.conv.id])
+                                {
+                                    Ok(n) if n > 0 => p.index_cleaned = true,
+                                    Ok(_) => {
+                                        if p.file_cleaned {
+                                            p.index_cleaned = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        p.had_err = true;
+                                        notes.push(format!("state_5.sqlite 删除失败: {e}"));
+                                    }
+                                }
+                            }
                         }
-                        notes.push(format!("state_5.sqlite 打开失败: {e}"));
-                    }
+                        Err(e) => {
+                            for p in &mut pending {
+                                p.had_err = true;
+                            }
+                            notes.push(format!("state_5.sqlite 打开失败: {e}"));
+                        }
+                    },
+                    ProbeDeleteNeed::Error(_) => {}
                 }
             }
 
@@ -1673,6 +1757,11 @@ async fn exec_delete_conversations_counted(
                 match check_target_presence(&gs_p) {
                     ProbeDeleteNeed::Missing => {}
                     ProbeDeleteNeed::Error(st) => {
+                        for p in &mut pending {
+                            if !p.had_err {
+                                p.had_err = true;
+                            }
+                        }
                         notes.push(format!(
                             "无法访问 .codex-global-state.json（{st:?}），全局索引未更新"
                         ));
@@ -1723,7 +1812,7 @@ async fn exec_delete_conversations_counted(
                                             } else {
                                                 for p in &mut pending {
                                                     if !p.had_err {
-                                                        p.item_ok = true;
+                                                        p.index_cleaned = true;
                                                     }
                                                 }
                                             }
@@ -1747,8 +1836,9 @@ async fn exec_delete_conversations_counted(
                 }
             }
 
+            // Count ONLY conversations whose index cleanup ALSO completed cleanly without error (P1-03)!
             for p in &pending {
-                if p.item_ok && !p.had_err {
+                if p.index_cleaned && !p.had_err {
                     deleted_count += 1;
                 }
             }
@@ -2211,31 +2301,30 @@ fn scan_git_sensitive_files(
     Ok(exposed)
 }
 
-/// Parse `git remote get-url --push --all origin` output fail-closed (P1-05):
-/// rejects empty output AND rejects multi-pushurl configurations (since `git push origin HEAD`
-/// pushes to EVERY configured pushurl!).
+/// Parse `git remote get-url --push --all origin` output strictly fail-closed (P1-05):
+/// requires EXACTLY ONE raw non-empty push URL record (no deduplication; rejects empty output,
+/// duplicate pushurl records, and multi-pushurl configurations!).
 fn collect_single_verified_push_url(raw_stdout: &[u8]) -> Result<String> {
-    let mut urls: Vec<String> = Vec::new();
-    for line in String::from_utf8_lossy(raw_stdout).lines() {
-        let t = line.trim();
-        if !t.is_empty() && !urls.iter().any(|existing| existing == t) {
-            urls.push(t.to_string());
-        }
-    }
+    let urls: Vec<String> = String::from_utf8_lossy(raw_stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
     match urls.len() {
         0 => Err(AtlasError::Git(
             "安全拦截：远端 origin 的 push URL 为空，已中止推送。".to_string(),
         )),
         1 => Ok(urls.into_iter().next().unwrap()),
         n => Err(AtlasError::InvalidArgument(format!(
-            "安全拦截：远端 origin 配置了 {n} 个推送地址（multi-pushurl），存在静默多目标推送风险，请先清理多余 pushurl 后再推送。"
+            "安全拦截：远端 origin 配置了 {n} 条推送地址记录（multi-pushurl），仅允许单一 pushurl，请先清理多余配置后再推送。"
         ))),
     }
 }
 
 /// Fail-closed gate ensuring `delete_project_workspace` NEVER deletes a parent `project_dir`
-/// while any nested attached clone inside `project_dir` is unauthorized (`delete_attached_clones=false`),
-/// unverified due to cancellation, or failed Git cleanliness/deletion checks (P1-02).
+/// while cancelled, while any nested attached clone is unauthorized (`delete_attached_clones=false`),
+/// or while any nested attached clone failed Git cleanliness/deletion checks (P1-02).
 fn check_nested_clone_deletion_gate(
     delete_directory: bool,
     delete_attached_clones: bool,
@@ -2245,6 +2334,9 @@ fn check_nested_clone_deletion_gate(
 ) -> Result<()> {
     if !delete_directory {
         return Ok(());
+    }
+    if cancelled {
+        return Err(AtlasError::Cancelled);
     }
     if !nested_clone_blockers.is_empty() {
         return Err(AtlasError::InvalidArgument(format!(
@@ -2257,9 +2349,6 @@ fn check_nested_clone_deletion_gate(
             "安全拦截：项目目录内仍包含附属临时副本（{}），但未勾选清理附属副本，已中止删除父项目目录以防静默连带删除未核验工作树。",
             nested_clones_present.join("、")
         )));
-    }
-    if cancelled && !nested_clones_present.is_empty() {
-        return Err(AtlasError::Cancelled);
     }
     Ok(())
 }
@@ -2774,9 +2863,16 @@ pub async fn delete_project_workspace(
     // 2. Delete the local project directory (default -> Windows Recycle Bin; or permanent if configured)
     let mut deleted_dir = false;
     if options.delete_directory && !summary.project.display_path.is_empty() {
+        if cancel.is_cancelled() {
+            return Err(AtlasError::Cancelled);
+        }
         let dir_c = project_dir.clone();
         let db_clone = db_path.to_path_buf();
+        let cancel_c = cancel.clone();
         let fs_res = tokio::task::spawn_blocking(move || -> Result<bool> {
+            if cancel_c.is_cancelled() {
+                return Err(AtlasError::Cancelled);
+            }
             let probe = probe_location(&dir_c, false);
             if probe.state == LocationState::Missing {
                 return Ok(false);
@@ -3210,6 +3306,31 @@ mod tests {
             validate_codex_rollout_file(&root, &sessions.join("..").join("..").join("state_5.sqlite"))
                 .is_err()
         );
+        // 5. Intermediate NTFS directory junction escaping sessions -> REJECTED (NEW-P0-01)!
+        #[cfg(windows)]
+        {
+            let outside_file = shared_dir.join("escaped.jsonl");
+            std::fs::write(&outside_file, b"{}\n").unwrap();
+            let junc_dir = sessions.join("junc_escape");
+            let mkj = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_dir.to_string_lossy(),
+                    &shared_dir.to_string_lossy(),
+                ])
+                .output();
+            if let Ok(out) = mkj
+                && out.status.success()
+            {
+                assert!(
+                    validate_codex_rollout_file(&root, &junc_dir.join("escaped.jsonl")).is_err(),
+                    "intermediate directory junction inside sessions MUST be rejected!"
+                );
+                let _ = std::fs::remove_dir(&junc_dir);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3221,6 +3342,8 @@ mod tests {
         assert!(check_nested_clone_deletion_gate(true, false, false, &nested, &[]).is_err());
         // 2. Cancelled mid-loop with nested clone present -> BLOCK!
         assert!(check_nested_clone_deletion_gate(true, true, true, &nested, &[]).is_err());
+        // 2b. Cancelled even with EMPTY nested clone list (e.g. external-only clones) -> BLOCK!
+        assert!(check_nested_clone_deletion_gate(true, true, true, &[], &[]).is_err());
         // 3. Blocker present -> BLOCK!
         assert!(
             check_nested_clone_deletion_gate(true, true, false, &nested, &["dirty".to_string()])
@@ -3236,13 +3359,12 @@ mod tests {
             collect_single_verified_push_url(b"https://github.com/Acme/App.git\n").unwrap(),
             "https://github.com/Acme/App.git"
         );
-        // Duplicate identical line collapses cleanly
-        assert_eq!(
+        // Duplicate identical pushurl lines MUST ALSO fail closed under strict single-pushurl rule!
+        assert!(
             collect_single_verified_push_url(
                 b"https://github.com/Acme/App.git\nhttps://github.com/Acme/App.git\n"
             )
-            .unwrap(),
-            "https://github.com/Acme/App.git"
+            .is_err()
         );
         // Multiple distinct pushurls MUST fail closed!
         assert!(
