@@ -2302,22 +2302,29 @@ fn scan_git_sensitive_files(
 }
 
 /// Parse `git remote get-url --push --all origin` output strictly fail-closed (P1-05):
-/// requires EXACTLY ONE raw non-empty push URL record (no deduplication; rejects empty output,
-/// duplicate pushurl records, and multi-pushurl configurations!).
+/// counts ALL raw lines first and requires EXACTLY ONE non-empty push URL record
+/// (no filtering before counting, no deduplication; rejects empty, blank-mixed, duplicate,
+/// and multi-pushurl configurations!).
 fn collect_single_verified_push_url(raw_stdout: &[u8]) -> Result<String> {
-    let urls: Vec<String> = String::from_utf8_lossy(raw_stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    match urls.len() {
-        0 => Err(AtlasError::Git(
+    let text = String::from_utf8_lossy(raw_stdout);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    match raw_lines.as_slice() {
+        [] => Err(AtlasError::Git(
             "安全拦截：远端 origin 的 push URL 为空，已中止推送。".to_string(),
         )),
-        1 => Ok(urls.into_iter().next().unwrap()),
-        n => Err(AtlasError::InvalidArgument(format!(
-            "安全拦截：远端 origin 配置了 {n} 条推送地址记录（multi-pushurl），仅允许单一 pushurl，请先清理多余配置后再推送。"
+        [only] => {
+            let trimmed = only.trim();
+            if trimmed.is_empty() {
+                Err(AtlasError::Git(
+                    "安全拦截：远端 origin 的 push URL 为空，已中止推送。".to_string(),
+                ))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+        many => Err(AtlasError::InvalidArgument(format!(
+            "安全拦截：远端 origin 返回了 {} 条原始推送地址记录（multi-pushurl），仅允许恰好 1 条非空记录，请先清理多余配置后再推送。",
+            many.len()
         ))),
     }
 }
@@ -3359,6 +3366,14 @@ mod tests {
             collect_single_verified_push_url(b"https://github.com/Acme/App.git\n").unwrap(),
             "https://github.com/Acme/App.git"
         );
+        assert_eq!(
+            collect_single_verified_push_url(b"https://github.com/Acme/App.git\r\n").unwrap(),
+            "https://github.com/Acme/App.git"
+        );
+        // Valid URL mixed with a blank/whitespace extra record MUST fail closed!
+        assert!(collect_single_verified_push_url(b"https://github.com/Acme/App.git\n   \n").is_err());
+        assert!(collect_single_verified_push_url(b"https://github.com/Acme/App.git\n\n").is_err());
+        assert!(collect_single_verified_push_url(b"\nhttps://github.com/Acme/App.git\n").is_err());
         // Duplicate identical pushurl lines MUST ALSO fail closed under strict single-pushurl rule!
         assert!(
             collect_single_verified_push_url(
@@ -3375,5 +3390,6 @@ mod tests {
         );
         // Empty output MUST fail closed!
         assert!(collect_single_verified_push_url(b"   \n").is_err());
+        assert!(collect_single_verified_push_url(b"").is_err());
     }
 }
