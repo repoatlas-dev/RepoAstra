@@ -45,6 +45,13 @@ pub struct LlmSettings {
     /// Auto-discover local projects (IDE recent workspaces + well-known/inferred dev roots) on startup and scan.
     #[serde(default = "default_true")]
     pub auto_discover_projects: bool,
+    /// True when `settings.json` currently holds a stored API key (including unreadable DPAPI ciphertext),
+    /// allowing the UI to preserve an existing secret without overwriting it on unrelated saves (P1-11).
+    #[serde(default)]
+    pub has_stored_api_key: bool,
+    /// Optional explicit key mutation intent from UI: `"keep"` (default when empty), `"replace"`, or `"clear"` (P1-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_action: Option<String>,
 }
 
 impl Default for LlmSettings {
@@ -63,6 +70,8 @@ impl Default for LlmSettings {
             permanent_delete: false,
             minimize_to_tray: false,
             auto_discover_projects: true,
+            has_stored_api_key: false,
+            api_key_action: None,
         }
     }
 }
@@ -140,11 +149,12 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
     }
 
     if !settings.api_key.is_empty() {
+        settings.has_stored_api_key = true;
         if dpapi::is_dpapi_protected(&settings.api_key) {
             match dpapi_unprotect_api_key(&settings.api_key) {
                 Ok(plain) => settings.api_key = plain,
                 Err(e) => {
-                    // Preserve disk ciphertext intact instead of wiping it if we rewrite permanent_delete! (SEC-P1-9)
+                    // Preserve disk ciphertext intact instead of wiping it if we rewrite permanent_delete! (SEC-P1-9 / P1-11)
                     tracing::warn!(error = %e, "failed to decrypt DPAPI api_key from settings.json; preserving disk ciphertext");
                     preserve_raw_ciphertext = Some(settings.api_key.clone());
                     settings.api_key.clear();
@@ -155,12 +165,17 @@ pub fn load_settings(db_path: &Path) -> LlmSettings {
             // so zero plaintext API key remains in `settings.json`!
             needs_rewrite = true;
         }
+    } else {
+        settings.has_stored_api_key = false;
     }
+    settings.api_key_action = None;
 
     if needs_rewrite {
         if let Some(raw_ct) = preserve_raw_ciphertext {
             let mut to_disk = settings.clone();
             to_disk.api_key = raw_ct;
+            to_disk.has_stored_api_key = false;
+            to_disk.api_key_action = None;
             if let Err(e) = write_settings_disk_atomic(db_path, &to_disk) {
                 tracing::warn!(error = %e, "failed to rewrite settings.json during migration");
             }
@@ -245,9 +260,30 @@ fn write_settings_disk_atomic(db_path: &Path, disk_settings: &LlmSettings) -> Re
 
 pub fn save_settings(db_path: &Path, settings: &LlmSettings) -> Result<(), String> {
     let mut disk_settings = settings.clone();
+    let explicit_action = disk_settings
+        .api_key_action
+        .take()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
     // Hard safety invariant: NEVER persist sticky `permanent_delete = true` to `settings.json`!
     disk_settings.permanent_delete = false;
-    if !disk_settings.api_key.is_empty() {
+    disk_settings.has_stored_api_key = false;
+
+    if explicit_action == "clear" {
+        disk_settings.api_key.clear();
+    } else if disk_settings.api_key.is_empty() {
+        // P1-11: Preserve an existing DPAPI ciphertext on disk unless caller explicitly asked to `"clear"`!
+        // This ensures a normal Settings save never wipes an undecryptable (or unchanged) DPAPI secret.
+        let p = settings_path_for_db(db_path);
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(existing) = serde_json::from_str::<LlmSettings>(&raw)
+            && !existing.api_key.is_empty()
+            && dpapi::is_dpapi_protected(&existing.api_key)
+        {
+            disk_settings.api_key = existing.api_key;
+        }
+    } else {
         // Only treat `dpapi:v1:` as already encrypted if it actually decrypts cleanly under DPAPI;
         // otherwise encrypt the plaintext value so a literal key starting with `dpapi:v1:` is never stored raw!
         let already_valid_dpapi = dpapi::is_dpapi_protected(&disk_settings.api_key)
@@ -1083,11 +1119,17 @@ async fn stream_codex_cli(
         .map_err(|e| format!("启动 codex CLI 失败: {e}"))?;
 
     #[cfg(windows)]
-    if let Some(raw_h) = child.raw_handle() {
-        if let Err(e) = job_guard.assign_process(raw_h) {
-            // Fail closed if process tree cannot be bound to JobObject (SEC-P1-13)
+    match child.raw_handle() {
+        Some(raw_h) => {
+            if let Err(e) = job_guard.assign_process(raw_h) {
+                // Fail closed if process tree cannot be bound to JobObject (SEC-P1-13)
+                let _ = child.kill().await;
+                return Err(format!("无法将 codex 子进程绑定至 Win32 JobObject，已安全中止: {e}"));
+            }
+        }
+        None => {
             let _ = child.kill().await;
-            return Err(format!("无法将 codex 子进程绑定至 Win32 JobObject，已安全中止: {e}"));
+            return Err("无法获取 codex 子进程句柄以绑定 Win32 JobObject，已安全中止".to_string());
         }
     }
 

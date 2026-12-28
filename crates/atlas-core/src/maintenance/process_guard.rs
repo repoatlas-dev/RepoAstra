@@ -151,8 +151,7 @@ pub(crate) fn query_is_process_critical(handle: HANDLE) -> Result<bool, ()> {
 /// Read the full Win32 executable path from an already-open process handle, dynamically growing up
 /// to 32,768 UTF-16 code units if `ERROR_INSUFFICIENT_BUFFER` is returned (ZMB-P1-3).
 pub(crate) fn query_exe_path_from_handle(handle: HANDLE) -> String {
-    let mut cap = 1024usize;
-    for _ in 0..4 {
+    for &cap in &[1024usize, 4096, 16_384, 32_768] {
         let mut buf = vec![0u16; cap];
         let mut len = buf.len() as u32;
         if unsafe {
@@ -167,11 +166,9 @@ pub(crate) fn query_exe_path_from_handle(handle: HANDLE) -> String {
         {
             return String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
         }
-        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
-            cap = (cap * 2).min(32_768);
-            continue;
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            break;
         }
-        break;
     }
     String::new()
 }
@@ -1453,6 +1450,16 @@ fn exe_basename_lower(path: &str, fallback: &str) -> String {
 
 /// Pure Win32 triple-verification safe tree terminator (fail-closed on snapshot/identity/critical checks).
 pub fn kill_zombie_tree_safe(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutcome> {
+    kill_zombie_tree_safe_with_live_sets(targets, None, None)
+}
+
+/// Variant enforcing live desktop window & ESTABLISHED-TCP veto across the ENTIRE handle-verified
+/// live process tree (root + all verified descendants + child conhosts) right before termination (P0-03).
+pub fn kill_zombie_tree_safe_with_live_sets(
+    targets: &[ZombieKillTarget],
+    visible_windows: Option<&HashSet<u32>>,
+    established_tcp_pids: Option<&HashSet<u32>>,
+) -> Vec<ZombieKillOutcome> {
     if targets.is_empty() {
         return Vec::new();
     }
@@ -1497,6 +1504,8 @@ pub fn kill_zombie_tree_safe(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutc
             &live_tree,
             &self_ancestors,
             self_pid,
+            visible_windows,
+            established_tcp_pids,
             &mut scratch,
         ));
     }
@@ -1508,6 +1517,8 @@ fn kill_one_target_safe(
     live_tree: &HashMap<u32, LiveSnapNode>,
     self_ancestors: &HashSet<u32>,
     self_pid: u32,
+    visible_windows: Option<&HashSet<u32>>,
+    established_tcp_pids: Option<&HashSet<u32>>,
     scratch: &mut Vec<u8>,
 ) -> ZombieKillOutcome {
     let snap_name = live_tree
@@ -1738,15 +1749,30 @@ fn kill_one_target_safe(
     let (root_rss, _) = query_memory_from_handle(root_handle.0);
 
     // Gate 4: Lock & verify all descendants ON THEIR OPEN HANDLES via `ProcessBasicInformation`
-    // (eliminates child PID reuse ZMB-P0-1 & unreviewed descendant expansion ZMB-P0-2!).
+    // (eliminates child PID reuse ZMB-P0-1, unreviewed descendant expansion ZMB-P0-2, and
+    // missing descendant allowlist / live child activity bypass P0-03!).
     let mut verified_descendants: Vec<(u32, OwnedHandle, u64)> = Vec::new();
     let mut skipped_pids: Vec<u32> = Vec::new();
+    let mut live_tree_activity_pids: Vec<u32> = vec![target.pid];
 
     if target.kill_tree {
-        let allowed_desc_set: Option<HashSet<u32>> = target
-            .expected_descendant_pids
-            .as_ref()
-            .map(|v| v.iter().copied().collect());
+        // P0-03: Tree termination MUST include the reviewed descendant allowlist captured at scan time
+        // (empty `Some(vec![])` when there are 0 descendants). Omitting it fails closed!
+        let Some(ref expected_desc) = target.expected_descendant_pids else {
+            return refuse(
+                "refused_missing_descendant_allowlist",
+                format!(
+                    "Refused (fail-closed): tree termination for PID {} requires reviewed expected_descendant_pids from scan.",
+                    target.pid
+                ),
+                format!(
+                    "安全拒绝（fail-closed）：终止 PID {} 的整棵进程树必须携带扫描时审阅的子进程列表（expected_descendant_pids）。",
+                    target.pid
+                ),
+                display_exe_name,
+            );
+        };
+        let allowed_desc_set: HashSet<u32> = expected_desc.iter().copied().collect();
         let mut verified_parents: HashMap<u32, u64> = HashMap::new();
         verified_parents.insert(target.pid, actual_creation_ft);
 
@@ -1774,29 +1800,71 @@ fn kill_one_target_safe(
                 );
             }
 
+            // If we cannot open a live child in the tree (e.g., elevated/protected child), fail closed!
             let Ok(dh) = (unsafe { OpenProcess(access, false, dpid) }) else {
-                skipped_pids.push(dpid);
-                continue;
+                return refuse(
+                    "refused_unverifiable_descendant",
+                    format!(
+                        "Refused (fail-closed): unable to open & verify descendant PID {} of PID {}.",
+                        dpid, target.pid
+                    ),
+                    format!(
+                        "安全拒绝（fail-closed）：无法打开并核验 PID {} 的子进程 PID {}，已中止整树终止。",
+                        target.pid, dpid
+                    ),
+                    display_exe_name,
+                );
             };
             if dh.is_invalid() || dh == HANDLE::default() {
-                skipped_pids.push(dpid);
-                continue;
+                return refuse(
+                    "refused_unverifiable_descendant",
+                    format!(
+                        "Refused (fail-closed): invalid handle while verifying descendant PID {} of PID {}.",
+                        dpid, target.pid
+                    ),
+                    format!(
+                        "安全拒绝（fail-closed）：核验 PID {} 的子进程 PID {} 返回无效句柄，已中止整树终止。",
+                        target.pid, dpid
+                    ),
+                    display_exe_name,
+                );
             }
             let dh = OwnedHandle(dh);
 
             // Handle-bound PPID + PID verification via NtQueryInformationProcess(ProcessBasicInformation) (ZMB-P0-1)!
             let Some((live_dpid, live_dppid)) = query_basic_ids_from_handle(dh.0) else {
-                skipped_pids.push(dpid);
-                continue;
+                return refuse(
+                    "refused_unverifiable_descendant",
+                    format!(
+                        "Refused (fail-closed): unable to query ProcessBasicInformation for descendant PID {}.",
+                        dpid
+                    ),
+                    format!(
+                        "安全拒绝（fail-closed）：无法读取子进程 PID {} 的句柄父子身份，已中止整树终止。",
+                        dpid
+                    ),
+                    display_exe_name,
+                );
             };
             if live_dpid != dpid || live_dppid != expected_ppid {
+                // Child PID was already recycled to an unrelated parent — skip peacefully without touching it.
                 skipped_pids.push(dpid);
                 continue;
             }
 
             let Some((actual_dct, _, _)) = query_process_times_from_handle(dh.0) else {
-                skipped_pids.push(dpid);
-                continue;
+                return refuse(
+                    "refused_unverifiable_descendant",
+                    format!(
+                        "Refused (fail-closed): unable to query creation time for descendant PID {}.",
+                        dpid
+                    ),
+                    format!(
+                        "安全拒绝（fail-closed）：无法核验子进程 PID {} 的创建时间，已中止整树终止。",
+                        dpid
+                    ),
+                    display_exe_name,
+                );
             };
             if actual_dct < verified_parent_ct || actual_dct < actual_creation_ft {
                 skipped_pids.push(dpid);
@@ -1805,35 +1873,43 @@ fn kill_one_target_safe(
 
             let d_path = query_exe_path_from_handle(dh.0);
             if d_path.trim().is_empty() {
-                skipped_pids.push(dpid);
-                continue;
+                return refuse(
+                    "refused_unverifiable_descendant",
+                    format!(
+                        "Refused (fail-closed): unable to verify executable image path for descendant PID {}.",
+                        dpid
+                    ),
+                    format!(
+                        "安全拒绝（fail-closed）：无法核验子进程 PID {} 的映像路径，已中止整树终止。",
+                        dpid
+                    ),
+                    display_exe_name,
+                );
             }
             let d_path_lower = d_path.to_ascii_lowercase();
             let d_name_lower = exe_basename_lower(&d_path, "");
 
-            // `conhost.exe` / `openconsole.exe` auto-exit when their console process dies; skip peacefully.
+            // Always include verified `conhost.exe` / `openconsole.exe` in live visible-window check (P0-03)!
+            live_tree_activity_pids.push(dpid);
             if matches!(d_name_lower.as_str(), "conhost.exe" | "openconsole.exe") {
                 skipped_pids.push(dpid);
                 continue;
             }
 
-            // Unreviewed descendant guard (ZMB-P0-2): if caller supplied scanned descendant allowlist,
-            // refuse to kill newly spawned children that the user never reviewed!
-            if let Some(ref allowed) = allowed_desc_set {
-                if !allowed.contains(&dpid) {
-                    return refuse(
-                        "refused_unreviewed_descendant",
-                        format!(
-                            "Refused: process tree for PID {} spawned unreviewed child {} (PID {}) after scan; rescan to review.",
-                            target.pid, d_name_lower, dpid
-                        ),
-                        format!(
-                            "安全拒绝：PID {} 的进程树在扫描后新派生了未经审查的子进程 {}（PID {}），请重新扫描确认。",
-                            target.pid, d_name_lower, dpid
-                        ),
-                        display_exe_name,
-                    );
-                }
+            // Unreviewed descendant guard (ZMB-P0-2 / P0-03): refuse any newly spawned child!
+            if !allowed_desc_set.contains(&dpid) {
+                return refuse(
+                    "refused_unreviewed_descendant",
+                    format!(
+                        "Refused: process tree for PID {} spawned unreviewed child {} (PID {}) after scan; rescan to review.",
+                        target.pid, d_name_lower, dpid
+                    ),
+                    format!(
+                        "安全拒绝：PID {} 的进程树在扫描后新派生了未经审查的子进程 {}（PID {}），请重新扫描确认。",
+                        target.pid, d_name_lower, dpid
+                    ),
+                    display_exe_name,
+                );
             }
 
             // Fail-closed Windows critical process check on every descendant (ZMB-P1-17)
@@ -1884,6 +1960,27 @@ fn kill_one_target_safe(
             verified_parents.insert(dpid, actual_dct);
             verified_descendants.push((dpid, dh, d_rss));
         }
+    }
+
+    // Gate 4b (P0-03): Re-check live visible desktop windows & ESTABLISHED TCP connections
+    // across the ENTIRE handle-verified live tree (root + all descendants + child conhosts) BEFORE killing!
+    let live_window_hit = visible_windows
+        .is_some_and(|w| live_tree_activity_pids.iter().any(|pid| w.contains(pid)));
+    let live_tcp_hit = established_tcp_pids
+        .is_some_and(|t| live_tree_activity_pids.iter().any(|pid| t.contains(pid)));
+    if live_window_hit || live_tcp_hit {
+        return refuse(
+            "refused_active_now",
+            format!(
+                "Refused (live tree activity re-check): verified process tree for {} (PID {}) holds a visible window or active ESTABLISHED TCP connection.",
+                display_exe_name, target.pid
+            ),
+            format!(
+                "安全拒绝（实时整树活性复核）：{}（PID {}）的已核验进程树当前存在可见窗口或活跃 ESTABLISHED TCP 连接。",
+                display_exe_name, target.pid
+            ),
+            display_exe_name,
+        );
     }
 
     // Gate 5: Pure Win32 top-down termination with strict `WaitForSingleObject == WAIT_OBJECT_0` check (ZMB-P1-9)

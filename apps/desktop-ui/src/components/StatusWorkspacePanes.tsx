@@ -1,4 +1,4 @@
-import { forwardRef, useMemo, useState } from "react";
+import { forwardRef, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowDown,
@@ -39,7 +39,7 @@ interface StatusCenterPaneProps {
   onAskAiZombie: (item: ZombieProcessItem) => void;
   onOpenReceipt: () => void;
   onJumpAnalyzeDrive: (driveRoot: string) => void;
-  onKillPid: (pid: number, label: string) => void;
+  onKillPid: (pid: number, creationFt: string, label: string) => void;
   onAskAiProcess: (proc: ProcessMetric) => void;
 }
 
@@ -60,7 +60,18 @@ export function StatusCenterPane({
   onAskAiProcess,
 }: StatusCenterPaneProps) {
   const { t } = useI18n();
-  const [confirmPid, setConfirmPid] = useState<number | null>(null);
+  // Identity-bound confirmation key (`${pid}:${creation_ft}`) to defeat PID reuse (P1-01)!
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmKey || !snapshot) return;
+    const stillMatches = snapshot.top_processes.some(
+      (p) => `${p.pid}:${p.creation_ft}` === confirmKey,
+    );
+    if (!stillMatches) {
+      setConfirmKey(null);
+    }
+  }, [snapshot, confirmKey]);
 
   const sparkPath = useMemo(() => {
     const pts =
@@ -323,78 +334,87 @@ export function StatusCenterPane({
                   {t("runtime.topProcs")}
                 </div>
                 <div>
-                  {snapshot.top_processes.map((proc) => (
-                    <div
-                      key={proc.pid}
-                      className="group flex items-center justify-between gap-2 px-2 py-1.5 text-[12px] transition-colors hover:bg-[var(--hover)]"
-                      style={{ borderBottom: "1px solid var(--hairline)" }}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <span className="truncate-cell font-medium">
-                          {proc.name}
-                        </span>
-                        <span
-                          className="font-mono-code shrink-0 text-[11px] tabular-nums"
-                          style={{ color: "var(--muted)" }}
-                        >
-                          PID {proc.pid}
-                        </span>
-                      </div>
+                  {snapshot.top_processes.map((proc) => {
+                    const procKey = `${proc.pid}:${proc.creation_ft}`;
+                    const canVerifyKill =
+                      !proc.protected && Boolean(proc.creation_ft);
+                    return (
+                      <div
+                        key={procKey}
+                        className="group flex items-center justify-between gap-2 px-2 py-1.5 text-[12px] transition-colors hover:bg-[var(--hover)]"
+                        style={{ borderBottom: "1px solid var(--hairline)" }}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span className="truncate-cell font-medium">
+                            {proc.name}
+                          </span>
+                          <span
+                            className="font-mono-code shrink-0 text-[11px] tabular-nums"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            PID {proc.pid}
+                          </span>
+                        </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="w-20 text-right font-medium tabular-nums">
-                          {formatBytes(proc.rss_bytes)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => onAskAiProcess(proc)}
-                          title={t("common.askAi")}
-                          aria-label={`${t("common.askAi")} ${proc.name}`}
-                          className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--selected)]"
-                          style={{ color: "var(--accent-text)" }}
-                        >
-                          <MessageCircleQuestion
-                            className="h-3.5 w-3.5"
-                            aria-hidden="true"
-                          />
-                        </button>
-                        {!proc.protected ? (
-                          confirmPid === proc.pid ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmPid(null);
-                                onKillPid(proc.pid, proc.name);
-                              }}
-                              className="px-1.5 py-0.5 text-[11px] font-medium"
-                              style={{
-                                backgroundColor: "var(--danger-solid)",
-                                color: "#fff",
-                              }}
-                            >
-                              {t("runtime.confirmKill")}
-                            </button>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="w-20 text-right font-medium tabular-nums">
+                            {formatBytes(proc.rss_bytes)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onAskAiProcess(proc)}
+                            title={t("common.askAi")}
+                            aria-label={`${t("common.askAi")} ${proc.name}`}
+                            className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--selected)]"
+                            style={{ color: "var(--accent-text)" }}
+                          >
+                            <MessageCircleQuestion
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                          </button>
+                          {canVerifyKill ? (
+                            confirmKey === procKey ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmKey(null);
+                                  onKillPid(
+                                    proc.pid,
+                                    proc.creation_ft,
+                                    proc.name,
+                                  );
+                                }}
+                                className="px-1.5 py-0.5 text-[11px] font-medium"
+                                style={{
+                                  backgroundColor: "var(--danger-solid)",
+                                  color: "#fff",
+                                }}
+                              >
+                                {t("runtime.confirmKill")}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmKey(procKey)}
+                                title={t("runtime.killTitle")}
+                                aria-label={`${t("runtime.killTitle")} ${proc.name}`}
+                                className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--danger-bg)]"
+                                style={{ color: "var(--danger-text)" }}
+                              >
+                                <Square
+                                  className="h-3 w-3 fill-current"
+                                  aria-hidden="true"
+                                />
+                              </button>
+                            )
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmPid(proc.pid)}
-                              title={t("runtime.killTitle")}
-                              aria-label={`${t("runtime.killTitle")} ${proc.name}`}
-                              className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--danger-bg)]"
-                              style={{ color: "var(--danger-text)" }}
-                            >
-                              <Square
-                                className="h-3 w-3 fill-current"
-                                aria-hidden="true"
-                              />
-                            </button>
-                          )
-                        ) : (
-                          <span className="w-6" />
-                        )}
+                            <span className="w-6" />
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </>
@@ -408,7 +428,7 @@ export function StatusCenterPane({
 interface StatusRightPaneProps {
   width: number;
   ports: ListeningPortInfo[];
-  onKillPid: (pid: number, label: string) => void;
+  onKillPid: (pid: number, creationFt: string, label: string) => void;
   onAskAiPort: (port: ListeningPortInfo) => void;
   advisorOpen: boolean;
   onToggleAdvisor: () => void;
@@ -439,7 +459,18 @@ export const StatusRightPane = forwardRef<HTMLElement, StatusRightPaneProps>(
     const { t } = useI18n();
     const [devOnly, setDevOnly] = useState(true);
     const [query, setQuery] = useState("");
+    // Identity-bound confirmation key (`${port}:${pid}:${creation_ft}`) (P1-01)!
     const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+    useEffect(() => {
+      if (!confirmKey) return;
+      const stillMatches = ports.some(
+        (p) => `${p.port}:${p.pid}:${p.creation_ft}` === confirmKey,
+      );
+      if (!stillMatches) {
+        setConfirmKey(null);
+      }
+    }, [ports, confirmKey]);
 
     const visiblePorts = useMemo(() => {
       const q = query.trim().toLowerCase();
@@ -517,7 +548,8 @@ export const StatusRightPane = forwardRef<HTMLElement, StatusRightPaneProps>(
             </div>
           ) : (
             visiblePorts.map((p) => {
-              const key = `${p.port}:${p.pid}`;
+              const key = `${p.port}:${p.pid}:${p.creation_ft}`;
+              const canVerifyKill = !p.protected && Boolean(p.creation_ft);
               return (
                 <div
                   key={key}
@@ -554,7 +586,7 @@ export const StatusRightPane = forwardRef<HTMLElement, StatusRightPaneProps>(
                       onClick={() => onAskAiPort(p)}
                       title={t("common.askAi")}
                       aria-label={`${t("common.askAi")} :${p.port}`}
-                      className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--hover)]"
+                      className="flex h-6 w-6 items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--hover)]"
                       style={{ color: "var(--accent-text)" }}
                     >
                       <MessageCircleQuestion
@@ -562,13 +594,17 @@ export const StatusRightPane = forwardRef<HTMLElement, StatusRightPaneProps>(
                         aria-hidden="true"
                       />
                     </button>
-                    {!p.protected ? (
+                    {canVerifyKill ? (
                       confirmKey === key ? (
                         <button
                           type="button"
                           onClick={() => {
                             setConfirmKey(null);
-                            onKillPid(p.pid, `${p.process_name} (:${p.port})`);
+                            onKillPid(
+                              p.pid,
+                              p.creation_ft,
+                              `${p.process_name} (:${p.port})`,
+                            );
                           }}
                           className="px-2 py-0.5 text-[11px] font-medium"
                           style={{

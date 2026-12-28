@@ -1467,6 +1467,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
       top_processes: [
         {
           pid: 9208,
+          creation_ft: "134162893123450000",
           name: "rust-analyzer.exe",
           rss_bytes: 2_840 * 1024 * 1024,
           exe_path: "C:\\Users\\Dev\\.cargo\\bin\\rust-analyzer.exe",
@@ -1474,6 +1475,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
         },
         {
           pid: 14120,
+          creation_ft: "134162893123450001",
           name: "Code.exe",
           rss_bytes: 1_420 * 1024 * 1024,
           exe_path:
@@ -1482,6 +1484,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
         },
         {
           pid: 18440,
+          creation_ft: "134162893123450002",
           name: "node.exe",
           rss_bytes: 680 * 1024 * 1024,
           exe_path: "C:\\Program Files\\nodejs\\node.exe",
@@ -1489,6 +1492,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
         },
         {
           pid: 22104,
+          creation_ft: "134162893123450003",
           name: "postgres.exe",
           rss_bytes: 410 * 1024 * 1024,
           exe_path: "C:\\Program Files\\PostgreSQL\\17\\bin\\postgres.exe",
@@ -1496,6 +1500,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
         },
         {
           pid: 8820,
+          creation_ft: "134162893123450004",
           name: "python.exe",
           rss_bytes: 320 * 1024 * 1024,
           exe_path:
@@ -1508,6 +1513,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
           port: 3000,
           local_addr: "127.0.0.1",
           pid: 18440,
+          creation_ft: "134162893123450002",
           process_name: "node.exe",
           exe_path: "C:\\Program Files\\nodejs\\node.exe",
           is_dev_port: true,
@@ -1517,6 +1523,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
           port: 5173,
           local_addr: "127.0.0.1",
           pid: 18442,
+          creation_ft: "134162893123450005",
           process_name: "vite.exe",
           exe_path: "C:\\Program Files\\nodejs\\node.exe",
           is_dev_port: true,
@@ -1526,6 +1533,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
           port: 5432,
           local_addr: "127.0.0.1",
           pid: 22104,
+          creation_ft: "134162893123450003",
           process_name: "postgres.exe",
           exe_path: "C:\\Program Files\\PostgreSQL\\17\\bin\\postgres.exe",
           is_dev_port: true,
@@ -1535,6 +1543,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
           port: 8080,
           local_addr: "127.0.0.1",
           pid: 8820,
+          creation_ft: "134162893123450004",
           process_name: "python.exe",
           exe_path:
             "C:\\Users\\Dev\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
@@ -1545,6 +1554,7 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
           port: 5040,
           local_addr: "0.0.0.0",
           pid: 5340,
+          creation_ft: "134162893123450006",
           process_name: "svchost.exe",
           exe_path: "C:\\Windows\\System32\\svchost.exe",
           is_dev_port: true,
@@ -1556,13 +1566,26 @@ export async function sampleSystemStatus(): Promise<SystemStatusSnapshot> {
   return invoke<SystemStatusSnapshot>("sample_system_status");
 }
 
-export async function killProcessSafe(pid: number): Promise<string> {
+export async function killProcessSafe(
+  pid: number,
+  expectedCreationFt: string,
+): Promise<string> {
+  if (!expectedCreationFt || !/^[1-9]\d*$/.test(expectedCreationFt.trim())) {
+    throw new Error(
+      isZhPreview()
+        ? "安全拒绝：缺少有效的进程创建时间（creation_ft），请刷新后重试。"
+        : "Refused: missing valid process creation_ft; refresh and try again.",
+    );
+  }
   if (!isTauriRuntime()) {
     return isZhPreview()
       ? `预览模式：模拟结束 PID ${pid}`
       : `Preview: simulated termination of PID ${pid}`;
   }
-  return invoke<string>("kill_process_safe", { pid });
+  return invoke<string>("kill_process_safe", {
+    pid,
+    expectedCreationFt: expectedCreationFt.trim(),
+  });
 }
 
 export async function listInstalledApps(): Promise<InstalledAppInfo[]> {

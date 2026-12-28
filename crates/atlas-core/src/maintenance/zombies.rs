@@ -16,7 +16,7 @@ use crate::maintenance::process_guard::{
     ImmunityReason, OwnedHandle, collect_self_ancestor_pids, filetime_to_u64,
     is_active_host_or_shell_ancestor, is_hardcoded_immune_process_with_self,
     is_headless_automation_browser, is_ide_host_process, is_unconditionally_immune_by_name,
-    kill_zombie_tree_safe, query_cmdline_from_handle, query_exe_path_from_handle,
+    kill_zombie_tree_safe_with_live_sets, query_cmdline_from_handle, query_exe_path_from_handle,
     query_memory_from_handle, query_process_times_from_handle, redact_cmdline_args,
 };
 pub use crate::maintenance::process_guard::{
@@ -317,11 +317,16 @@ pub fn kill_zombie_processes(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutc
     }
     let (visible_windows, win_ok) = enumerate_visible_window_pids_checked();
     let (tcp_map, tcp_ok) = enumerate_tcp_stats_v4_v6_checked();
+    let established_tcp_pids: HashSet<u32> = tcp_map
+        .iter()
+        .filter(|(_, s)| s.established_count > 0)
+        .map(|(&pid, _)| pid)
+        .collect();
 
-    let mut outcomes = Vec::with_capacity(targets.len());
-    for target in targets {
-        if !win_ok || !tcp_ok {
-            outcomes.push(ZombieKillOutcome {
+    if !win_ok || !tcp_ok {
+        return targets
+            .iter()
+            .map(|target| ZombieKillOutcome {
                 pid: target.pid,
                 expected_creation_ft: target.expected_creation_ft,
                 exe_name: target.expected_exe_name.clone().unwrap_or_default(),
@@ -332,41 +337,15 @@ pub fn kill_zombie_processes(targets: &[ZombieKillTarget]) -> Vec<ZombieKillOutc
                 reason_code: "refused_telemetry_unavailable".to_string(),
                 reason_en: "Refused (fail-closed): unable to verify live desktop windows or TCP connections before termination.".to_string(),
                 reason_zh: "安全拒绝（fail-closed）：终止前无法核验实时桌面窗口或 TCP 连接状态。".to_string(),
-            });
-            continue;
-        }
-        let mut active_window_hit = visible_windows.contains(&target.pid);
-        let mut active_tcp_hit = tcp_map
-            .get(&target.pid)
-            .is_some_and(|s| s.established_count > 0);
-        if let Some(ref desc) = target.expected_descendant_pids {
-            for &dpid in desc {
-                if visible_windows.contains(&dpid) {
-                    active_window_hit = true;
-                }
-                if tcp_map.get(&dpid).is_some_and(|s| s.established_count > 0) {
-                    active_tcp_hit = true;
-                }
-            }
-        }
-        if active_window_hit || active_tcp_hit {
-            outcomes.push(ZombieKillOutcome {
-                pid: target.pid,
-                expected_creation_ft: target.expected_creation_ft,
-                exe_name: target.expected_exe_name.clone().unwrap_or_default(),
-                killed: false,
-                terminated_pids: Vec::new(),
-                skipped_pids: vec![target.pid],
-                reclaimed_rss_bytes: 0,
-                reason_code: "refused_active_now".to_string(),
-                reason_en: "Refused (live activity re-check): target process tree now holds a visible window or active ESTABLISHED TCP connection.".to_string(),
-                reason_zh: "安全拒绝（实时活性复核）：目标进程树当前已拥有可见窗口或活跃 ESTABLISHED TCP 连接。".to_string(),
-            });
-            continue;
-        }
-        outcomes.extend(kill_zombie_tree_safe(std::slice::from_ref(target)));
+            })
+            .collect();
     }
-    outcomes
+
+    kill_zombie_tree_safe_with_live_sets(
+        targets,
+        Some(&visible_windows),
+        Some(&established_tcp_pids),
+    )
 }
 
 fn current_system_filetime() -> u64 {
@@ -1961,7 +1940,18 @@ pub fn classify_process_snapshot(
         let mut tree_delta_cpu_pct = root_raw.delta_cpu_pct;
         let mut desc_pids = Vec::new();
         let mut desc_names = Vec::new();
+        let is_serve_daemon_cmdline = |cmdline: &str| -> bool {
+            cmdline.split_whitespace().any(|t| {
+                let low = t
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .to_ascii_lowercase();
+                matches!(low.as_str(), "serve" | "server" | "--serve" | "daemon")
+            })
+        };
         let mut effective_cmdline_redacted = root_a.cmdline_redacted.clone();
+        // Aggregate serve/daemon flags across the ENTIRE process tree so a wrapper cmdline
+        // can NEVER mask a long-running `serve`/`daemon` child process (P1-08)!
+        let mut is_serve_daemon_mode = is_serve_daemon_cmdline(&root_a.cmdline_redacted);
         let mut telemetry_complete = root_raw.io_counters_available && root_raw.dual_sampled;
         let mut min_tree_uptime_seconds = root_a.uptime_seconds;
 
@@ -1976,6 +1966,10 @@ pub fn classify_process_snapshot(
             }
             if is_conhost {
                 continue;
+            }
+
+            if is_serve_daemon_cmdline(&da.cmdline_redacted) {
+                is_serve_daemon_mode = true;
             }
 
             desc_pids.push(dpid);
@@ -2038,13 +2032,6 @@ pub fn classify_process_snapshot(
         listening_ports.sort_unstable();
         listening_ports.dedup();
         let has_established_tcp = established_tcp_count > 0;
-
-        let is_serve_daemon_mode = effective_cmdline_redacted
-            .split_whitespace()
-            .any(|t| {
-                let low = t.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
-                matches!(low.as_str(), "serve" | "server" | "--serve" | "daemon")
-            });
 
         let (tier, reason_code, reason_en, reason_zh, evidence_tags) = evaluate_tier_and_reasons(
             root_a,

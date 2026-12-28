@@ -798,12 +798,55 @@ fn live_win32_tree_kill_terminates_verified_parent_and_child_and_protects_caller
         ((c.dwHighDateTime as u64) << 32) | (c.dwLowDateTime as u64)
     };
 
-    let res = kill_zombie_processes(&[ZombieKillTarget {
+    // 2a. Missing expected_descendant_pids on `kill_tree: true` MUST fail closed (P0-03)!
+    let missing_desc_res = kill_zombie_processes(&[ZombieKillTarget {
         pid: parent_pid,
         expected_creation_ft: parent_ct,
         expected_exe_name: Some("cmd.exe".to_string()),
         kill_tree: true,
         expected_descendant_pids: None,
+    }]);
+    assert!(
+        !missing_desc_res[0].killed,
+        "kill_tree=true without expected_descendant_pids MUST fail closed"
+    );
+    assert_eq!(
+        missing_desc_res[0].reason_code,
+        "refused_missing_descendant_allowlist"
+    );
+
+    // 2b. Collect actual live child PID of `cmd.exe` (ping.exe) to pass as reviewed allowlist!
+    let mut reviewed_children = Vec::new();
+    if let Ok(snap) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                if entry.th32ParentProcessID == parent_pid {
+                    reviewed_children.push(entry.th32ProcessID);
+                }
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+    }
+    assert!(
+        !reviewed_children.is_empty(),
+        "expected cmd.exe to have live ping.exe child"
+    );
+
+    let res = kill_zombie_processes(&[ZombieKillTarget {
+        pid: parent_pid,
+        expected_creation_ft: parent_ct,
+        expected_exe_name: Some("cmd.exe".to_string()),
+        kill_tree: true,
+        expected_descendant_pids: Some(reviewed_children),
     }]);
     assert!(res[0].killed, "outcome={:?}", res[0]);
     assert!(
@@ -971,13 +1014,13 @@ fn live_kill_guard_refuses_system_self_missing_ct_and_enforces_toctou_on_real_ch
         "child must stay alive when expected_exe_name mismatches"
     );
 
-    // 2c. Exact verified (pid, creation_ft, exe_name) MUST safely terminate child via pure Win32!
+    // 2c. Exact verified (pid, creation_ft, exe_name, reviewed empty descendant list) MUST safely terminate child!
     let ok_res = kill_zombie_processes(&[ZombieKillTarget {
         pid: child_pid,
         expected_creation_ft: actual_ct,
         expected_exe_name: Some("PING.EXE".to_string()),
         kill_tree: true,
-        expected_descendant_pids: None,
+        expected_descendant_pids: Some(Vec::new()),
     }]);
     assert!(ok_res[0].killed, "outcome={:?}", ok_res[0]);
     assert_eq!(ok_res[0].reason_code, "terminated_verified_tree");

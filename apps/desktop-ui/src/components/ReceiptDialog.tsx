@@ -352,18 +352,25 @@ export function ReceiptDialog({
   }, [open, input, cardLocale]);
 
   useEffect(() => {
-    if (!open || !receipt || !receipt.redaction_verified || !canvasRef.current) {
+    const canvas = canvasRef.current;
+    if (!open || loading || loadError || !receipt || !receipt.redaction_verified || !canvas) {
+      if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
       setCanvasReady(false);
       return;
     }
     const ok = drawReceiptCanvas(
-      canvasRef.current,
+      canvas,
       receipt,
       cardLocale,
       cardTheme,
     );
     setCanvasReady(ok);
-  }, [open, receipt, cardLocale, cardTheme]);
+  }, [open, loading, loadError, receipt, cardLocale, cardTheme]);
 
   const exportReady = Boolean(
     receipt && receipt.redaction_verified && !loading && !loadError,

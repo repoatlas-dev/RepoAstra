@@ -61,10 +61,12 @@ export function SettingsDialog({
     ...settings,
     permanent_delete: false,
   });
+  const [clearStoredKey, setClearStoredKey] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setDraft({ ...settings, permanent_delete: false });
+    setClearStoredKey(false);
   }, [settings, open]);
 
   useEffect(() => {
@@ -81,8 +83,17 @@ export function SettingsDialog({
   const handleSave = async () => {
     setSaving(true);
     try {
-      // Never persist sticky permanent_delete = true
-      await onSaveSettings({ ...draft, permanent_delete: false });
+      // Never persist sticky permanent_delete = true; preserve stored DPAPI key unless explicitly cleared (P1-11)
+      const api_key_action: LlmSettings["api_key_action"] = clearStoredKey
+        ? "clear"
+        : draft.api_key.trim().length > 0
+          ? "replace"
+          : "keep";
+      await onSaveSettings({
+        ...draft,
+        permanent_delete: false,
+        api_key_action,
+      });
       dialogRef.current?.close();
     } finally {
       setSaving(false);
@@ -281,21 +292,41 @@ export function SettingsDialog({
               </div>
 
               <div>
-                <label
-                  htmlFor={apiKeyId}
-                  className="mb-1 block text-[11.5px]"
-                  style={{ color: "var(--muted)" }}
-                >
-                  {t("settings.apiKey")}
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label
+                    htmlFor={apiKeyId}
+                    className="block text-[11.5px]"
+                    style={{ color: "var(--muted)" }}
+                  >
+                    {t("settings.apiKey")}
+                  </label>
+                  {settings.has_stored_api_key && !clearStoredKey ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearStoredKey(true);
+                        setDraft((d) => ({ ...d, api_key: "" }));
+                      }}
+                      className="text-[11px] hover:underline"
+                      style={{ color: "var(--danger-text)" }}
+                    >
+                      {t("settings.clearApiKey")}
+                    </button>
+                  ) : null}
+                </div>
                 <input
                   id={apiKeyId}
                   type="password"
                   value={draft.api_key}
-                  onChange={(e) =>
-                    setDraft((d) => ({ ...d, api_key: e.target.value }))
+                  onChange={(e) => {
+                    setClearStoredKey(false);
+                    setDraft((d) => ({ ...d, api_key: e.target.value }));
+                  }}
+                  placeholder={
+                    settings.has_stored_api_key && !clearStoredKey
+                      ? t("settings.apiKeyStoredPlaceholder")
+                      : "sk-..."
                   }
-                  placeholder="sk-..."
                   className="font-mono-code h-8 w-full px-2.5 text-[12px]"
                   style={{
                     backgroundColor: "var(--bg)",

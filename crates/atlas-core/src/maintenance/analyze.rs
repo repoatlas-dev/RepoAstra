@@ -1641,12 +1641,7 @@ pub fn run_elevated_mft_scan(
 
     let mut tree: CachedAnalyzeTree = serde_json::from_str(&raw)
         .map_err(|e| AtlasError::Platform(format!("解析 MFT 扫描结果失败：{e}")))?;
-    let expected_prefix = format!("{}:\\", drive_letter.to_ascii_lowercase());
-    if !tree
-        .root_key
-        .to_ascii_lowercase()
-        .starts_with(&expected_prefix)
-    {
+    if !mft_root_key_matches_drive(&tree.root_key, drive_letter) {
         return Err(AtlasError::Platform(format!(
             "MFT 扫描结果盘符不匹配（预期 {}:\\，实际 {}）",
             drive_letter.to_ascii_uppercase(),
@@ -1690,6 +1685,11 @@ pub fn run_elevated_mft_scan(
     Ok(snap)
 }
 
+fn mft_root_key_matches_drive(root_key: &str, drive_letter: char) -> bool {
+    let expected = norm_cache_path_key(&format!("{}:\\", drive_letter.to_ascii_uppercase()));
+    !expected.is_empty() && norm_cache_path_key(root_key) == expected
+}
+
 /// Safely delete a user-chosen file or folder from `Analyze`, honoring red-lines and whitelist.
 pub fn delete_analyze_target(
     atlas_db_path: &Path,
@@ -1709,6 +1709,16 @@ pub fn delete_analyze_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mft_root_key_roundtrip_matches_normalized_drive_root() {
+        let key_c = norm_cache_path_key(r"C:\");
+        assert_eq!(key_c, "c:");
+        assert!(mft_root_key_matches_drive(&key_c, 'C'));
+        assert!(mft_root_key_matches_drive(r"C:\", 'c'));
+        assert!(!mft_root_key_matches_drive(&key_c, 'D'));
+        assert!(!mft_root_key_matches_drive(r"C:\Users", 'C'));
+    }
 
     #[test]
     fn analyze_directory_sizes_children_and_large_files() {

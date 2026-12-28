@@ -235,8 +235,31 @@ fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     let nul_pos = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-    let s = String::from_utf16_lossy(&u16s[..nul_pos]).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    let raw_s = String::from_utf16_lossy(&u16s[..nul_pos]).trim().to_string();
+    if raw_s.is_empty() {
+        return None;
+    }
+    if rtype == REG_EXPAND_SZ && raw_s.contains('%') {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+        }
+        let wsrc: Vec<u16> = raw_s.encode_utf16().chain(std::iter::once(0)).collect();
+        let needed = unsafe { ExpandEnvironmentStringsW(wsrc.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed > 0 && needed <= 32_768 {
+            let mut out = vec![0u16; needed as usize];
+            let written = unsafe { ExpandEnvironmentStringsW(wsrc.as_ptr(), out.as_mut_ptr(), needed) };
+            if written > 0 && (written as usize) <= out.len() {
+                let expanded = String::from_utf16_lossy(&out[..(written as usize).saturating_sub(1)])
+                    .trim()
+                    .to_string();
+                if !expanded.is_empty() {
+                    return Some(expanded);
+                }
+            }
+        }
+    }
+    Some(raw_s)
 }
 
 #[cfg(windows)]
@@ -2701,7 +2724,6 @@ fn copy_and_sync_exclusive(src: &Path, dst: &Path) -> Result<[u8; 32]> {
         .write(true)
         .create_new(true)
         .open(dst)?;
-    let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let copy_res: std::io::Result<()> = (|| {
         loop {
@@ -2710,7 +2732,6 @@ fn copy_and_sync_exclusive(src: &Path, dst: &Path) -> Result<[u8; 32]> {
                 break;
             }
             writer.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
         }
         writer.sync_all()?;
         Ok(())
@@ -2720,7 +2741,10 @@ fn copy_and_sync_exclusive(src: &Path, dst: &Path) -> Result<[u8; 32]> {
         let _ = std::fs::remove_file(dst);
         return Err(AtlasError::Io(e));
     }
-    Ok(hasher.finalize().into())
+    // Re-read the persisted destination file from disk to verify actual stored bytes (P1-09)!
+    sha256_file_digest(dst).inspect_err(|_| {
+        let _ = std::fs::remove_file(dst);
+    })
 }
 
 #[cfg(windows)]
@@ -2782,6 +2806,8 @@ fn verify_sqlite_integrity_ok(db_path: &Path) -> Result<bool> {
 }
 
 /// Core Gate 1 path validator for `state.vscdb` compaction (enforced at kernel boundary, not only UI/CLI).
+/// Reuses `validate_supported_delete_path_syntax` to avoid UTF-8 slice panics and enforce strict absolute
+/// local drive paths (P1-10).
 fn validate_vscdb_target_path(db_path: &Path) -> Result<()> {
     let raw = db_path.to_string_lossy();
     if raw.trim().is_empty() || raw.contains('\0') {
@@ -2802,6 +2828,14 @@ fn validate_vscdb_target_path(db_path: &Path) -> Result<()> {
             "拒绝包含父目录穿越 (`..`) 的数据库路径".to_string(),
         ));
     }
+    if let Some(reason) =
+        crate::maintenance::whitelist::validate_supported_delete_path_syntax(db_path)
+    {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全拒绝非法的本地数据库路径（{reason}）：{}",
+            db_path.display()
+        )));
+    }
     let fname = db_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -2810,14 +2844,6 @@ fn validate_vscdb_target_path(db_path: &Path) -> Result<()> {
         return Err(AtlasError::InvalidArgument(format!(
             "安全拒绝：仅允许压缩名为 state.vscdb 的数据库文件（收到：{fname}）"
         )));
-    }
-    // Reject ADS colons after drive letter
-    let clean = raw.replace('/', "\\");
-    let body = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
-    if body.len() > 2 && body[2..].contains(':') {
-        return Err(AtlasError::InvalidArgument(
-            "拒绝包含 NTFS 备用数据流 (ADS) 冒号的数据库路径".to_string(),
-        ));
     }
     Ok(())
 }
@@ -2915,13 +2941,24 @@ pub fn compact_state_vscdb_with_options(
             db_path.display()
         )));
     }
-    if let Ok(Some(std_info)) = read_file_standard_info(db_path) {
-        if std_info.number_of_links != 1 {
-            return Err(AtlasError::InvalidArgument(format!(
-                "refusing to compact multi-hardlink state.vscdb (links={})",
-                std_info.number_of_links
-            )));
-        }
+    // Fail-closed hardlink check: MUST explicitly obtain FileStandardInfo and confirm single link (P1-10)!
+    let std_info = read_file_standard_info(db_path)
+        .map_err(|e| {
+            AtlasError::Platform(format!(
+                "refusing to compact state.vscdb: unable to verify hardlink count ({e})"
+            ))
+        })?
+        .ok_or_else(|| {
+            AtlasError::Platform(
+                "refusing to compact state.vscdb: FileStandardInfo unavailable (fail-closed)"
+                    .to_string(),
+            )
+        })?;
+    if std_info.number_of_links != 1 {
+        return Err(AtlasError::InvalidArgument(format!(
+            "refusing to compact multi-hardlink state.vscdb (links={})",
+            std_info.number_of_links
+        )));
     }
     let db_dir = db_path
         .parent()
@@ -3045,27 +3082,72 @@ pub fn compact_state_vscdb_with_options(
         let _ = std::fs::remove_dir(&work_dir);
     };
 
-    // Snapshot pre-compaction source metadata for TOCTOU detection (AIS-P0-1).
-    let pre_src_meta = std::fs::metadata(db_path).inspect_err(|_| cleanup_work_dir())?;
-    let pre_src_len = pre_src_meta.len();
-    let pre_src_mtime = pre_src_meta.modified().ok();
+    // Step 4a-pre: Flush any pending WAL frames cleanly into `state.vscdb` BEFORE acquiring
+    // our Win32 write-exclusion handle so the database is in a clean quiescent state (P0-01)!
+    {
+        let ck_conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .inspect_err(|_| cleanup_work_dir())?;
+        ck_conn
+            .busy_timeout(Duration::from_millis(3000))
+            .inspect_err(|_| cleanup_work_dir())?;
+        let ck_res = ck_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        if let Ok((busy, log_frames, ckpt_frames)) = ck_res {
+            if busy != 0 || (log_frames > 0 && ckpt_frames < log_frames) {
+                cleanup_work_dir();
+                return Err(AtlasError::Platform(format!(
+                    "Gate 2 blocked: active WAL reader/writer prevented clean wal_checkpoint(TRUNCATE) (busy={busy}, log={log_frames}, checkpointed={ckpt_frames})."
+                )));
+            }
+        }
+    }
 
-    let (src_table_counts, backup_verified, pre_data_version) =
-        (|| -> Result<(HashMap<String, u64>, bool, i64)> {
+    // Hold a Win32 write-exclusion handle (`FILE_SHARE_READ` ONLY — blocks all concurrent writers
+    // and renames/deletes across the OS while allowing our read-only backup + VACUUM INTO!) (P0-01).
+    #[cfg(windows)]
+    let write_excl_guard: File = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001) // FILE_SHARE_READ only (no WRITE / no DELETE)
+            .open(db_path)
+            .map_err(|e| {
+                cleanup_work_dir();
+                AtlasError::Platform(format!(
+                    "Gate 2 blocked: unable to acquire write-exclusion handle on state.vscdb (concurrent writer active): {e}"
+                ))
+            })?
+    };
+
+    // Ensure no non-empty WAL or rollback journal remains once write-exclusion is held (P0-01).
+    let journal_path = append_os_suffix(db_path, "-journal");
+    if file_size_if_present(&wal_path) > 0 || file_size_if_present(&journal_path) > 0 {
+        #[cfg(windows)]
+        drop(write_excl_guard);
+        cleanup_work_dir();
+        return Err(AtlasError::Platform(
+            "Gate 2 blocked: uncheckpointed WAL or rollback journal detected after checkpoint; aborted safely.".to_string(),
+        ));
+    }
+
+    // Cryptographic SHA-256 fingerprint of the EXACT source database bytes we are backing up & compacting (P0-01)!
+    let pre_src_sha256 = sha256_file_digest(db_path).inspect_err(|_| cleanup_work_dir())?;
+
+    let (src_table_counts, backup_verified) =
+        (|| -> Result<(HashMap<String, u64>, bool)> {
             let src_conn = Connection::open_with_flags(
                 db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             src_conn.busy_timeout(Duration::from_millis(3000))?;
-
-            // Checkpoint any pending WAL frames cleanly into main DB before snapshot!
-            let _ = src_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            });
 
             // 4a. Bounded stepped backup via `rusqlite::backup::Backup` (60s finite deadline, AIS-P1-7).
             {
@@ -3116,18 +3198,14 @@ pub fn compact_state_vscdb_with_options(
                 ));
             }
 
-            let data_ver: i64 = src_conn
-                .query_row("PRAGMA data_version;", [], |r| r.get(0))
-                .unwrap_or(0);
-
             // 4b. Snapshot exact per-table row counts BEFORE VACUUM INTO.
             let before_counts = collect_user_table_row_counts(&src_conn)?;
 
-            // 4c. Lossless `VACUUM INTO` (writes freshly compacted DB without mutating source DB!).
+            // 4c. Lossless `VACUUM INTO` (reads from immutable write-excluded source DB!).
             let compact_str = compact_tmp_path.to_string_lossy().into_owned();
             src_conn.execute("VACUUM INTO ?1", [&compact_str])?;
 
-            Ok((before_counts, backup_ok, data_ver))
+            Ok((before_counts, backup_ok))
         })()
         .inspect_err(|_| cleanup_work_dir())?;
 
@@ -3195,7 +3273,25 @@ pub fn compact_state_vscdb_with_options(
         ));
     }
 
-    // 4f. Anti-TOCTOU pre-commit re-check: verify zero locks AND source DB was NOT modified during VACUUM!
+    // 4f. Anti-TOCTOU pre-commit re-check:
+    // First verify source DB content & WAL/journal stayed 100% unchanged while STILL holding write_excl_guard,
+    // then release write_excl_guard and run full Gate 2 zero-lock check immediately before `ReplaceFileW`.
+    // Right AFTER `ReplaceFileW`, `sha256_file_digest(&rollback_path) == pre_src_sha256` cryptographically
+    // verifies zero concurrent mutation occurred in the sub-millisecond swap window! (P0-01)
+    let pre_swap_sha_ok = file_size_if_present(&wal_path) == 0
+        && file_size_if_present(&journal_path) == 0
+        && sha256_file_digest(db_path).ok() == Some(pre_src_sha256);
+    #[cfg(windows)]
+    drop(write_excl_guard);
+
+    if !pre_swap_sha_ok {
+        let _ = std::fs::remove_file(&incoming_path);
+        cleanup_work_dir();
+        return Err(AtlasError::Platform(
+            "Gate 2 TOCTOU blocked: source state.vscdb content or WAL changed during compaction; aborted safely without overwriting.".to_string(),
+        ));
+    }
+
     let pre_commit_blockers = check_vscdb_zero_locks(db_path);
     if !pre_commit_blockers.is_empty() {
         let _ = std::fs::remove_file(&incoming_path);
@@ -3204,37 +3300,6 @@ pub fn compact_state_vscdb_with_options(
             "Gate 2 pre-commit blocked: lock acquired during compaction [{}]; source DB untouched.",
             pre_commit_blockers.join(", ")
         )));
-    }
-    if let Ok(cur_meta) = std::fs::metadata(db_path) {
-        let cur_len = cur_meta.len();
-        let cur_mtime = cur_meta.modified().ok();
-        // Also compare live row counts if length or timestamp changed unexpectedly after checkpoint.
-        if cur_len != pre_src_len || cur_mtime != pre_src_mtime {
-            // Note: wal_checkpoint(TRUNCATE) may have legitimately changed `state.vscdb` mtime/len
-            // when a non-empty WAL was checkpointed; verify data_version/row-counts didn't drift!
-            let drifted = (|| -> bool {
-                let Ok(c) = Connection::open_with_flags(
-                    db_path,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) else {
-                    return true;
-                };
-                let cur_ver: i64 = c
-                    .query_row("PRAGMA data_version;", [], |r| r.get(0))
-                    .unwrap_or(-1);
-                let Ok(cur_counts) = collect_user_table_row_counts(&c) else {
-                    return true;
-                };
-                cur_counts != src_table_counts || (pre_data_version != 0 && cur_ver < 0)
-            })();
-            if drifted {
-                let _ = std::fs::remove_file(&incoming_path);
-                cleanup_work_dir();
-                return Err(AtlasError::Platform(
-                    "Gate 2 TOCTOU blocked: source state.vscdb changed during compaction; aborted safely without overwriting.".to_string(),
-                ));
-            }
-        }
     }
 
     // 4g. Crash-safe same-volume atomic swap via `ReplaceFileW` into unique full-UUID rollback path!
@@ -3257,11 +3322,15 @@ pub fn compact_state_vscdb_with_options(
     }
     if probe_location(&shm_path, false).state == LocationState::Present {
         if let Err(e) = std::fs::rename(&shm_path, &rollback_shm) {
-            if moved_wal {
-                let _ = std::fs::rename(&rollback_wal, &wal_path);
-            }
+            let wal_restored = if moved_wal {
+                std::fs::rename(&rollback_wal, &wal_path).is_ok()
+            } else {
+                true
+            };
             let _ = std::fs::remove_file(&incoming_path);
-            cleanup_work_dir();
+            if wal_restored && verify_sqlite_integrity_ok(db_path).unwrap_or(false) {
+                cleanup_work_dir();
+            }
             return Err(AtlasError::Io(e));
         }
         moved_shm = true;
@@ -3301,30 +3370,50 @@ pub fn compact_state_vscdb_with_options(
     })();
 
     if let Err(e) = swap_res {
-        // Original `db_path` is untouched on ReplaceFileW failure; restore sidecars and preserve backup on any error!
+        // Original `db_path` should be untouched on ReplaceFileW failure; verify ALL sidecars restored
+        // AND main DB passes integrity_check BEFORE deleting verified `backup_path` (P1-09)!
+        let mut restore_errs: Vec<String> = Vec::new();
         if moved_wal && rollback_wal.exists() {
-            let _ = std::fs::rename(&rollback_wal, &wal_path);
+            if let Err(we) = std::fs::rename(&rollback_wal, &wal_path) {
+                restore_errs.push(format!("WAL restore failed: {we}"));
+            }
         }
         if moved_shm && rollback_shm.exists() {
-            let _ = std::fs::rename(&rollback_shm, &shm_path);
+            if let Err(se) = std::fs::rename(&rollback_shm, &shm_path) {
+                restore_errs.push(format!("SHM restore failed: {se}"));
+            }
         }
         let _ = std::fs::remove_file(&incoming_path);
-        cleanup_work_dir();
-        return Err(e);
+        let main_ok = verify_sqlite_integrity_ok(db_path).unwrap_or(false);
+        if restore_errs.is_empty() && main_ok {
+            cleanup_work_dir();
+            return Err(e);
+        }
+        return Err(AtlasError::Platform(format!(
+            "ReplaceFileW failed ({e}); recovery verification incomplete ({}; main_integrity_ok={main_ok}); verified backup preserved at {}",
+            restore_errs.join("; "),
+            backup_path.display()
+        )));
     }
 
-    // Final post-swap integrity + row-count parity verification on live `db_path`!
-    let post_swap_ok = (|| -> Result<bool> {
-        if !verify_sqlite_integrity_ok(db_path)? {
-            return Ok(false);
-        }
-        let c = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Ok(collect_user_table_row_counts(&c)? == src_table_counts)
-    })()
-    .unwrap_or(false);
+    // Final post-swap cryptographic TOCTOU proof + integrity + row-count parity verification!
+    // Checking `sha256_file_digest(&rollback_path) == pre_src_sha256` mathematically proves ZERO bytes
+    // of `state.vscdb` were modified by any concurrent writer in the microsecond gap before `ReplaceFileW` (P0-01)!
+    let rollback_unmodified = sha256_file_digest(&rollback_path).ok() == Some(pre_src_sha256)
+        && file_size_if_present(&wal_path) == 0
+        && file_size_if_present(&journal_path) == 0;
+    let post_swap_ok = rollback_unmodified
+        && (|| -> Result<bool> {
+            if !verify_sqlite_integrity_ok(db_path)? {
+                return Ok(false);
+            }
+            let c = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            Ok(collect_user_table_row_counts(&c)? == src_table_counts)
+        })()
+        .unwrap_or(false);
 
     if !post_swap_ok {
         match restore_original_checked(&rollback_path) {

@@ -498,11 +498,14 @@ const en = {
   "opt.aria": "System maintenance and startup manager",
   "opt.title": "Optimize",
   "opt.subtitle":
-    "Safe reversible maintenance only — never touches Defender or core services",
+    "Daily maintenance & startup control — Recycle Bin emptying is irreversible and requires explicit confirmation",
   "opt.loading": "Checking maintenance status and startup items…",
-  "opt.tasksTitle": "Safe Maintenance Tasks",
-  "opt.zeroRisk": "Reversible & safe",
-  "opt.confirmEmpty": "Confirm Empty",
+  "opt.tasksTitle": "System Maintenance Tasks",
+  "opt.zeroRisk": "Defender & core services untouched",
+  "opt.irreversibleBadge": "Irreversible",
+  "opt.irreversibleNote":
+    "Permanently empties the Windows Recycle Bin across all drives (cannot be undone).",
+  "opt.confirmEmpty": "Confirm Permanent Empty",
   "opt.run": "Run",
   "opt.running": "Running…",
   "opt.startupTitle": "Windows Startup Items ({count})",
@@ -539,6 +542,9 @@ const en = {
   "settings.openaiDesc": "Supports OpenAI, DeepSeek, Ollama, proxies",
   "settings.baseUrl": "Base URL",
   "settings.apiKey": "API Key (encrypted via Windows DPAPI)",
+  "settings.apiKeyStoredPlaceholder":
+    "Encrypted key stored on disk — leave blank to keep",
+  "settings.clearApiKey": "Clear stored key",
   "settings.primaryModel": "Primary Model",
   "settings.compactModel": "Deep Review Model (optional)",
   "settings.compactPlaceholder": "Leave blank to reuse primary",
@@ -578,6 +584,7 @@ const en = {
   "delProj.skipActiveConvs": "Active chats skipped automatically",
   "delProj.actionRecycle": "Move to Recycle Bin",
   "delProj.actionPermanent": "Permanently Delete",
+  "delProj.actionDeleteConvs": "Delete Conversation Records",
 
   // ReceiptDialog (v0.2)
   "receipt.title": "Redacted Share Receipt",
@@ -627,6 +634,9 @@ const en = {
   "toast.mftDone": "{letter}: $MFT Turbo complete ({ms}ms)",
   "toast.mftFailed": "$MFT Turbo incomplete: {err}",
   "toast.deleteFailed": "Delete failed: {err}",
+  "toast.deleteMaskedOk": "Removed {name} safely",
+  "toast.deleteMaskedErr": "Delete failed for {name}",
+  "toast.whitelistMaskedErr": "Whitelist update failed for {label}",
   "toast.statusFailed": "Failed to sample runtime status: {err}",
   "toast.killFailed": "Failed to terminate process: {err}",
   "toast.appsFailed": "Failed to list installed apps: {err}",
@@ -1137,11 +1147,15 @@ const zh: Record<MessageKey, string> = {
   // OptimizeWorkspacePanes
   "opt.aria": "系统安全维护与开机自启",
   "opt.title": "系统优化",
-  "opt.subtitle": "仅执行安全可逆维护，不触碰 Defender 与核心服务",
+  "opt.subtitle":
+    "日常系统维护与开机自启管理（清空回收站不可恢复，需单独二次确认）",
   "opt.loading": "正在检查维护状态与开机启动项…",
-  "opt.tasksTitle": "日常安全维护",
-  "opt.zeroRisk": "零系统破坏风险",
-  "opt.confirmEmpty": "确认清空",
+  "opt.tasksTitle": "系统维护任务",
+  "opt.zeroRisk": "不触碰 Defender 与核心服务",
+  "opt.irreversibleBadge": "不可恢复",
+  "opt.irreversibleNote":
+    "将永久清空所有磁盘的 Windows 回收站，执行后无法撤销恢复。",
+  "opt.confirmEmpty": "确认永久清空",
   "opt.run": "执行",
   "opt.running": "执行中",
   "opt.startupTitle": "Windows 开机自启项（{count}）",
@@ -1177,6 +1191,8 @@ const zh: Record<MessageKey, string> = {
   "settings.openaiDesc": "支持中转站、DeepSeek、Ollama",
   "settings.baseUrl": "Base URL",
   "settings.apiKey": "API Key（经 Windows DPAPI 加密保存）",
+  "settings.apiKeyStoredPlaceholder": "本机已加密保存密钥 — 留空保持不变",
+  "settings.clearApiKey": "清除已存密钥",
   "settings.primaryModel": "主对话模型",
   "settings.compactModel": "深度排查模型（选填）",
   "settings.compactPlaceholder": "留空复用主模型",
@@ -1214,6 +1230,7 @@ const zh: Record<MessageKey, string> = {
   "delProj.skipActiveConvs": "自动跳过活跃对话",
   "delProj.actionRecycle": "移入回收站并删除",
   "delProj.actionPermanent": "永久删除项目",
+  "delProj.actionDeleteConvs": "直接删除对话记录",
 
   // ReceiptDialog (v0.2)
   "receipt.title": "脱敏战绩小票",
@@ -1262,6 +1279,9 @@ const zh: Record<MessageKey, string> = {
   "toast.mftDone": "{letter}: 盘 MFT 极速扫描完成（{ms}ms）",
   "toast.mftFailed": "MFT 极速扫描未完成：{err}",
   "toast.deleteFailed": "删除失败：{err}",
+  "toast.deleteMaskedOk": "已安全移除 {name}",
+  "toast.deleteMaskedErr": "移除 {name} 失败",
+  "toast.whitelistMaskedErr": "更新 {label} 白名单失败",
   "toast.statusFailed": "采样系统状态失败：{err}",
   "toast.killFailed": "结束进程失败：{err}",
   "toast.appsFailed": "读取已安装应用失败：{err}",

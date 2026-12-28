@@ -320,6 +320,8 @@ export interface LlmSettings {
   permanent_delete: boolean;
   minimize_to_tray?: boolean;
   auto_discover_projects?: boolean;
+  has_stored_api_key?: boolean;
+  api_key_action?: "keep" | "replace" | "clear";
 }
 
 export interface ChatMessage {
@@ -528,6 +530,7 @@ export interface AnalyzeSnapshot {
 
 export interface ProcessMetric {
   pid: number;
+  creation_ft: string;
   name: string;
   rss_bytes: number;
   exe_path: string;
@@ -538,6 +541,7 @@ export interface ListeningPortInfo {
   port: number;
   local_addr: string;
   pid: number;
+  creation_ft: string;
   process_name: string;
   exe_path: string;
   is_dev_port: boolean;

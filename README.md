@@ -138,7 +138,7 @@ RepoAstra is built to complement system-wide instant search tools like **Everyth
 
 ### 5. Collapsible System Utilities (`Apps` & `Optimize`)
 - **Smart App Uninstaller**: Instant Windows Registry (`HKLM` / `WOW6432Node` / `HKCU`) enumeration, backend-verified official uninstaller execution, `%APPDATA%` / `%LOCALAPPDATA%` / `ProgramData` / Start Menu leftover sweep, and optional AI candidate triage protecting GPU/chipset drivers, runtimes, and core dev tools.
-- **Safe Reversible Optimizer**: Flush DNS, rebuild Explorer icon/thumbnail cache, empty Recycle Bin, clean broken `.lnk` shortcuts (COM `IShellLinkW`), and toggle Windows Task Manager `StartupApproved` entries — never touches Windows Defender or risky registry tweaks.
+- **System Maintenance & Startup Optimizer**: Reversible DNS flush, Explorer icon/thumbnail cache rebuild, broken `.lnk` shortcut cleanup (COM `IShellLinkW`), and Windows Task Manager `StartupApproved` startup toggling — plus an explicitly confirmed, irreversible Recycle Bin empty action. Never touches Windows Defender or risky registry tweaks.
 
 <p align="center">
   <img src="docs/assets/preview-apps-ai-dark.png" alt="RepoAstra Smart App Uninstaller" width="100%" />

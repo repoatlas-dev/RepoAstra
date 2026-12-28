@@ -78,19 +78,33 @@ export function DeleteProjectDialog({
   ).length;
   const riskUnverified = target !== null && matchingDetail === null;
 
-  const canSubmit = deleteDir || deleteClones || deleteConvs;
-  const actionLabel = oneTimePermanent
-    ? t("delProj.actionPermanent")
-    : t("delProj.actionRecycle");
+  const willDeleteClones =
+    deleteClones && (target?.attached_clone_count ?? 0) > 0;
+  const willDeleteConvs =
+    deleteConvs && (target?.top_conversation_count ?? 0) > 0;
+  const hasFsDelete = deleteDir || willDeleteClones;
+
+  // Reset one-time permanent authorization whenever deletion scope or risk verification state changes (P1-02)!
+  useEffect(() => {
+    setOneTimePermanent(false);
+  }, [deleteDir, willDeleteClones, willDeleteConvs, riskUnverified]);
+
+  const canSubmit = hasFsDelete || willDeleteConvs;
+  const effectivePermanent = !riskUnverified && hasFsDelete && oneTimePermanent;
+  const actionLabel = !hasFsDelete && willDeleteConvs
+    ? t("delProj.actionDeleteConvs")
+    : effectivePermanent
+      ? t("delProj.actionPermanent")
+      : t("delProj.actionRecycle");
 
   const handleConfirm = async () => {
     if (!target || !canSubmit || deleting) return;
-    const perm = oneTimePermanent;
+    const perm = effectivePermanent;
     setOneTimePermanent(false);
     await onConfirm(target.project.id, {
       delete_directory: deleteDir,
-      delete_attached_clones: deleteClones && target.attached_clone_count > 0,
-      delete_conversations: deleteConvs && target.top_conversation_count > 0,
+      delete_attached_clones: willDeleteClones,
+      delete_conversations: willDeleteConvs,
       permanent_delete: perm,
     });
   };
@@ -153,7 +167,8 @@ export function DeleteProjectDialog({
           noRemote ||
           riskyClonesCount > 0 ||
           riskUnverified ||
-          oneTimePermanent ? (
+          willDeleteConvs ||
+          effectivePermanent ? (
             <div
               className="flex items-start gap-2.5 px-3 py-2.5 text-[12px]"
               style={{
@@ -166,7 +181,10 @@ export function DeleteProjectDialog({
                 aria-hidden="true"
               />
               <div className="space-y-0.5">
-                {oneTimePermanent ? <div>{t("delProj.warnPerm")}</div> : null}
+                {effectivePermanent ? <div>{t("delProj.warnPerm")}</div> : null}
+                {willDeleteConvs ? (
+                  <div>{t("studio.confirmNonRecyclableNote")}</div>
+                ) : null}
                 {riskUnverified ? (
                   <div>{t("delProj.unknownRisk")}</div>
                 ) : null}
@@ -251,25 +269,27 @@ export function DeleteProjectDialog({
               </label>
             ) : null}
 
-            {/* Non-sticky one-time permanent delete option (disabled while risk details are still loading) */}
-            <label
-              className={`mt-2 flex items-start gap-2.5 pt-2.5 text-[12px] ${
-                riskUnverified ? "cursor-not-allowed opacity-50" : "cursor-pointer"
-              }`}
-              style={{
-                borderTop: "1px solid var(--hairline)",
-                color: oneTimePermanent ? "var(--danger-text)" : "var(--muted)",
-              }}
-            >
-              <input
-                type="checkbox"
-                disabled={riskUnverified}
-                checked={!riskUnverified && oneTimePermanent}
-                onChange={(e) => setOneTimePermanent(e.target.checked)}
-                className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer"
-              />
-              <span>{t("common.permanentOneTime")}</span>
-            </label>
+            {/* Non-sticky one-time permanent delete option (only for filesystem targets & once risk details are verified) */}
+            {hasFsDelete ? (
+              <label
+                className={`mt-2 flex items-start gap-2.5 pt-2.5 text-[12px] ${
+                  riskUnverified ? "cursor-not-allowed opacity-50" : "cursor-pointer"
+                }`}
+                style={{
+                  borderTop: "1px solid var(--hairline)",
+                  color: effectivePermanent ? "var(--danger-text)" : "var(--muted)",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  disabled={riskUnverified}
+                  checked={effectivePermanent}
+                  onChange={(e) => setOneTimePermanent(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer"
+                />
+                <span>{t("common.permanentOneTime")}</span>
+              </label>
+            ) : null}
           </fieldset>
         </div>
       ) : null}

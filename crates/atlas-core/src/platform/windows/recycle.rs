@@ -185,14 +185,71 @@ fn win32_shell_parsing_path(path: &Path) -> String {
     }
 }
 
+/// Structural Ollama store detectors enforced right inside the unified Single Delete Gate (P0-02).
+/// Protects custom `OLLAMA_MODELS` roots, `manifests`/`manifests-v2` subtrees, `blobs/` directories,
+/// and any ancestor directory containing them, while allowing live DAG-verified individual blob files.
+fn is_ollama_models_root(p: &Path) -> bool {
+    p.join("blobs").is_dir()
+        && (p.join("manifests").is_dir() || p.join("manifests-v2").is_dir())
+}
+
+fn is_ollama_blobs_dir(p: &Path) -> bool {
+    let is_blobs = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("blobs"));
+    is_blobs
+        && p.parent().is_some_and(|root| {
+            root.join("manifests").is_dir() || root.join("manifests-v2").is_dir()
+        })
+}
+
+fn is_ollama_manifests_subtree(p: &Path) -> bool {
+    for anc in p.ancestors() {
+        let is_manifests = anc
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("manifests") || n.eq_ignore_ascii_case("manifests-v2")
+            });
+        if is_manifests && anc.parent().is_some_and(|root| root.join("blobs").is_dir()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ollama_blob_file(p: &Path) -> bool {
+    p.parent().is_some_and(is_ollama_blobs_dir)
+}
+
+fn ollama_structural_container_reason(p: &Path) -> Option<&'static str> {
+    if is_ollama_models_root(p) {
+        return Some("Ollama 模型根目录受 DAG 结构保护，禁止整目录删除");
+    }
+    if is_ollama_blobs_dir(p) {
+        return Some("Ollama blobs 目录受 DAG 结构保护，禁止整目录删除");
+    }
+    if is_ollama_manifests_subtree(p) {
+        return Some("Ollama manifests 清单子树受保护，禁止删除");
+    }
+    None
+}
+
 /// Side-effect-free recursive preflight check for directory deletion (both Recycle Bin & permanent).
 /// Inspects every nested file, directory, and reparse entry BEFORE modifying or renaming anything.
-/// Enforces full hardcoded red-lines, optional user whitelist entries, cloud placeholder rejection,
-/// unknown reparse point rejection, and fail-closed directory enumeration.
+/// Enforces full hardcoded red-lines, optional user whitelist entries, structural Ollama container/DAG
+/// protection, cloud placeholder rejection, unknown reparse point rejection, and fail-closed enumeration.
 fn preflight_verify_directory_tree(
     root: &Path,
     whitelist_entries: Option<&[WhitelistEntry]>,
 ) -> Result<()> {
+    if let Some(reason) = ollama_structural_container_reason(root) {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全红线拦截（{reason}）：{}",
+            root.display()
+        )));
+    }
     let mut stack: Vec<(PathBuf, Vec<u16>)> = vec![(root.to_path_buf(), to_win32_wide_path(root))];
     let mut buf = vec![0u64; 8192];
 
@@ -248,6 +305,20 @@ fn preflight_verify_directory_tree(
             if let Some(reason) = is_hard_protected_path(&child_path) {
                 violation = Some(format!(
                     "安全红线拦截目录内受保护项（{reason}，已中止且未删除任何文件）：{}",
+                    child_path.display()
+                ));
+                return false;
+            }
+            if let Some(reason) = ollama_structural_container_reason(&child_path) {
+                violation = Some(format!(
+                    "安全红线拦截目录内受保护的 Ollama 模型结构（{reason}，已中止且未删除任何文件）：{}",
+                    child_path.display()
+                ));
+                return false;
+            }
+            if !ent.is_dir && is_ollama_blob_file(&child_path) {
+                violation = Some(format!(
+                    "安全红线拦截目录内 Ollama blob（禁止绕过单文件 DAG 复核批量删除）：{}",
                     child_path.display()
                 ));
                 return false;
@@ -378,7 +449,34 @@ fn validate_deletable_target_gated(
         )));
     }
     if probe.is_dir {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(reason) = ollama_structural_container_reason(path)
+            .or_else(|| ollama_structural_container_reason(&canon))
+        {
+            return Err(AtlasError::InvalidArgument(format!(
+                "安全红线拒绝删除（{reason}）：{}",
+                path.display()
+            )));
+        }
         preflight_verify_directory_tree(path, whitelist_entries.as_deref())?;
+    } else {
+        // Single-file structural Ollama protection (P0-02):
+        // - Files inside `manifests/` / `manifests-v2/` are ALWAYS blocked.
+        // - Individual files inside `blobs/` MUST pass live Ollama DAG re-verification right here!
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if is_ollama_manifests_subtree(path) || is_ollama_manifests_subtree(&canon) {
+            return Err(AtlasError::InvalidArgument(format!(
+                "安全红线拒绝删除 Ollama 清单文件：{}",
+                path.display()
+            )));
+        }
+        if is_ollama_blob_file(path) || is_ollama_blob_file(&canon) {
+            crate::maintenance::ai_storage::reverify_ollama_cleanup_file(&canon).map_err(|e| {
+                AtlasError::InvalidArgument(format!(
+                    "安全复核拦截（Ollama 模型清单已变更或无法证明孤儿）：{e}"
+                ))
+            })?;
+        }
     }
     Ok(ValidatedDeleteTarget::LocalNormal(probe))
 }

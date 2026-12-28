@@ -44,7 +44,8 @@ RepoAstra enforces defense-in-depth inside the Rust core (`crates/atlas-core`) s
    - Both `RepoAstra.exe` and `astra.exe` always run non-elevated for daily project discovery, deep clean, AI storage audits, zombie MCP scanning, and `NtQueryDirectoryFileEx` space analysis.
    - The optional NTFS `$MFT` Turbo reader runs only when explicitly invoked by the user via an isolated, one-shot helper with symlink/reparse defenses and bounded execution timeout.
 2. **Reversible & Dry-Run Defaults**:
-   - All file deletions route through single-session Windows COM `IFileOperation` Recycle Bin (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`) by default.
+   - All filesystem deletions route through single-session Windows COM `IFileOperation` Recycle Bin (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`) by default.
+   - **Explicit non-recyclable exceptions**: Git branch ref deletion (`git branch -d`), AI conversation SQLite index pruning (`conversation_summaries.db` / `state_5.sqlite`), and explicit standalone Recycle Bin emptying (`empty_recycle_bin`) cannot be restored from the Windows Recycle Bin and therefore require explicit user confirmation with clear irreversibility warnings.
    - Headless CLI maintenance commands (`astra clean`, `astra zombies`, `astra ai-storage`, `astra optimize`) are strictly **read-only / dry-run by default** unless explicit confirmation flags (`--apply`, `--compact-vscdb`, `--run`) are passed.
    - **Zero silent auto-killing**: Zombie MCP termination requires explicit human confirmation and verifies `(PID, CreationTime)` via `GetProcessTimes` immediately before termination to prevent PID-reuse races, while hard-immunizing Windows core processes, IDE hosts, and the caller's own ancestor chain.
 3. **Immutable Hardcoded Red-Lines** (auditable in [`crates/atlas-core/src/maintenance/whitelist.rs`](crates/atlas-core/src/maintenance/whitelist.rs)):

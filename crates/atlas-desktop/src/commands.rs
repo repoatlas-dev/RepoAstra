@@ -1107,8 +1107,15 @@ pub async fn sample_system_status() -> Result<SystemStatusSnapshot, String> {
 }
 
 #[tauri::command]
-pub async fn kill_process_safe(pid: u32) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || atlas_core::maintenance::status::kill_process_safe(pid))
+pub async fn kill_process_safe(
+    pid: u32,
+    expected_creation_ft: String,
+) -> Result<String, String> {
+    let ft = expected_creation_ft
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "安全拒绝（防 PID 复用）：缺少有效的进程创建时间（creation_ft）。".to_string())?;
+    tokio::task::spawn_blocking(move || atlas_core::maintenance::status::kill_process_safe(pid, ft))
         .await
         .map_err(|e| format!("kill process panicked: {e}"))?
         .map_err(|e| e.to_string())

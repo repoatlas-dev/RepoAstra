@@ -130,10 +130,21 @@ export function OptimizeCenterPane({
                     style={{ borderBottom: "1px solid var(--hairline)" }}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[12.5px] font-medium">
                           {task.title}
                         </span>
+                        {needsConfirm ? (
+                          <span
+                            className="px-1.5 py-0.5 text-[10.5px] font-medium"
+                            style={{
+                              backgroundColor: "var(--danger-bg)",
+                              color: "var(--danger-text)",
+                            }}
+                          >
+                            {t("opt.irreversibleBadge")}
+                          </span>
+                        ) : null}
                         <span
                           className="text-[11px] tabular-nums"
                           style={{ color: "var(--accent-text)" }}
@@ -149,10 +160,17 @@ export function OptimizeCenterPane({
                         {task.description}
                       </div>
                       <div
-                        className="mt-0.5 text-[11px] opacity-80"
-                        style={{ color: "var(--muted)" }}
+                        className="mt-0.5 text-[11px]"
+                        style={{
+                          color: needsConfirm
+                            ? "var(--danger-text)"
+                            : "var(--muted)",
+                          opacity: needsConfirm ? 1 : 0.8,
+                        }}
                       >
-                        {task.reversible_note}
+                        {needsConfirm
+                          ? t("opt.irreversibleNote")
+                          : task.reversible_note}
                       </div>
                     </div>
 

@@ -1282,6 +1282,20 @@ pub fn execute_deep_clean_items(
         }
 
         let target = PathBuf::from(&it.path);
+        // Strictly reject invalid/UNC/WSL/ADS paths lexically BEFORE ANY filesystem probe or canonicalize! (P1-12)
+        if let Some(reason) =
+            crate::maintenance::whitelist::validate_supported_delete_path_syntax(&target)
+        {
+            outcomes.push(DeepCleanOutcome {
+                id: it.id.clone(),
+                title: it.title.clone(),
+                ok: false,
+                message: format!("安全拒绝（{reason}）"),
+                freed_bytes: 0,
+                retry_permanent_eligible: false,
+            });
+            continue;
+        }
         if let Some(reason) = is_hard_protected_path(&target) {
             outcomes.push(DeepCleanOutcome {
                 id: it.id.clone(),
@@ -1323,13 +1337,19 @@ pub fn execute_deep_clean_items(
             })
         };
         let is_ollama_manifests_dir = |p: &Path| -> bool {
-            let is_manifests = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| {
-                    n.eq_ignore_ascii_case("manifests") || n.eq_ignore_ascii_case("manifests-v2")
-                });
-            is_manifests && p.parent().is_some_and(|root| root.join("blobs").is_dir())
+            for anc in p.ancestors() {
+                let is_manifests = anc
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| {
+                        n.eq_ignore_ascii_case("manifests")
+                            || n.eq_ignore_ascii_case("manifests-v2")
+                    });
+                if is_manifests && anc.parent().is_some_and(|root| root.join("blobs").is_dir()) {
+                    return true;
+                }
+            }
+            false
         };
         let is_ollama_blob_file = |p: &Path| -> bool {
             p.parent().is_some_and(is_ollama_blobs_dir)

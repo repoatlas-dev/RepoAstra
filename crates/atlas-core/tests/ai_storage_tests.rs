@@ -922,3 +922,106 @@ fn audit_r2_deep_clean_reverify_ollama_blobs_and_receipt_keys() {
     assert_eq!(k2, "project_caches");
     assert_eq!(en2, "Project Build Caches");
 }
+
+#[test]
+fn audit_r3_recursive_ollama_parent_manifest_protection_and_vscdb_cjk_path_and_concurrent_lock() {
+    use atlas_core::maintenance::deep_clean::{DeepCleanItem, execute_deep_clean_items};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("atlas.sqlite");
+
+    // 1. P0-02: Recursive delete of an ANCESTOR directory containing an Ollama models root,
+    //    AND direct delete of a manifest file/subdir inside `manifests/` MUST be blocked!
+    let wrapper_dir = dir.path().join("wrapper_parent");
+    let ollama_root = wrapper_dir.join("custom_ollama");
+    let live_hex = "c".repeat(64);
+    let manifest_file = ollama_root.join("manifests/registry.ollama.ai/library/demo/latest");
+    write_bytes(
+        &manifest_file,
+        format!(r#"{{"schemaVersion":2,"config":{{"digest":"sha256:{live_hex}"}},"layers":[]}}"#)
+            .as_bytes(),
+    );
+    let live_blob = ollama_root.join("blobs").join(format!("sha256-{live_hex}"));
+    write_bytes(&live_blob, &vec![7u8; 4096]);
+
+    let make_item = |id: &str, path: &Path, action_kind: &str| DeepCleanItem {
+        id: id.to_string(),
+        category: "ai_care".to_string(),
+        group: "Test".to_string(),
+        title: "Test".to_string(),
+        path: path.to_string_lossy().into_owned(),
+        bytes: 4096,
+        file_count: 1,
+        capped: false,
+        tier: "safe".to_string(),
+        default_checked: true,
+        action_kind: action_kind.to_string(),
+        reason: "test".to_string(),
+        risk_note: None,
+        last_modified_s: 0,
+        stale_days: 0,
+        is_stale_highlight: false,
+        whitelisted: false,
+    };
+
+    let blocked = vec![
+        make_item("parent-contents", &wrapper_dir, "delete_dir_contents"),
+        make_item("parent-dir", &wrapper_dir, "delete_path"),
+        make_item(
+            "manifest-subdir",
+            &ollama_root.join("manifests/registry.ollama.ai"),
+            "delete_path",
+        ),
+        make_item("manifest-file", &manifest_file, "delete_path"),
+        // P1-12: WSL UNC path MUST be rejected lexically with zero FS wakeup!
+        make_item("wsl-unc", Path::new(r"\\wsl.localhost\Ubuntu\tmp\foo"), "delete_path"),
+    ];
+    let outcomes = execute_deep_clean_items(&db_path, &blocked, true, &CancellationToken::new());
+    assert_eq!(outcomes.len(), 5);
+    assert!(
+        outcomes.iter().all(|o| !o.ok),
+        "all recursive Ollama & WSL UNC items must fail closed: {outcomes:?}"
+    );
+    assert!(manifest_file.is_file(), "manifest file must stay intact");
+    assert!(live_blob.is_file(), "live blob inside wrapper ancestor must stay intact");
+
+    // 2. P1-10: CJK-prefixed relative path to compact_state_vscdb_safe MUST return Err, NOT panic!
+    let cjk_rel = Path::new("中文/state.vscdb");
+    assert!(compact_state_vscdb_safe(cjk_rel, None).is_err());
+
+    // 3. P0-01: Concurrent writer holding a write handle on state.vscdb MUST be blocked by
+    //    Gate 2 / write-exclusion handle and preserve updated KV content without overwriting!
+    let db_dir = dir.path().join("vscdb_concurrent");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let vscdb = db_dir.join("state.vscdb");
+    {
+        let conn = Connection::open(&vscdb).unwrap();
+        conn.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable VALUES ('k1', 'v1_initial'), ('k2', 'v2_initial')",
+            [],
+        )
+        .unwrap();
+    }
+    // Hold an open writer handle (simulating concurrent IDE write) -> compaction MUST refuse!
+    let writer_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&vscdb)
+        .unwrap();
+    let blocked_res = compact_state_vscdb_safe(&vscdb, None);
+    assert!(
+        blocked_res.is_err(),
+        "compaction must fail closed when a concurrent writer handle is open"
+    );
+    drop(writer_handle);
+    // Verify original data remained intact!
+    {
+        let conn = Connection::open(&vscdb).unwrap();
+        let val: String = conn
+            .query_row("SELECT value FROM ItemTable WHERE key = 'k1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "v1_initial");
+    }
+}

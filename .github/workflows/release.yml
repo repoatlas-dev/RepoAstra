@@ -29,7 +29,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+          if ($tag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$') {
             throw "Invalid release tag '$tag': expected strict SemVer vMAJOR.MINOR.PATCH[-prerelease]"
           }
           Write-Host "Validated release tag: $tag"
@@ -212,7 +212,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+          if ($env:RELEASE_TAG -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$') {
             throw "Invalid release tag '$($env:RELEASE_TAG)'"
           }
 
@@ -232,7 +232,9 @@ jobs:
             "RepoAstra-$tag-windows-x64.zip",
             "RepoAstra.exe",
             "astra.exe",
-            "SHA256SUMS.txt"
+            "SHA256SUMS.txt",
+            "repoastra.scoop.json",
+            "RepoAstra.RepoAstra.winget.yaml"
           )
           foreach ($f in $expected) {
             $p = Join-Path "dist-release" $f
@@ -258,6 +260,8 @@ jobs:
             dist-release/RepoAstra.exe
             dist-release/astra.exe
             dist-release/SHA256SUMS.txt
+            dist-release/repoastra.scoop.json
+            dist-release/RepoAstra.RepoAstra.winget.yaml
 
       - name: Generate release notes
         env:
@@ -318,7 +322,9 @@ jobs:
             "dist-release/RepoAstra-$tag-windows-x64.zip",
             "dist-release/RepoAstra.exe",
             "dist-release/astra.exe",
-            "dist-release/SHA256SUMS.txt"
+            "dist-release/SHA256SUMS.txt",
+            "dist-release/repoastra.scoop.json",
+            "dist-release/RepoAstra.RepoAstra.winget.yaml"
           )
 
           $viewErr = ""

@@ -1276,7 +1276,11 @@ async fn run(cli: Cli) -> atlas_core::error::Result<i32> {
                 return Ok(if outcome.ok { EXIT_OK } else { EXIT_ERROR });
             }
 
-            let snap = ai_storage::scan_ai_storage(&ctrl_c_token());
+            let cancel = ctrl_c_token();
+            let snap = ai_storage::scan_ai_storage(&cancel);
+            if cancel.is_cancelled() {
+                return Ok(EXIT_CANCELLED);
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
             } else {

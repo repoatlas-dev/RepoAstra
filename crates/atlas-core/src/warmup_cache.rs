@@ -297,7 +297,7 @@ pub fn save_maintenance_cache_json(atlas_db_path: &Path, cache_key: &str, payloa
 
 pub fn try_list_whitelist_entries(atlas_db_path: &Path) -> Result<Vec<WhitelistEntry>> {
     let p = warmup_db_path(atlas_db_path);
-    if !p.exists() {
+    if !p.try_exists()? {
         return Ok(Vec::new());
     }
     with_cache_conn(atlas_db_path, |conn| {

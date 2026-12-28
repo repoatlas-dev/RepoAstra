@@ -26,14 +26,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    TerminateProcess,
 };
-use windows::core::PWSTR;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessMetric {
     pub pid: u32,
+    pub creation_ft: String,
     pub name: String,
     pub rss_bytes: u64,
     pub exe_path: String,
@@ -45,6 +45,7 @@ pub struct ListeningPortInfo {
     pub port: u16,
     pub local_addr: String,
     pub pid: u32,
+    pub creation_ft: String,
     pub process_name: String,
     pub exe_path: String,
     pub is_dev_port: bool,
@@ -237,12 +238,12 @@ fn is_common_dev_port(port: u16, proc_lower: &str) -> bool {
     )
 }
 
-fn query_process_exe_and_rss(pid: u32) -> (String, u64) {
+fn query_process_exe_rss_and_ct(pid: u32) -> (String, u64, String) {
     if pid <= 4 {
-        return (String::new(), 0);
+        return (String::new(), 0, String::new());
     }
     let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return (String::new(), 0);
+        return (String::new(), 0, String::new());
     };
     let h = OwnedHandle(h);
 
@@ -255,18 +256,12 @@ fn query_process_exe_and_rss(pid: u32) -> (String, u64) {
         rss = pmc.WorkingSetSize as u64;
     }
 
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let exe = if unsafe {
-        QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-    }
-    .is_ok()
-    {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        String::new()
-    };
-    (exe, rss)
+    let ct_str = crate::maintenance::process_guard::query_process_times_from_handle(h.0)
+        .map(|(ct, _, _)| ct.to_string())
+        .unwrap_or_default();
+
+    let exe = crate::maintenance::process_guard::query_exe_path_from_handle(h.0);
+    (exe, rss, ct_str)
 }
 
 fn enumerate_processes() -> HashMap<u32, ProcessMetric> {
@@ -293,11 +288,12 @@ fn enumerate_processes() -> HashMap<u32, ProcessMetric> {
             .unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..nlen]);
         let lower = name.to_ascii_lowercase();
-        let (exe_path, rss_bytes) = query_process_exe_and_rss(pid);
+        let (exe_path, rss_bytes, creation_ft) = query_process_exe_rss_and_ct(pid);
         map.insert(
             pid,
             ProcessMetric {
                 pid,
+                creation_ft,
                 name,
                 rss_bytes,
                 exe_path,
@@ -357,10 +353,16 @@ fn enumerate_listening_ports(procs: &HashMap<u32, ProcessMetric>) -> Vec<Listeni
             continue;
         }
         let ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
-        let (pname, exe_path, protected) = match procs.get(&pid) {
-            Some(pm) => (pm.name.clone(), pm.exe_path.clone(), pm.protected),
+        let (pname, exe_path, creation_ft, protected) = match procs.get(&pid) {
+            Some(pm) => (
+                pm.name.clone(),
+                pm.exe_path.clone(),
+                pm.creation_ft.clone(),
+                pm.protected,
+            ),
             None => (
                 format!("PID {pid}"),
+                String::new(),
                 String::new(),
                 pid <= 4 || pid == std::process::id(),
             ),
@@ -370,6 +372,7 @@ fn enumerate_listening_ports(procs: &HashMap<u32, ProcessMetric>) -> Vec<Listeni
             port,
             local_addr: ip.to_string(),
             pid,
+            creation_ft,
             process_name: pname,
             exe_path,
             is_dev_port: dev,
@@ -434,18 +437,19 @@ pub fn sample_system_status() -> SystemStatusSnapshot {
 }
 
 /// Safely terminate a user-selected local process (e.g. a stuck dev server occupying port 3000/5173).
-/// Refuses critical Windows system processes, Atlas/ancestor processes, and enforces handle-bound
-/// identity verification (IPC-P1-5).
-pub fn kill_process_safe(pid: u32) -> Result<String> {
-    kill_process_verified(pid, None)
+/// Requires exact Win32 FILETIME `expected_creation_ft` (fail-closed against PID reuse, P1-07).
+pub fn kill_process_safe(pid: u32, expected_creation_ft: u64) -> Result<String> {
+    kill_process_verified(pid, expected_creation_ft)
 }
 
-/// Handle-bound verified process termination with optional exact FILETIME `expected_creation_ft`.
-pub fn kill_process_verified(pid: u32, expected_creation_ft: Option<u64>) -> Result<String> {
+/// Handle-bound verified process termination requiring exact non-zero FILETIME `expected_creation_ft`
+/// and verifying `WaitForSingleObject == WAIT_OBJECT_0` (P1-07).
+pub fn kill_process_verified(pid: u32, expected_creation_ft: u64) -> Result<String> {
     use crate::maintenance::process_guard::{
         is_hardcoded_immune_process, query_exe_path_from_handle, query_is_process_critical,
         query_process_times_from_handle,
     };
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
     use windows::Win32::System::Threading::{
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
@@ -453,6 +457,12 @@ pub fn kill_process_verified(pid: u32, expected_creation_ft: Option<u64>) -> Res
     if pid <= 4 || pid == std::process::id() {
         return Err(AtlasError::InvalidArgument(
             "安全拒绝：禁止结束系统关键进程或 Atlas 自身。".to_string(),
+        ));
+    }
+    if expected_creation_ft == 0 {
+        return Err(AtlasError::InvalidArgument(
+            "安全拒绝（防 PID 复用）：缺少进程创建时间（creation_ft），请刷新列表后重试。"
+                .to_string(),
         ));
     }
 
@@ -483,17 +493,15 @@ pub fn kill_process_verified(pid: u32, expected_creation_ft: Option<u64>) -> Res
     })?;
     let h = OwnedHandle(h);
 
-    if let Some(exp_ft) = expected_creation_ft {
-        let Some((live_ft, _, _)) = query_process_times_from_handle(h.0) else {
-            return Err(AtlasError::Platform(format!(
-                "安全拒绝：无法核验 PID {pid} 的进程创建时间。"
-            )));
-        };
-        if live_ft != exp_ft {
-            return Err(AtlasError::InvalidArgument(format!(
-                "安全中止（防 PID 复用）：PID {pid} 的创建时间已变化，请刷新列表后重试。"
-            )));
-        }
+    let Some((live_ft, _, _)) = query_process_times_from_handle(h.0) else {
+        return Err(AtlasError::Platform(format!(
+            "安全拒绝：无法核验 PID {pid} 的进程创建时间。"
+        )));
+    };
+    if live_ft != expected_creation_ft {
+        return Err(AtlasError::InvalidArgument(format!(
+            "安全中止（防 PID 复用）：PID {pid} 的创建时间已变化，请刷新列表后重试。"
+        )));
     }
 
     let live_path = query_exe_path_from_handle(h.0);
@@ -518,7 +526,13 @@ pub fn kill_process_verified(pid: u32, expected_creation_ft: Option<u64>) -> Res
 
     unsafe { TerminateProcess(h.0, 1) }
         .map_err(|e| AtlasError::Platform(format!("结束进程 PID {pid} 失败：{e}")))?;
-    let _ = unsafe { WaitForSingleObject(h.0, 1500) };
+    let wait = unsafe { WaitForSingleObject(h.0, 2000) };
+    if wait != WAIT_OBJECT_0 {
+        return Err(AtlasError::Platform(format!(
+            "已向 {}（PID {pid}）发送终止信号，但进程未在 2 秒内确认退出。",
+            pm.name
+        )));
+    }
 
     Ok(format!("已结束 {}（PID {pid}）", pm.name))
 }
@@ -537,8 +551,9 @@ mod tests {
 
     #[test]
     fn refuses_killing_self_and_system_pid() {
-        assert!(kill_process_safe(0).is_err());
-        assert!(kill_process_safe(4).is_err());
-        assert!(kill_process_safe(std::process::id()).is_err());
+        assert!(kill_process_safe(0, 1).is_err());
+        assert!(kill_process_safe(4, 1).is_err());
+        assert!(kill_process_safe(std::process::id(), 1).is_err());
+        assert!(kill_process_safe(999_999, 0).is_err());
     }
 }

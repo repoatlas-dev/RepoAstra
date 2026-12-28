@@ -226,6 +226,8 @@ export function App() {
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [userHome, setUserHome] = useState<string>("");
   const [analyzeRoot, setAnalyzeRoot] = useState<string>("");
+  const analyzeRootRef = useRef(analyzeRoot);
+  analyzeRootRef.current = analyzeRoot;
   const [analyzeSnap, setAnalyzeSnap] = useState<AnalyzeSnapshot | null>(null);
   const [analyzeScanning, setAnalyzeScanning] = useState(false);
   const [mftScanning, setMftScanning] = useState(false);
@@ -776,7 +778,12 @@ export function App() {
           : t("toast.execDone", { ok: okCount }),
       );
       await loadSnapshot();
-      if (selection?.kind === "project") {
+      const curSel = selectionRef.current;
+      if (
+        curSel?.kind === "project" &&
+        selection?.kind === "project" &&
+        curSel.projectId === selection.projectId
+      ) {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
     } catch (err) {
@@ -834,7 +841,12 @@ export function App() {
     try {
       await startScan();
       await loadSnapshot();
-      if (selection?.kind === "project") {
+      const curSel = selectionRef.current;
+      if (
+        curSel?.kind === "project" &&
+        selection?.kind === "project" &&
+        curSel.projectId === selection.projectId
+      ) {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
       notify("ok", t("toast.scanDone"));
@@ -1001,9 +1013,15 @@ export function App() {
       let freed = 0;
       const catDelta: Record<string, number> = {};
       for (const o of res) {
-        if (o.ok && o.freed_bytes > 0) {
+        const srcItem = itemById.get(o.id);
+        // Do not double-count bytes from emptying Recycle Bin on top of files moved to Recycle Bin (P2)
+        if (
+          o.ok &&
+          o.freed_bytes > 0 &&
+          srcItem?.action_kind !== "empty_recycle_bin"
+        ) {
           freed += o.freed_bytes;
-          const cat = itemById.get(o.id)?.category ?? "other";
+          const cat = srcItem?.category ?? "other";
           catDelta[cat] = (catDelta[cat] ?? 0) + o.freed_bytes;
         }
       }
@@ -1118,7 +1136,12 @@ export function App() {
       setWhitelist(await listWhitelist());
       notify("ok", t("toast.whitelistAdded", { label }));
       await loadSnapshot();
-      if (selection?.kind === "project") {
+      const curSel = selectionRef.current;
+      if (
+        curSel?.kind === "project" &&
+        selection?.kind === "project" &&
+        curSel.projectId === selection.projectId
+      ) {
         await refreshProjectDetail(selection.projectId, deepClean);
       }
     } catch (err) {
@@ -1390,31 +1413,55 @@ export function App() {
     path: string,
     permanent: boolean,
   ) => {
+    const opRoot = analyzeRootRef.current;
+    const maskedName =
+      maskFileSystemPath(path).split("\\").filter(Boolean).pop() ?? "Item";
     setAnalyzeDeleting(true);
     try {
       const msg = await deleteAnalyzeTarget(path, permanent);
-      notify("ok", msg);
+      notify(
+        "ok",
+        privacyMask ? t("toast.deleteMaskedOk", { name: maskedName }) : msg,
+      );
       setAnalyzeTarget(null);
-      if (analyzeRoot) {
-        await loadAnalyzePath(analyzeRoot, true);
+      if (opRoot && analyzeRootRef.current === opRoot) {
+        await loadAnalyzePath(opRoot, true);
       }
     } catch (err) {
-      notify("err", t("toast.deleteFailed", { err: String(err) }));
+      notify(
+        "err",
+        privacyMask
+          ? t("toast.deleteMaskedErr", { name: maskedName })
+          : t("toast.deleteFailed", { err: String(err) }),
+      );
     } finally {
       setAnalyzeDeleting(false);
     }
   };
 
   const handleWhitelistRawPath = async (path: string, label: string) => {
+    const opRoot = analyzeRootRef.current;
+    const safeLabel = privacyMask
+      ? maskFileSystemPath(path).split("\\").filter(Boolean).pop() ?? "Item"
+      : label;
     try {
       await addWhitelistEntry(path, label);
       setWhitelist(await listWhitelist());
-      notify("ok", t("toast.whitelistAdded", { label }));
-      if (analyzeRoot && selection?.kind === "analyze") {
-        await loadAnalyzePath(analyzeRoot, true);
+      notify("ok", t("toast.whitelistAdded", { label: safeLabel }));
+      if (
+        opRoot &&
+        analyzeRootRef.current === opRoot &&
+        selectionRef.current?.kind === "analyze"
+      ) {
+        await loadAnalyzePath(opRoot, true);
       }
     } catch (err) {
-      notify("err", t("toast.whitelistFailed", { err: String(err) }));
+      notify(
+        "err",
+        privacyMask
+          ? t("toast.whitelistMaskedErr", { label: safeLabel })
+          : t("toast.whitelistFailed", { err: String(err) }),
+      );
     }
   };
 
@@ -1472,9 +1519,13 @@ export function App() {
     };
   }, [selection?.kind, handleScanZombies]);
 
-  const handleKillProcess = async (pid: number, label: string) => {
+  const handleKillProcess = async (
+    pid: number,
+    creationFt: string,
+    label: string,
+  ) => {
     try {
-      const msg = await killProcessSafe(pid);
+      const msg = await killProcessSafe(pid, creationFt);
       notify("ok", `${label}: ${msg}`);
       await refreshStatusOnce();
     } catch (err) {
@@ -1593,6 +1644,7 @@ export function App() {
     permanent: boolean,
   ) => {
     if (paths.length === 0) return;
+    const targetApp = selectedApp;
     setLeftoversCleaning(true);
     try {
       const res = await cleanAppLeftovers(paths, permanent);
@@ -1604,8 +1656,8 @@ export function App() {
           ? t("toast.execPartial", { ok: okCount, fail: failCount })
           : t("toast.execDone", { ok: okCount }),
       );
-      if (selectedApp) {
-        await handleScanAppLeftovers(selectedApp);
+      if (targetApp && selectedAppIdRef.current === targetApp.id) {
+        await handleScanAppLeftovers(targetApp);
       }
     } catch (err) {
       notify("err", t("toast.leftoversCleanFailed", { err: String(err) }));
@@ -2004,7 +2056,7 @@ export function App() {
             onAskAiZombie={handleAskAiZombie}
             onOpenReceipt={() => setReceiptOpen(true)}
             onJumpAnalyzeDrive={handleJumpAnalyzeDrive}
-            onKillPid={(pid, lbl) => void handleKillProcess(pid, lbl)}
+            onKillPid={(pid, ct, lbl) => void handleKillProcess(pid, ct, lbl)}
             onAskAiProcess={handleAskAiProcess}
           />
         ) : maintenanceMode === "apps" ? (
@@ -2197,7 +2249,7 @@ export function App() {
             ref={rightStudioRef}
             width={rightWidth}
             ports={statusSnap?.listening_ports ?? []}
-            onKillPid={(pid, lbl) => void handleKillProcess(pid, lbl)}
+            onKillPid={(pid, ct, lbl) => void handleKillProcess(pid, ct, lbl)}
             onAskAiPort={handleAskAiPort}
             advisorOpen={advisorOpen}
             onToggleAdvisor={() => setAdvisorOpen((v) => !v)}
@@ -2300,7 +2352,8 @@ export function App() {
         onSaveSettings={async (next) => {
           const safeNext = { ...next, permanent_delete: false };
           await saveLlmSettings(safeNext);
-          setSettings(safeNext);
+          const refreshed = await getLlmSettings().catch(() => safeNext);
+          setSettings({ ...refreshed, permanent_delete: false });
           notify("ok", t("toast.settingsSaved"));
         }}
         onAddRoot={handleAddRoot}

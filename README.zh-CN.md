@@ -138,7 +138,7 @@ RepoAstra 与秒级文件搜索神器 **Everything** 天然互补，专注于补
 
 ### 5. 折叠系统工具箱（`应用卸载 Apps` & `安全优化 Optimize`）
 - **智能应用卸载**：瞬间枚举注册表（`HKLM` / `WOW6432Node` / `HKCU`），后端按应用 ID 回查真实卸载串执行官方卸载器，再一键扫 `%APPDATA%` / `%LOCALAPPDATA%` / `ProgramData` / 开始菜单残留（可选 AI 参谋辅助筛选，严守驱动/运行库保护）。
-- **仅保留安全可逆优化**：刷新 DNS、重建图标与缩略图缓存、清空回收站、清理失效 `.lnk` 死链，以及与任务管理器 `StartupApproved` 同步的开机自启开关 —— **绝不触碰 Defender 与危险注册表清理**。
+- **日常维护与开机自启优化**：提供可逆的 DNS 刷新、图标与缩略图缓存重建、失效 `.lnk` 死链回收，以及与任务管理器 `StartupApproved` 同步的开机自启开关，并单独标注需二次确认的不可恢复清空回收站操作 —— **绝不触碰 Defender 与危险注册表清理**。
 
 <p align="center">
   <img src="docs/assets/preview-apps-ai-dark.png" alt="RepoAstra 应用卸载与残留扫描" width="100%" />
